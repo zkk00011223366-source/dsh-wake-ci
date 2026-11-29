@@ -1,9 +1,9 @@
 From: dsh <dsh@local>
-Date: Mon, 30 Nov 2026 02:35:04 +0800
-Subject: [PATCH] 空空: 盲放轨迹地基(真实触摸坐标)+隐藏唤醒直接说话+AI键跟隐藏开关+开发者模式异常日志+轨迹开头跳过+任务开始链+来电隐藏统一+静默细条+proactive_rules+助手指令+前置
+Date: Mon, 30 Nov 2026 07:43:16 +0800
+Subject: [PATCH] 空空: AI键隐藏纯细条+隐藏唤醒纯细条零拉起+开发者模式修复+触摸设备扫描修复+盲放轨迹地基+隐藏唤醒直接说话+任务开始链+来电隐藏统一+静默细条+proactive_rules+助手指令+前置
 
  tooling/build-wake-apk.sh                          |   68 +
- 462 files changed, 34781 insertions(+), 1635 deletions(-)
+ 462 files changed, 34807 insertions(+), 1635 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -399,7 +399,7 @@ index 1473ba24..1147294f 100644
      <!-- Required to query activities that can process text, see:
           https://developer.android.com/training/package-visibility and
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt
-index f7f94904..db942ec8 100644
+index f7f94904..a98fc57c 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt
 @@ -8,6 +8,7 @@ import android.content.res.Configuration
@@ -441,7 +441,7 @@ index f7f94904..db942ec8 100644
          // Fully transparent system bars, no OEM scrim behind the gesture handle.
          window.statusBarColor = Color.TRANSPARENT
          window.navigationBarColor = Color.TRANSPARENT
-@@ -108,6 +125,32 @@ class MainActivity : FlutterActivity() {
+@@ -108,15 +125,61 @@ class MainActivity : FlutterActivity() {
          LaunchThemeSync.sync(this)
      }
  
@@ -474,10 +474,14 @@ index f7f94904..db942ec8 100644
      override fun onConfigurationChanged(newConfig: Configuration) {
          super.onConfigurationChanged(newConfig)
          // Light / dark: a custom launch screen's plain splash colour (the page's) may change with it.
-@@ -116,7 +159,24 @@ class MainActivity : FlutterActivity() {
+         LaunchThemeSync.sync(this)
+     }
  
++    @Volatile private var activityResumed = false
++
      override fun onResume() {
          super.onResume()
++        activityResumed = true
 +        // 打开空空 = 见到人：主动规则的「多久没出现」从这里重置，且落盘跨重启有效。
 +        runCatching { io.github.ccch1mneyyy.dsh_app.phone.PhoneRegistry.markSeen(applicationContext) }
          io.github.ccch1mneyyy.dsh_app.phone.background.BackgroundControl.get(applicationContext).restoreKeptChannel()
@@ -499,7 +503,15 @@ index f7f94904..db942ec8 100644
          inForeground = true
          // Coming back counts as activity: the first frames may not be scheduled yet.
          framesActive = true
-@@ -188,10 +248,36 @@ class MainActivity : FlutterActivity() {
+@@ -152,6 +215,7 @@ class MainActivity : FlutterActivity() {
+     }
+ 
+     override fun onPause() {
++        activityResumed = false
+         inForeground = false
+         framesActive = false
+         applyRefreshRate()
+@@ -188,10 +252,36 @@ class MainActivity : FlutterActivity() {
                      applyRefreshRate()
                      result.success(null)
                  }
@@ -537,7 +549,7 @@ index f7f94904..db942ec8 100644
                      )
                      result.success(null)
                  }
-@@ -213,7 +299,45 @@ class MainActivity : FlutterActivity() {
+@@ -213,7 +303,54 @@ class MainActivity : FlutterActivity() {
      /** Flutter produced a frame recently (see RefreshRateService): auto mode follows it. */
      private var framesActive = true
  
@@ -550,6 +562,15 @@ index f7f94904..db942ec8 100644
 +        // 用户 03:1x 明确要求恢复）。入口仍是 MainActivity（导出、系统 AI 键能启动；
 +        // EntryActivity 非导出会被系统拦），转发成通话入口走 ShortcutsPlugin 的 call 流程。
 +        io.github.ccch1mneyyy.dsh_app.wake.WakeTrace.log("main: voice_call seen ($source), rewriting to call entry (4os)")
++        // 用户拍板：隐藏开时 AI 键跟语音唤醒一样——App 不打开，只有细条。
++        // App 本来就在前台（App 内按 AI 键）就留在原地+细条，不被踢到后台。
++        if (io.github.ccch1mneyyy.dsh_app.phone.PhoneRegistry.proactiveCallHidden(applicationContext)) {
++            runCatching {
++                io.github.ccch1mneyyy.dsh_app.call.CallOverlay.show(this, 0, startCollapsed = true)
++                io.github.ccch1mneyyy.dsh_app.wake.WakeTrace.log("main: voice_call hidden, native sliver shown")
++            }
++            if (!activityResumed) moveTaskToBack(true)
++        }
 +        incoming.action = io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.ACTION_ENTRY
 +        incoming.putExtra(
 +            io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_KIND,
@@ -685,10 +706,10 @@ index 00000000..90a77cf0
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/CallOverlay.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/CallOverlay.kt
 new file mode 100644
-index 00000000..f00b0aba
+index 00000000..32443b8d
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/CallOverlay.kt
-@@ -0,0 +1,377 @@
+@@ -0,0 +1,380 @@
 +package io.github.ccch1mneyyy.dsh_app.call
 +
 +import android.annotation.SuppressLint
@@ -752,6 +773,9 @@ index 00000000..f00b0aba
 +    val shown: Boolean get() = card != null
 +
 +    fun show(context: Context, startedAtElapsed: Long, startCollapsed: Boolean = false): Boolean {
++        // 同形态已显示：直接复用（Dart 侧 800ms 再弹一次会 hide+show 造成闪烁）。
++        val cur = card
++        if (cur != null && collapsed == startCollapsed) return true
 +        hide()
 +        val app = context.applicationContext
 +        val manager = app.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return false
@@ -5053,7 +5077,7 @@ index 6c701851..693480e4 100644
          private val WRITES = setOf(FOCUS_TEXT, PhoneToolCatalog.TAP, PhoneToolCatalog.TYPE, PhoneToolCatalog.TAP_XY, PhoneToolCatalog.OPEN)
          /** An uncertain effect call tightens draft eligibility; it does not prove input was dispatched. */
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
-index 4a76535f..450973f0 100644
+index 4a76535f..b21e42a3 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 @@ -2,7 +2,17 @@ package io.github.ccch1mneyyy.dsh_app.phone
@@ -5790,7 +5814,7 @@ index 4a76535f..450973f0 100644
              "acknowledgeTaskInterruption" -> async(result) {
                  (call.argument<Any?>("batchToken") as? String)?.let(control::acknowledgeTaskInterruption) == true
              }
-@@ -237,9 +883,104 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -237,9 +883,106 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  if (enabled == null) result.success(false)
                  else async(result, shortControl = true) { control.setSkillSavePrompt(enabled) }
              }
@@ -5843,9 +5867,11 @@ index 4a76535f..450973f0 100644
 +                    ?: AppConfig.DEFAULTS
 +                val descs = AppConfig.descriptions()
 +                val defaults = AppConfig.DEFAULTS
-+                result.success(values.keys.map { key ->
++                val list = values.keys.map { key ->
 +                    mapOf("key" to key, "value" to values[key], "default" to defaults[key], "desc" to descs[key])
-+                })
++                }
++                WakeTrace.log("dev-config: get ok size=" + list.size)
++                result.success(list)
 +            }.getOrElse { e ->
 +                WakeTrace.log("dev-config: get failed err=" + e.javaClass.simpleName + ":" + e.message)
 +                result.success(emptyList<Map<String, Any?>>())
@@ -5895,7 +5921,7 @@ index 4a76535f..450973f0 100644
              "discardSkillReplay" -> {
                  val args = call.arguments as? Map<*, *>
                  val id = args?.get("invocation") as? String
-@@ -249,6 +990,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -249,6 +992,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  result.success(if (removed) mapOf("kind" to "discarded") else replayRejected("stale"))
              }
              "setBackgroundPreview" -> result.success(control.preview.setEnabled(call.argument<Boolean>("enabled") == true))
@@ -5999,7 +6025,7 @@ index 4a76535f..450973f0 100644
              "setBackgroundKeep" -> {
                  val selected = call.argument<String>("mode").orEmpty()
                  val enabled = call.argument<Boolean>("enabled") == true
-@@ -388,6 +1226,165 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -388,6 +1228,165 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          control.skillDrafts.clientCurrent(value.client) && control.skillDrafts.currentEpoch() == value.epoch &&
          value.origin.runtime.phoneSkillOriginCurrent(value.origin)
  
@@ -13498,10 +13524,10 @@ index 12c0a259..0b2dec50 100644
          command.isBlank() -> "invalidCommand"
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/shell/ShellTouch.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/shell/ShellTouch.kt
 new file mode 100644
-index 00000000..b9e429c6
+index 00000000..c2782112
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/shell/ShellTouch.kt
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,145 @@
 +package io.github.ccch1mneyyy.dsh_app.phone.shell
 +
 +import android.content.Context
@@ -13530,7 +13556,6 @@ index 00000000..b9e429c6
 +    fun start(): Map<String, Any?> {
 +        if (running.get()) return mapOf("ok" to true)
 +        val dev = findTouchDevice() ?: return mapOf("ok" to false, "reason" to "noTouchDevice")
-+        parseCaps(dev)
 +        val dm = appContext?.resources?.displayMetrics
 +        if (dm != null) {
 +            screenW = dm.widthPixels
@@ -13568,32 +13593,35 @@ index 00000000..b9e429c6
 +        return mapOf("ok" to true)
 +    }
 +
++    /** /proc/bus/input/devices 对 uid 2000 不可读；改跑 getevent -pl 全量枚举：
++     *  设备块里带 ABS_MT_POSITION_X 的才是触摸屏，顺带拿到 X/Y 最大值。 */
 +    private fun findTouchDevice(): String? {
-+        val text = runCatching { File("/proc/bus/input/devices").readText() }.getOrNull() ?: return null
-+        val blocks = text.split("\n\n")
-+        for (block in blocks) {
-+            if (!block.contains("touch", ignoreCase = true) && !block.contains("mt_wrapper")) continue
-+            if (!block.contains("EV=abs", ignoreCase = true)) continue
-+            val handler = block.lines().firstOrNull { it.trim().startsWith("H:") } ?: continue
-+            val event = Regex("""event\d+""").find(handler)?.value ?: continue
-+            return "/dev/input/$event"
-+        }
-+        return null
-+    }
-+
-+    /** 用 getevent -pl 拿触摸坐标的最大值（不同机型不同，不能写死）。 */
-+    private fun parseCaps(dev: String) {
-+        runCatching {
-+            val p = ProcessBuilder("getevent", "-pl", dev).redirectErrorStream(true).start()
-+            val out = p.inputStream.bufferedReader().readText()
++        val out = runCatching {
++            val p = ProcessBuilder("getevent", "-pl").redirectErrorStream(true).start()
++            val text = p.inputStream.bufferedReader().readText()
 +            p.waitFor()
-+            Regex("""ABS_MT_POSITION_X\s*:.*?max\s+(\d+)""", RegexOption.DOT_MATCHES_ALL).find(out)?.let {
-+                maxX = it.groupValues[1].toIntOrNull() ?: maxX
++            text
++        }.getOrNull() ?: return null
++        var chosen: String? = null
++        val blocks = out.split(Regex("""(?m)^add device"""))
++        for (block in blocks) {
++            val ev = Regex("""/dev/input/event\d+""").find(block)?.value ?: continue
++            val hasMtX = block.contains("ABS_MT_POSITION_X")
++            val hasMtY = block.contains("ABS_MT_POSITION_Y")
++            if (!hasMtX || !hasMtY) continue
++            // 只认名字像触摸屏的（input_mt_wrapper / touch / panel），避免虚拟设备。
++            val name = Regex("""name:\s*"([^"]+)""").find(block)?.groupValues?.get(1).orEmpty()
++            val xm = Regex("""ABS_MT_POSITION_X\s*:.*?max\s+(\d+)""", RegexOption.DOT_MATCHES_ALL).find(block)
++            val ym = Regex("""ABS_MT_POSITION_Y\s*:.*?max\s+(\d+)""", RegexOption.DOT_MATCHES_ALL).find(block)
++            xm?.let { maxX = it.groupValues[1].toIntOrNull() ?: maxX }
++            ym?.let { maxY = it.groupValues[1].toIntOrNull() ?: maxY }
++            if (name.contains("touch", true) || name.contains("mt", true) || name.contains("panel", true)) {
++                chosen = ev
++                break
 +            }
-+            Regex("""ABS_MT_POSITION_Y\s*:.*?max\s+(\d+)""", RegexOption.DOT_MATCHES_ALL).find(out)?.let {
-+                maxY = it.groupValues[1].toIntOrNull() ?: maxY
-+            }
++            if (chosen == null) chosen = ev
 +        }
++        return chosen
 +    }
 +
 +    private fun readLoop(dev: String) {
@@ -20740,10 +20768,10 @@ index 00000000..0cdd0f36
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/wake/WakeWordPlugin.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/wake/WakeWordPlugin.kt
 new file mode 100644
-index 00000000..72194027
+index 00000000..dce3d601
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/wake/WakeWordPlugin.kt
-@@ -0,0 +1,148 @@
+@@ -0,0 +1,144 @@
 +package io.github.ccch1mneyyy.dsh_app.wake
 +
 +import android.content.Context
@@ -20842,17 +20870,13 @@ index 00000000..72194027
 +                val hide = call.argument<Boolean>("hide") == true
 +                val skip = call.argument<Boolean>("skipActivity") == true
 +                if (hide) {
-+                    // 隐藏开关打开：原生先亮细条（不等 Dart 的 800ms 定时器——荣耀
-+                    // 后台会卡住 Dart 侧弹窗），再拉起 Activity 解冻引擎让通话真正
-+                    // 开起来；Activity 带 keepBack，起来后立刻退回后台，不闪界面。
++                    // 隐藏开关打开：原生直接亮细条，不拉起 Activity——
++                    // 「拉起再退后台」本身就是闪屏和点进去黑屏的来源，而且引擎
++                    // 在后台并没有被冻结（说话卡壳的根因是等首帧，已另修）。
 +                    runCatching {
 +                        CallOverlay.show(context, 0, startCollapsed = true)
 +                        io.github.ccch1mneyyy.dsh_app.wake.WakeTrace.log("wake: native sliver shown")
 +                    }
-+                    val intent = Intent(context, MainActivity::class.java)
-+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-+                        .putExtra(MainActivity.EXTRA_KEEP_BACK, true)
-+                    runCatching { context.startActivity(intent) }
 +                } else if (!skip) {
 +                    val intent = Intent(context, MainActivity::class.java)
 +                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -126230,10 +126254,10 @@ index 00000000..24583b81
 +}
 diff --git a/app/lib/ui/settings/dev_config_page.dart b/app/lib/ui/settings/dev_config_page.dart
 new file mode 100644
-index 00000000..926b800a
+index 00000000..e18bed79
 --- /dev/null
 +++ b/app/lib/ui/settings/dev_config_page.dart
-@@ -0,0 +1,173 @@
+@@ -0,0 +1,183 @@
 +// 开发者模式：编辑引擎环境里的 app-config.json。内置默认兜底、文件覆盖；
 +// 改一项存一项，重开 App/引擎生效；一键恢复默认。
 +
@@ -126260,6 +126284,7 @@ index 00000000..926b800a
 +  List<Map<String, Object?>>? _items;
 +  bool _busy = false;
 +  bool _loadFailed = false;
++  String? _error;
 +
 +  @override
 +  void initState() {
@@ -126269,15 +126294,20 @@ index 00000000..926b800a
 +
 +  Future<void> _load() async {
 +    List<Map<String, Object?>> items;
++    String? error;
 +    try {
 +      items = await _channel.appConfigGet();
-+    } on Object {
++    } on Object catch (e) {
++      // 失败时 _items 保持 null 并带原因，界面显示失败行而不是空白。
 +      items = const [];
-+      if (!mounted) return;
-+      setState(() => _loadFailed = true);
++      error = '$e';
 +    }
 +    if (!mounted) return;
-+    setState(() => _items = items);
++    setState(() {
++      _loadFailed = error != null;
++      _error = error;
++      _items = items;
++    });
 +  }
 +
 +  Future<void> _edit(Map<String, Object?> item) async {
@@ -126376,8 +126406,12 @@ index 00000000..926b800a
 +          ListPageCard(children: [
 +            ListPageRow(
 +              icon: AppIcons.time,
-+              title: _loadFailed ? '${l10n.devConfigFailed} · ${l10n.devConfigLoading}' : l10n.devConfigLoading,
++              title: _loadFailed ? '${l10n.devConfigFailed} · ${_error ?? ''}' : l10n.devConfigLoading,
 +              chevron: false)
++          ])
++        else if (items.isEmpty)
++          ListPageCard(children: [
++            ListPageRow(icon: AppIcons.error, title: l10n.devConfigFailed, chevron: false),
 +          ])
 +        else
 +          for (final item in items)
