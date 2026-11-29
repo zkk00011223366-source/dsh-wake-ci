@@ -1,9 +1,9 @@
 From: dsh <dsh@local>
-Date: Sun, 29 Nov 2026 17:17:32 +0800
-Subject: [PATCH] 虚拟屏锁屏可用+锁屏开关+主动来电+技能记忆+轨迹复现
+Date: Sun, 29 Nov 2026 17:30:29 +0800
+Subject: [PATCH] 主动规则可靠化+虚拟屏锁屏可用+轨迹复现+锁屏开关
 
  tooling/build-wake-apk.sh                          |   68 +
- 448 files changed, 32474 insertions(+), 1445 deletions(-)
+ 449 files changed, 32583 insertions(+), 1445 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -248,7 +248,7 @@ index f2d6b7e7..640fafa4 100644
      }
  
 diff --git a/app/android/app/src/main/AndroidManifest.xml b/app/android/app/src/main/AndroidManifest.xml
-index 1473ba24..6029d848 100644
+index 1473ba24..1147294f 100644
 --- a/app/android/app/src/main/AndroidManifest.xml
 +++ b/app/android/app/src/main/AndroidManifest.xml
 @@ -6,6 +6,8 @@
@@ -289,7 +289,22 @@ index 1473ba24..6029d848 100644
          android:name="${applicationName}"
          android:icon="@mipmap/ic_launcher"
          android:roundIcon="@mipmap/ic_launcher_round"
-@@ -256,6 +271,24 @@
+@@ -234,6 +249,14 @@
+             android:theme="@android:style/Theme.Material.Light.NoActionBar" />
+ 
+         <!-- Quick Settings tile 「新对话」 (tile/NewChatTileService.kt). -->
++        <service
++            android:name=".companion.ProactiveKeepAliveService"
++            android:exported="false"
++            android:foregroundServiceType="specialUse">
++            <property
++                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
++                android:value="proactive rule guardian" />
++        </service>
+         <service
+             android:name=".tile.NewChatTileService"
+             android:exported="true"
+@@ -256,6 +279,24 @@
                  android:value="Runs the user's local DeepSeek Harness agent server" />
          </service>
  
@@ -314,7 +329,7 @@ index 1473ba24..6029d848 100644
          <!-- Keeps the floating pet's process up when only remote hosts are used (pet/PetOverlayService.kt). -->
          <service
              android:name=".pet.PetOverlayService"
-@@ -294,7 +327,7 @@
+@@ -294,7 +335,7 @@
              android:name=".phone.background.AdbPairingNotification$Receiver"
              android:exported="false">
              <intent-filter>
@@ -323,7 +338,7 @@ index 1473ba24..6029d848 100644
              </intent-filter>
          </receiver>
  
-@@ -327,6 +360,14 @@
+@@ -327,6 +368,14 @@
          </receiver>
          <service android:name=".phone.background.PrivilegedKeepJob" android:permission="android.permission.BIND_JOB_SERVICE" android:exported="false" />
  
@@ -338,7 +353,7 @@ index 1473ba24..6029d848 100644
          <!-- Chat artifacts: hands one file at a time to the app that opens it (files/FilesPlugin.kt). -->
          <provider
              android:name="androidx.core.content.FileProvider"
-@@ -348,6 +389,44 @@
+@@ -348,6 +397,44 @@
              android:name="com.google.mlkit.common.internal.MlKitInitProvider"
              android:authorities="${applicationId}.mlkitinitprovider"
              tools:node="remove" />
@@ -384,7 +399,7 @@ index 1473ba24..6029d848 100644
      <!-- Required to query activities that can process text, see:
           https://developer.android.com/training/package-visibility and
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt
-index f7f94904..412abe3e 100644
+index f7f94904..d0ea0a04 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt
 @@ -8,6 +8,7 @@ import android.content.res.Configuration
@@ -441,9 +456,12 @@ index f7f94904..412abe3e 100644
      override fun onConfigurationChanged(newConfig: Configuration) {
          super.onConfigurationChanged(newConfig)
          // Light / dark: a custom launch screen's plain splash colour (the page's) may change with it.
-@@ -117,6 +143,21 @@ class MainActivity : FlutterActivity() {
+@@ -116,7 +142,24 @@ class MainActivity : FlutterActivity() {
+ 
      override fun onResume() {
          super.onResume()
++        // 打开空空 = 见到人：主动规则的「多久没出现」从这里重置，且落盘跨重启有效。
++        runCatching { io.github.ccch1mneyyy.dsh_app.phone.PhoneRegistry.markSeen(applicationContext) }
          io.github.ccch1mneyyy.dsh_app.phone.background.BackgroundControl.get(applicationContext).restoreKeptChannel()
 +        // 熄屏唤醒: the wake word brought the app up while the screen was off; the call page is
 +        // about to be pushed, so the screen comes on and the keyguard does not sit on top of it.
@@ -463,7 +481,7 @@ index f7f94904..412abe3e 100644
          inForeground = true
          // Coming back counts as activity: the first frames may not be scheduled yet.
          framesActive = true
-@@ -188,10 +229,36 @@ class MainActivity : FlutterActivity() {
+@@ -188,10 +231,36 @@ class MainActivity : FlutterActivity() {
                      applyRefreshRate()
                      result.success(null)
                  }
@@ -501,7 +519,7 @@ index f7f94904..412abe3e 100644
                      )
                      result.success(null)
                  }
-@@ -213,7 +280,39 @@ class MainActivity : FlutterActivity() {
+@@ -213,7 +282,39 @@ class MainActivity : FlutterActivity() {
      /** Flutter produced a frame recently (see RefreshRateService): auto mode follows it. */
      private var framesActive = true
  
@@ -1094,10 +1112,10 @@ index 00000000..0a7a277b
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt
 new file mode 100644
-index 00000000..b1eb32d3
+index 00000000..991463a5
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt
-@@ -0,0 +1,331 @@
+@@ -0,0 +1,341 @@
 +package io.github.ccch1mneyyy.dsh_app.companion
 +
 +import android.app.AppOpsManager
@@ -1159,7 +1177,13 @@ index 00000000..b1eb32d3
 +    fun start() {
 +        if (ticking) return
 +        ticking = true
++        // 有规则就常驻前台保活：12 小时空窗里检查循环也得活着。
++        syncKeepAlive()
 +        tick()
++    }
++
++    private fun syncKeepAlive() {
++        runCatching { ProactiveKeepAliveService.sync(context, rules().isNotEmpty()) }
 +    }
 +
 +    fun stop() {
@@ -1185,6 +1209,7 @@ index 00000000..b1eb32d3
 +        val next = rules() + rule
 +        if (next.size > 50) return mapOf("ok" to false, "reason" to "tooMany")
 +        prefs.edit().putString(K_RULES, encode(next)).apply()
++        syncKeepAlive()
 +        return mapOf("ok" to true, "rule" to ruleToJson(rule))
 +    }
 +
@@ -1212,6 +1237,7 @@ index 00000000..b1eb32d3
 +    fun removeRule(id: String) {
 +        prefs.edit().putString(K_RULES, encode(rules().filterNot { it.id == id })).apply()
 +        callTasks.remove(id)
++        syncKeepAlive()
 +    }
 +
 +    /** 检查频率（分钟），机主直接填数字。 */
@@ -1272,7 +1298,9 @@ index 00000000..b1eb32d3
 +    }
 +
 +    private fun idleHours(): Long {
-+        val last = PhoneRegistry.lastInteractionAt
++        // 内存值可能因进程重启丢失：再读一次落盘的时间戳，取较新的。
++        val persisted = runCatching { prefs.getLong("lastSeenAt", 0L) }.getOrDefault(0L)
++        val last = maxOf(PhoneRegistry.lastInteractionAt, persisted)
 +        if (last <= 0L) return 0L
 +        return (System.currentTimeMillis() - last) / 3_600_000L
 +    }
@@ -1302,7 +1330,7 @@ index 00000000..b1eb32d3
 +                "started" -> { task.active = true; task.replied = false }
 +                "uttered" -> {
 +                    if (task.active) task.replied = true
-+                    PhoneRegistry.lastInteractionAt = System.currentTimeMillis()
++                    PhoneRegistry.markSeen(context)
 +                }
 +                "ended" -> {
 +                    if (task.active) {
@@ -1427,6 +1455,82 @@ index 00000000..b1eb32d3
 +        const val K_SILENCE = "silence_seconds"
 +        val CONDITIONS = setOf("screenMinutes", "idleHours", "dailyAt", "free")
 +        val ACTIONS = setOf("popup", "notify", "voiceCall", "free")
++    }
++}
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveKeepAlive.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveKeepAlive.kt
+new file mode 100644
+index 00000000..95a6123a
+--- /dev/null
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveKeepAlive.kt
+@@ -0,0 +1,70 @@
++package io.github.ccch1mneyyy.dsh_app.companion
++
++import android.app.Notification
++import android.app.NotificationChannel
++import android.app.NotificationManager
++import android.app.PendingIntent
++import android.app.Service
++import android.content.Context
++import android.content.Intent
++import android.content.pm.ServiceInfo
++import android.os.Build
++import android.os.IBinder
++import io.github.ccch1mneyyy.dsh_app.MainActivity
++
++/**
++ * 主动规则的守护：有规则时常驻一条低优先级通知把进程留在前台，
++ * 让每分钟的「规则检查」在 12 小时空窗里也能按时跑（否则被系统冻结，规则永远不触发）。
++ * 没有规则就停，不白占通知栏。
++ */
++class ProactiveKeepAliveService : Service() {
++    override fun onBind(intent: Intent?): IBinder? = null
++
++    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
++        runCatching {
++            val id = NOTIFY_ID
++            val n = notification()
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
++                startForeground(id, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
++            } else {
++                startForeground(id, n)
++            }
++        }
++        return START_STICKY
++    }
++
++    private fun notification(): Notification {
++        val nm = getSystemService(NotificationManager::class.java)
++        nm.createNotificationChannel(
++            NotificationChannel(CHANNEL, "主动规则守护", NotificationManager.IMPORTANCE_MIN))
++        val open = PendingIntent.getActivity(
++            this, 0, Intent(this, MainActivity::class.java),
++            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
++        )
++        return Notification.Builder(this, CHANNEL)
++            .setSmallIcon(android.R.drawable.ic_popup_reminder)
++            .setContentTitle("主动规则在守护")
++            .setContentText("按你写的规则检查要不要提醒或来电")
++            .setContentIntent(open)
++            .setOngoing(true)
++            .build()
++    }
++
++    companion object {
++        private const val CHANNEL = "proactive-keepalive"
++        private const val NOTIFY_ID = 2913
++
++        /** 有规则就开、没规则就停。可安全重复调用。 */
++        fun sync(context: Context, hasRules: Boolean) {
++            val intent = Intent(context, ProactiveKeepAliveService::class.java)
++            runCatching {
++                if (hasRules) {
++                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent)
++                    else context.startService(intent)
++                } else {
++                    context.stopService(intent)
++                }
++            }
++        }
 +    }
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/diagnostics/SystemImeEvidence.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/diagnostics/SystemImeEvidence.kt
@@ -2039,7 +2143,7 @@ index 00000000..175e47b7
 +    }
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneContracts.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneContracts.kt
-index 612f94d1..c965e71e 100644
+index 612f94d1..5474e40b 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneContracts.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneContracts.kt
 @@ -45,6 +45,8 @@ data class ScreenSnapshot(
@@ -2382,7 +2486,7 @@ index 612f94d1..c965e71e 100644
      /** Overlay gate when the accessibility service runs, else the notification gate. */
      @Volatile var overlayGate: UserGate? = null
      @Volatile var notificationGate: UserGate? = null
-@@ -369,6 +663,30 @@ object PhoneRegistry {
+@@ -369,6 +663,48 @@ object PhoneRegistry {
       */
      @Volatile var unlocks: () -> PhoneUnlocks = { PhoneUnlocks() }
  
@@ -2401,8 +2505,26 @@ index 612f94d1..c965e71e 100644
 +    /** 主动陪伴（定时问候/用屏提醒/深夜关心）。PhonePlugin 在 attach 时创建。 */
 +    @Volatile var proactive: io.github.ccch1mneyyy.dsh_app.companion.ProactiveCare? = null
 +
-+    /** 最后一次跟空空互动（说话/发消息）的墙钟毫秒；0=还没有。 */
++    /** 最后一次「见到人」（说话/发消息/打开空空）的墙钟毫秒；0=还没有。落盘，进程重启不丢。 */
 +    @Volatile var lastInteractionAt: Long = 0L
++
++    /** 记一次「见到人」：内存 + 磁盘都写，规则评估跨重启仍然准。 */
++    fun markSeen(context: android.content.Context, at: Long = System.currentTimeMillis()) {
++        lastInteractionAt = at
++        runCatching {
++            context.getSharedPreferences("dsh_phone", android.content.Context.MODE_PRIVATE)
++                .edit().putLong("lastSeenAt", at).apply()
++        }
++    }
++
++    /** 进程起来时把落盘的时间戳读回内存。 */
++    fun restoreSeen(context: android.content.Context) {
++        runCatching {
++            val at = context.getSharedPreferences("dsh_phone", android.content.Context.MODE_PRIVATE)
++                .getLong("lastSeenAt", 0L)
++            if (at > lastInteractionAt) lastInteractionAt = at
++        }
++    }
 +
 +    /** 主动陪伴的弹窗通道（未接时退回通知）。 */
 +    @Volatile var showProactive: ((String) -> Boolean)? = null
@@ -4615,7 +4737,7 @@ index 6c701851..99136eda 100644
          private val WRITES = setOf(FOCUS_TEXT, PhoneToolCatalog.TAP, PhoneToolCatalog.TYPE, PhoneToolCatalog.TAP_XY, PhoneToolCatalog.OPEN)
          /** An uncertain effect call tightens draft eligibility; it does not prove input was dispatched. */
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
-index 4a76535f..bf2cef94 100644
+index 4a76535f..529d50ef 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 @@ -2,7 +2,17 @@ package io.github.ccch1mneyyy.dsh_app.phone
@@ -4666,7 +4788,7 @@ index 4a76535f..bf2cef94 100644
      private lateinit var control: PhoneControl
      private var activity: ActivityPluginBinding? = null
      private var sink: ((Map<String, Any?>) -> Unit)? = null
-@@ -67,6 +86,9 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -67,18 +86,390 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          val choices: List<PhoneSkillReplayApps.Choice>)
      private var skillInspection: SkillInspection? = null
      private var skillSelectionRequest = Any()
@@ -4676,7 +4798,11 @@ index 4a76535f..bf2cef94 100644
      private val privilegedActions = PrivilegedActionGate()
  
      override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
-@@ -77,8 +99,376 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+         appContext = binding.applicationContext
++        PhoneRegistry.restoreSeen(appContext)
+         control = PhoneControl.get(appContext)
+         skillClient = control.skillDrafts.attachClient()
+         (appContext as Application).registerActivityLifecycleCallbacks(previewLifecycle)
          promptOwner = Any()
          attached = true
          control.background.restoreKeptChannel()
@@ -5053,7 +5179,7 @@ index 4a76535f..bf2cef94 100644
          previewEvents = EventChannel(binding.binaryMessenger, "dsh/phone/preview").also { channel ->
              channel.setStreamHandler(object : EventChannel.StreamHandler {
                  override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
-@@ -103,9 +493,99 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -103,9 +494,99 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          }
      }
  
@@ -5153,7 +5279,7 @@ index 4a76535f..bf2cef94 100644
          skillSelectionRequest = Any()
          skillInspection = null
          skillClient?.let { control.skillReplaySelections.retireClient(it); control.skillDrafts.retireClient(it) }
-@@ -123,6 +603,11 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -123,6 +604,11 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          events.setStreamHandler(null)
          sink?.let { control.removeSink(it) }
          sink = null
@@ -5165,7 +5291,7 @@ index 4a76535f..bf2cef94 100644
      }
  
      override fun onAttachedToActivity(binding: ActivityPluginBinding) {
-@@ -167,6 +652,27 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -167,6 +653,27 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          }
      }
  
@@ -5193,7 +5319,7 @@ index 4a76535f..bf2cef94 100644
      /** Both async control work and the status capture lane finish on the original main handler. */
      private fun complete(result: MethodChannel.Result, value: Result<Any?>) {
          main.post {
-@@ -219,6 +725,126 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -219,6 +726,126 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  else async(result) { control.shell.connect(port) }
              }
              "androidShellStop" -> { control.shell.cancelAll(); result.success(true) }
@@ -5267,7 +5393,7 @@ index 4a76535f..bf2cef94 100644
 +                result.success(true)
 +            }
 +            "touchInteraction" -> {
-+                PhoneRegistry.lastInteractionAt = System.currentTimeMillis()
++                PhoneRegistry.markSeen(appContext)
 +                result.success(true)
 +            }
 +            "teachStart" -> {
@@ -5320,7 +5446,7 @@ index 4a76535f..bf2cef94 100644
              "acknowledgeTaskInterruption" -> async(result) {
                  (call.argument<Any?>("batchToken") as? String)?.let(control::acknowledgeTaskInterruption) == true
              }
-@@ -237,9 +863,55 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -237,9 +864,55 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  if (enabled == null) result.success(false)
                  else async(result, shortControl = true) { control.setSkillSavePrompt(enabled) }
              }
@@ -5376,7 +5502,7 @@ index 4a76535f..bf2cef94 100644
              "discardSkillReplay" -> {
                  val args = call.arguments as? Map<*, *>
                  val id = args?.get("invocation") as? String
-@@ -249,6 +921,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -249,6 +922,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  result.success(if (removed) mapOf("kind" to "discarded") else replayRejected("stale"))
              }
              "setBackgroundPreview" -> result.success(control.preview.setEnabled(call.argument<Boolean>("enabled") == true))
@@ -5480,7 +5606,7 @@ index 4a76535f..bf2cef94 100644
              "setBackgroundKeep" -> {
                  val selected = call.argument<String>("mode").orEmpty()
                  val enabled = call.argument<Boolean>("enabled") == true
-@@ -388,6 +1157,161 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -388,6 +1158,161 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          control.skillDrafts.clientCurrent(value.client) && control.skillDrafts.currentEpoch() == value.epoch &&
          value.origin.runtime.phoneSkillOriginCurrent(value.origin)
  
@@ -116619,7 +116745,7 @@ index 00000000..d20d2a07
 +}
 diff --git a/app/lib/phone/proactive_scheduler.dart b/app/lib/phone/proactive_scheduler.dart
 new file mode 100644
-index 00000000..8ea51524
+index 00000000..ade1f971
 --- /dev/null
 +++ b/app/lib/phone/proactive_scheduler.dart
 @@ -0,0 +1,71 @@
@@ -116677,7 +116803,7 @@ index 00000000..8ea51524
 +    final lines = [
 +      '【主动规则后台检查，不要当成用户消息回复】',
 +      '现在时间：${now.hour} 点 ${now.minute} 分（周${now.weekday}）。',
-+      '机主最近互动：${status['idleHours'] ?? '未知'} 小时前。',
++      '机主最近出现（打开空空 App、说话或发消息都算）：${status['idleHours'] ?? '未知'} 小时前；一直不出现也按这个数判断。',
 +      '屏幕近 3 小时使用：${status['screenMinutes'] ?? '未知'} 分钟。',
 +      (status['unrepliedCalls'] as List?)?.isNotEmpty == true
 +          ? '最近的语音来电机主没有回应，规则文案是：${(status['unrepliedCalls'] as List).join('；')}。是否重拨、多久后重拨，按规则文案自己判断（可用 schedule_action 安排）。'
