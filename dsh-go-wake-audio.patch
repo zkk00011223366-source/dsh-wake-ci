@@ -1,9 +1,9 @@
 From: dsh <dsh@local>
-Date: Sun, 29 Nov 2026 23:07:29 +0800
-Subject: [PATCH] 空空: 开发者模式配置层+静默细条来电+主动来电全权+proactive_rules+轨迹语义+唤醒细条+助手指令+前置
+Date: Mon, 30 Nov 2026 00:10:25 +0800
+Subject: [PATCH] 空空: 来电隐藏统一入口+开发者模式+静默细条+主动来电全权+proactive_rules+轨迹语义+唤醒细条+助手指令+前置
 
  tooling/build-wake-apk.sh                          |   68 +
- 461 files changed, 34401 insertions(+), 1635 deletions(-)
+ 461 files changed, 34420 insertions(+), 1635 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -399,7 +399,7 @@ index 1473ba24..1147294f 100644
      <!-- Required to query activities that can process text, see:
           https://developer.android.com/training/package-visibility and
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt
-index f7f94904..08335aa4 100644
+index f7f94904..6ce03a1e 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt
 @@ -8,6 +8,7 @@ import android.content.res.Configuration
@@ -519,7 +519,7 @@ index f7f94904..08335aa4 100644
                      )
                      result.success(null)
                  }
-@@ -213,7 +282,42 @@ class MainActivity : FlutterActivity() {
+@@ -213,7 +282,46 @@ class MainActivity : FlutterActivity() {
      /** Flutter produced a frame recently (see RefreshRateService): auto mode follows it. */
      private var framesActive = true
  
@@ -532,6 +532,10 @@ index f7f94904..08335aa4 100644
 +        // 用户 03:1x 明确要求恢复）。入口仍是 MainActivity（导出、系统 AI 键能启动；
 +        // EntryActivity 非导出会被系统拦），转发成通话入口走 ShortcutsPlugin 的 call 流程。
 +        io.github.ccch1mneyyy.dsh_app.wake.WakeTrace.log("main: voice_call seen ($source), rewriting to call entry (4os)")
++        // 隐藏开关：AI 键/通话入口把 App 拉起来后立刻退回后台，屏幕上只留细条。
++        if (io.github.ccch1mneyyy.dsh_app.phone.PhoneRegistry.proactiveCallHidden(applicationContext)) {
++            moveTaskToBack(true)
++        }
 +        incoming.action = io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.ACTION_ENTRY
 +        incoming.putExtra(
 +            io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_KIND,
@@ -1122,10 +1126,10 @@ index 00000000..09a0fb50
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt
 new file mode 100644
-index 00000000..7e323862
+index 00000000..6c6e6b4c
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt
-@@ -0,0 +1,403 @@
+@@ -0,0 +1,396 @@
 +package io.github.ccch1mneyyy.dsh_app.companion
 +
 +
@@ -1202,20 +1206,13 @@ index 00000000..7e323862
 +        }
 +    }
 +
-+    /** 来电显示方式：开发者配置 hidden_calls 优先（on 强制细条 / off 强制全屏），auto 跟随设置开关。 */
-+    private fun hiddenPref(): Boolean {
-+        val root = io.github.ccch1mneyyy.dsh_app.runtime.RuntimeController.get(context).settingsRoot()
-+        val cfg = root?.let { io.github.ccch1mneyyy.dsh_app.runtime.AppConfig.read(it) }
-+            ?: io.github.ccch1mneyyy.dsh_app.runtime.AppConfig.DEFAULTS
-+        return when (cfg[io.github.ccch1mneyyy.dsh_app.runtime.AppConfig.KEY_HIDDEN_CALLS]) {
-+            "on" -> true
-+            "off" -> false
-+            else -> runCatching {
-+                val p = context.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
-+                val raw = p.getString("flutter.speech_call_v1", null) ?: return@runCatching false
-+                org.json.JSONObject(raw).optBoolean("hidden", false)
-+            }.getOrDefault(false)
-+        }
++    private fun hiddenPref(): Boolean = PhoneRegistry.proactiveCallHidden(context)
++
++    /** 模型 voice_call 工具的路由：按隐藏开关决定全屏响铃还是静默细条。 */
++    fun voiceCallText(text: String): Boolean {
++        val rule = Rule(UUID.randomUUID().toString(), "dailyAt", 0, "voiceCall", text)
++        voiceCall(rule)
++        return true
 +    }
 +
 +    fun start() {
@@ -2215,7 +2212,7 @@ index 00000000..175e47b7
 +    }
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneContracts.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneContracts.kt
-index 612f94d1..01ebdcf2 100644
+index 612f94d1..bb4c6402 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneContracts.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneContracts.kt
 @@ -45,6 +45,8 @@ data class ScreenSnapshot(
@@ -2271,7 +2268,7 @@ index 612f94d1..01ebdcf2 100644
  }
  
  data class ConfirmRequest(
-@@ -346,13 +360,296 @@ interface ControlListener {
+@@ -346,13 +360,312 @@ interface ControlListener {
      fun onAccessibilityChanged(connected: Boolean) {}
  }
  
@@ -2301,6 +2298,22 @@ index 612f94d1..01ebdcf2 100644
   * connect and clear on disconnect; the bridge reads these on every call.
   */
  object PhoneRegistry {
++    /** 来电是否应隐藏：开发者配置 hidden_calls 优先，auto 跟随语音通话设置开关。 */
++    fun proactiveCallHidden(context: android.content.Context): Boolean {
++        val root = io.github.ccch1mneyyy.dsh_app.runtime.RuntimeController.get(context).settingsRoot()
++        val cfg = root?.let { io.github.ccch1mneyyy.dsh_app.runtime.AppConfig.read(it) }
++            ?: io.github.ccch1mneyyy.dsh_app.runtime.AppConfig.DEFAULTS
++        return when (cfg[io.github.ccch1mneyyy.dsh_app.runtime.AppConfig.KEY_HIDDEN_CALLS]) {
++            "on" -> true
++            "off" -> false
++            else -> runCatching {
++                val p = context.getSharedPreferences("FlutterSharedPreferences", android.content.Context.MODE_PRIVATE)
++                val raw = p.getString("flutter.speech_call_v1", null) ?: return@runCatching false
++                org.json.JSONObject(raw).optBoolean("hidden", false)
++            }.getOrDefault(false)
++        }
++    }
++
 +    /** AI 指定的"后台屏"：在虚拟屏里干活但不弹窗口（11:0x 三通道）。 */
 +    @Volatile var backgroundSilent: Boolean = false
 +
@@ -2568,7 +2581,7 @@ index 612f94d1..01ebdcf2 100644
      /** Overlay gate when the accessibility service runs, else the notification gate. */
      @Volatile var overlayGate: UserGate? = null
      @Volatile var notificationGate: UserGate? = null
-@@ -369,6 +666,48 @@ object PhoneRegistry {
+@@ -369,6 +682,48 @@ object PhoneRegistry {
       */
      @Volatile var unlocks: () -> PhoneUnlocks = { PhoneUnlocks() }
  
@@ -2618,7 +2631,7 @@ index 612f94d1..01ebdcf2 100644
  }
  
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
-index 2fc7cd59..201f7219 100644
+index 2fc7cd59..9bac3608 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
 @@ -52,6 +52,8 @@ import java.util.concurrent.TimeUnit
@@ -2796,7 +2809,7 @@ index 2fc7cd59..201f7219 100644
              "a11yKeeper" to keeperStatus(),
              "task" to tasks.snapshot().toMap(),
              "taskInterruption" to taskJournal.status(),
-@@ -943,16 +977,552 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -943,16 +977,558 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
      override fun shownControls(): TaskControls? =
          displaySelection.controls { task, owner, reason -> stopOwner(task, owner, reason) }
  
@@ -3335,6 +3348,12 @@ index 2fc7cd59..201f7219 100644
 +    }
 +
 +    override fun proactiveVoiceCall(text: String, done: (Boolean) -> Unit) {
++        val care = PhoneRegistry.proactive
++        if (care != null && PhoneRegistry.proactiveCallHidden(app)) {
++            // 隐藏：不拉 App，后台起通话只出细条（同规则来电的静默路）。
++            done(care.voiceCallText(text))
++            return
++        }
 +        done(runCatching {
 +            val intent = android.content.Intent(app, io.github.ccch1mneyyy.dsh_app.MainActivity::class.java)
 +                .setAction("io.github.ccch1mneyyy.kongkong.action.VOICE_CALL")
@@ -3351,7 +3370,7 @@ index 2fc7cd59..201f7219 100644
      override fun isLocked(): Boolean {
          val km = app.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
          val power = app.getSystemService(Context.POWER_SERVICE) as PowerManager
-@@ -990,7 +1560,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -990,7 +1566,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
          if (screen != PhoneScreen.BACKGROUND) return null
          background.endTask(owner.taskId)
          // l10n:keep agent stop reason
@@ -3360,7 +3379,7 @@ index 2fc7cd59..201f7219 100644
      }
  
      override fun a11yState(): A11yState = when {
-@@ -999,18 +1569,121 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -999,18 +1575,121 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
          else -> A11yState.DISABLED
      }
  
