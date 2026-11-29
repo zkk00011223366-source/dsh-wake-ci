@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Sun, 29 Nov 2026 20:38:20 +0800
-Subject: [PATCH] 空空: 破甲+码点+通话细条+规则会话+相机压缩与前置+轨迹+记忆
+Date: Sun, 29 Nov 2026 20:51:32 +0800
+Subject: [PATCH] 空空: 通话隐藏全入口+坐标回退+前置+破甲+码点+规则会话+相机压缩
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 456 files changed, 33067 insertions(+), 1462 deletions(-)
+ 456 files changed, 33104 insertions(+), 1462 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -6901,7 +6901,7 @@ index 0d55002e..4cbc7000 100644
          return after(before, latest, gen, what)
      }
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/a11y/PhoneA11yService.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/a11y/PhoneA11yService.kt
-index 8aa204bc..944812b1 100644
+index 8aa204bc..808db9b3 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/a11y/PhoneA11yService.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/a11y/PhoneA11yService.kt
 @@ -19,8 +19,10 @@ import android.os.Build
@@ -6915,21 +6915,52 @@ index 8aa204bc..944812b1 100644
  import io.github.ccch1mneyyy.dsh_app.phone.PhoneRegistry
  import io.github.ccch1mneyyy.dsh_app.phone.PhoneTasks
  
-@@ -109,6 +111,13 @@ class PhoneA11yService : AccessibilityService() {
+@@ -108,7 +110,44 @@ class PhoneA11yService : AccessibilityService() {
+         PhoneRegistry.controlListener?.onAccessibilityChanged(true)
      }
  
++
++    /**
++     * 点击坐标：TYPE_VIEW_CLICKED 的 source 经常是空的（很多应用不给），
++     * 这时按事件里的文字/描述在当前窗口里找节点，拿它的边界中心。
++     * 录制技能要靠这个坐标生成回放轨迹。
++     */
++    private fun clickCenter(event: AccessibilityEvent): Pair<Int, Int>? {
++        if (event.eventType != AccessibilityEvent.TYPE_VIEW_CLICKED &&
++            event.eventType != AccessibilityEvent.TYPE_VIEW_LONG_CLICKED
++        ) return null
++        runCatching {
++            val source = event.source
++            val rect = android.graphics.Rect()
++            source?.getBoundsInScreen(rect)
++            source?.recycle()
++            if (rect.width() > 0 && rect.height() > 0) return (rect.left + rect.width() / 2) to (rect.top + rect.height() / 2)
++        }
++        val needle = (event.text?.firstOrNull() ?: event.contentDescription)?.toString()?.trim().orEmpty()
++        if (needle.isEmpty()) return null
++        return runCatching {
++            val root = rootInActiveWindow ?: return null
++            val node = root.findAccessibilityNodeInfosByText(needle).firstOrNull { it.isVisibleToUser }
++            val rect = android.graphics.Rect()
++            node?.getBoundsInScreen(rect)
++            root.recycle()
++            if (node != null && rect.width() > 0 && rect.height() > 0) (rect.left + rect.width() / 2) to (rect.top + rect.height() / 2)
++            else null
++        }.getOrNull()
++    }
++
      override fun onAccessibilityEvent(event: AccessibilityEvent?) {
 +        if (event != null) {
 +            val teach = PhoneRegistry.teach
 +            if (teach != null && teach.wantsEvents()) {
 +                val display = runCatching { event.displayId }.getOrDefault(0)
-+                teach.offer(event, display)
++                teach.offer(event, display, clickCenter(event))
 +            }
 +        }
          clock.tick(event?.packageName)
          // A keyboard coming or going moves the control clear of it.
          if (event?.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) overlay?.onWindowsChanged()
-@@ -128,6 +137,24 @@ class PhoneA11yService : AccessibilityService() {
+@@ -128,6 +167,24 @@ class PhoneA11yService : AccessibilityService() {
          Log.i(TAG, "accessibility feedback interrupted; phone task unchanged")
      }
  
@@ -14195,10 +14226,10 @@ index 00000000..7a3383f5
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/teach/TeachRuntime.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/teach/TeachRuntime.kt
 new file mode 100644
-index 00000000..a3293cdb
+index 00000000..aacb8b11
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/teach/TeachRuntime.kt
-@@ -0,0 +1,255 @@
+@@ -0,0 +1,257 @@
 +package io.github.ccch1mneyyy.dsh_app.phone.teach
 +
 +import android.content.Context
@@ -14254,10 +14285,10 @@ index 00000000..a3293cdb
 +    fun blocksTasks(): Boolean = session?.phase?.blocksTasks() == true
 +
 +    /** 无障碍事件抄成步骤；非采集期直接丢弃。 */
-+    fun offer(event: AccessibilityEvent, displayId: Int) {
++    fun offer(event: AccessibilityEvent, displayId: Int, click: Pair<Int, Int>? = null) {
 +        val cur = session ?: return
 +        if (!cur.phase.collects()) return
-+        val observation = TeachEvents.capture(event, displayId) ?: return
++        val observation = TeachEvents.capture(event, displayId, click) ?: return
 +        val next = TeachTrace.reduce(cur, observation, appContext.packageName)
 +        if (next === cur) return
 +        val grew = next.steps.size != cur.steps.size || next.phase != cur.phase
@@ -14405,7 +14436,7 @@ index 00000000..a3293cdb
 +
 +/** 把一次无障碍事件抄成纯数据。不保留节点，不写日志。 */
 +internal object TeachEvents {
-+    fun capture(event: AccessibilityEvent, displayId: Int): TeachObservation? {
++    fun capture(event: AccessibilityEvent, displayId: Int, click: Pair<Int, Int>? = null): TeachObservation? {
 +        val kind = when (event.eventType) {
 +            AccessibilityEvent.TYPE_VIEW_CLICKED -> TeachEventKind.Click
 +            AccessibilityEvent.TYPE_VIEW_LONG_CLICKED -> TeachEventKind.LongClick
@@ -14422,7 +14453,7 @@ index 00000000..a3293cdb
 +        return try {
 +            val password = event.isPassword || source?.isPassword == true
 +            val raw = if (password) null else event.text?.joinToString(" ")?.take(200)?.takeIf { it.isNotBlank() }
-+            val center = if (!password && (kind == TeachEventKind.Click || kind == TeachEventKind.LongClick)) {
++            val own = if (!password && (kind == TeachEventKind.Click || kind == TeachEventKind.LongClick)) {
 +                runCatching {
 +                    val rect = android.graphics.Rect()
 +                    source?.getBoundsInScreen(rect)
@@ -14431,6 +14462,8 @@ index 00000000..a3293cdb
 +                    } else null
 +                }.getOrNull()
 +            } else null
++            // source 空：用服务层按文字找到的节点中心。
++            val center = own ?: if (!password) click else null
 +            TeachObservation(
 +                atMs = event.eventTime,
 +                kind = kind,
@@ -107601,7 +107634,7 @@ index 00000000..8e1a253a
 +/// 全局导航键：通话悬浮球等"不挂在某个页面下"的入口用它在任何界面 push/pop。
 +final GlobalKey<NavigatorState> appNavigatorKey = GlobalKey<NavigatorState>();
 diff --git a/app/lib/l10n/app_en.arb b/app/lib/l10n/app_en.arb
-index e1de7125..1ec05803 100644
+index e1de7125..0ef9b4ef 100644
 --- a/app/lib/l10n/app_en.arb
 +++ b/app/lib/l10n/app_en.arb
 @@ -498,6 +498,105 @@
@@ -107890,7 +107923,7 @@ index e1de7125..1ec05803 100644
 +  "speechWakeFreshChat": "Start a new chat on wake",
 +  "speechWakeFreshChatHint": "Off: continue the last one; on: a fresh conversation every time (wake word and AI key alike)",
 +  "speechCallHidden": "Start calls hidden (sliver only)",
-+  "speechCallHiddenHint": "When on, a call starts as a thin sliver at the screen edge and keeps talking; tap it to open the full page. Proactive calls always start as a sliver.",
++  "speechCallHiddenHint": "When on, every call — yours or started by a rule — begins as a thin sliver at the screen edge and keeps talking; tap the sliver to show the card, then tap the card to reopen the call page.",
    "starPromptTitle": "{hours, plural, =0{I’ve kept you company in DSH Go for half an hour now~} =1{I’ve kept you company in DSH Go for an hour now~} other{I’ve kept you company in DSH Go for {hours} hours now~}}",
    "starPromptBody": "DSH Go is free and open source. If it’s made your phone a little nicer to use, please give it a Star — it means so much to this little whale!",
    "starPromptPlea": "Pretty please~ It really matters!!",
@@ -107903,7 +107936,7 @@ index e1de7125..1ec05803 100644
    "wallpaperPreview": "Preview",
    "wallpaperFooter": "Shown on home, in chats and in the drawer. Lighten applies in light mode, Dim in dark mode; text always stays clear. PNG, JPEG or WebP, up to 15 MB.",
 diff --git a/app/lib/l10n/app_zh.arb b/app/lib/l10n/app_zh.arb
-index ec1a316d..86359387 100644
+index ec1a316d..ad9769a2 100644
 --- a/app/lib/l10n/app_zh.arb
 +++ b/app/lib/l10n/app_zh.arb
 @@ -3,8 +3,8 @@
@@ -108882,7 +108915,7 @@ index ec1a316d..86359387 100644
 +  "speechWakeFreshChat": "唤醒后开新对话",
 +  "speechWakeFreshChatHint": "关：接着上次那个对话；开：每次都新建一个（唤醒词和 AI 键共用）",
 +  "speechCallHidden": "语音通话默认隐藏（只留细条）",
-+  "speechCallHiddenHint": "打开后，接起电话直接收成屏幕边上的细条，声音照常；点细条展开全屏。主动来电不受此开关影响，一律细条出现。",
++  "speechCallHiddenHint": "打开后，不管是你打的还是规则发起的通话，接起来都直接收成屏幕边上的细条，声音照常；点细条先展开卡片，再点卡片回到通话页。",
 +  "starPromptTitle": "{hours, plural, =0{本鱼已经在 空空 里陪你半个小时啦⁠~} =1{本鱼已经在 空空 里陪你一个小时啦⁠~} other{本鱼已经在 空空 里陪你 {hours} 个小时啦⁠~}}",
    "@starPromptTitle": {
      "description": "The star prompt's first line. hours is the whole hours of use so far, rounded down; 0 is half an hour (the first ask comes after 30 minutes). The word joiner keeps the ~ on the line of the word before it.",
@@ -109061,7 +109094,7 @@ index ec1a316d..86359387 100644
      "placeholders": {
        "version": {
 diff --git a/app/lib/l10n/gen/app_localizations.dart b/app/lib/l10n/gen/app_localizations.dart
-index 05ad2de7..5cfa40cc 100644
+index 05ad2de7..c3e3a43b 100644
 --- a/app/lib/l10n/gen/app_localizations.dart
 +++ b/app/lib/l10n/gen/app_localizations.dart
 @@ -113,13 +113,13 @@ abstract class L10n {
@@ -111162,7 +111195,7 @@ index 05ad2de7..5cfa40cc 100644
 +  /// No description provided for @speechCallHiddenHint.
 +  ///
 +  /// In zh, this message translates to:
-+  /// **'打开后，接起电话直接收成屏幕边上的细条，声音照常；点细条展开全屏。主动来电不受此开关影响，一律细条出现。'**
++  /// **'打开后，不管是你打的还是规则发起的通话，接起来都直接收成屏幕边上的细条，声音照常；点细条先展开卡片，再点卡片回到通话页。'**
 +  String get speechCallHiddenHint;
 +
    /// The star prompt's first line. hours is the whole hours of use so far, rounded down; 0 is half an hour (the first ask comes after 30 minutes). The word joiner keeps the ~ on the line of the word before it.
@@ -111365,7 +111398,7 @@ index 05ad2de7..5cfa40cc 100644
  
    /// No description provided for @workshopInstalledVersion.
 diff --git a/app/lib/l10n/gen/app_localizations_en.dart b/app/lib/l10n/gen/app_localizations_en.dart
-index 546fef86..76fef443 100644
+index 546fef86..4732be22 100644
 --- a/app/lib/l10n/gen/app_localizations_en.dart
 +++ b/app/lib/l10n/gen/app_localizations_en.dart
 @@ -1707,6 +1707,321 @@ class L10nEn extends L10n {
@@ -112190,7 +112223,7 @@ index 546fef86..76fef443 100644
 +
 +  @override
 +  String get speechCallHiddenHint =>
-+      'When on, a call starts as a thin sliver at the screen edge and keeps talking; tap it to open the full page. Proactive calls always start as a sliver.';
++      'When on, every call — yours or started by a rule — begins as a thin sliver at the screen edge and keeps talking; tap the sliver to show the card, then tap the card to reopen the call page.';
 +
    @override
    String starPromptTitle(int hours) {
@@ -112206,7 +112239,7 @@ index 546fef86..76fef443 100644
    String get wallpaperReplace => 'Replace picture';
  
 diff --git a/app/lib/l10n/gen/app_localizations_zh.dart b/app/lib/l10n/gen/app_localizations_zh.dart
-index c66b20de..2724a9a3 100644
+index c66b20de..dc7e0b6e 100644
 --- a/app/lib/l10n/gen/app_localizations_zh.dart
 +++ b/app/lib/l10n/gen/app_localizations_zh.dart
 @@ -19,10 +19,10 @@ class L10nZh extends L10n {
@@ -113593,7 +113626,7 @@ index c66b20de..2724a9a3 100644
 +  String get speechCallHidden => '语音通话默认隐藏（只留细条）';
 +
 +  @override
-+  String get speechCallHiddenHint => '打开后，接起电话直接收成屏幕边上的细条，声音照常；点细条展开全屏。主动来电不受此开关影响，一律细条出现。';
++  String get speechCallHiddenHint => '打开后，不管是你打的还是规则发起的通话，接起来都直接收成屏幕边上的细条，声音照常；点细条先展开卡片，再点卡片回到通话页。';
 +
    @override
    String starPromptTitle(int hours) {
@@ -115274,7 +115307,7 @@ index 8c086cd3..db8d7c95 100644
      "placeholders": {
        "skill": {
 diff --git a/app/lib/l10n/parts/speech_en.arb b/app/lib/l10n/parts/speech_en.arb
-index 1b20cf24..f07db251 100644
+index 1b20cf24..b1eb3b2f 100644
 --- a/app/lib/l10n/parts/speech_en.arb
 +++ b/app/lib/l10n/parts/speech_en.arb
 @@ -113,6 +113,7 @@
@@ -115310,10 +115343,10 @@ index 1b20cf24..f07db251 100644
 +  "speechWakeFreshChat": "Start a new chat on wake",
 +  "speechWakeFreshChatHint": "Off: continue the last one; on: a fresh conversation every time (wake word and AI key alike)",
 +  "speechCallHidden": "Start calls hidden (sliver only)",
-+  "speechCallHiddenHint": "When on, a call starts as a thin sliver at the screen edge and keeps talking; tap it to open the full page. Proactive calls always start as a sliver."
++  "speechCallHiddenHint": "When on, every call — yours or started by a rule — begins as a thin sliver at the screen edge and keeps talking; tap the sliver to show the card, then tap the card to reopen the call page."
  }
 diff --git a/app/lib/l10n/parts/speech_zh.arb b/app/lib/l10n/parts/speech_zh.arb
-index 3822fa20..ea81be23 100644
+index 3822fa20..d858b81c 100644
 --- a/app/lib/l10n/parts/speech_zh.arb
 +++ b/app/lib/l10n/parts/speech_zh.arb
 @@ -113,6 +113,7 @@
@@ -115349,7 +115382,7 @@ index 3822fa20..ea81be23 100644
 +  "speechWakeFreshChat": "唤醒后开新对话",
 +  "speechWakeFreshChatHint": "关：接着上次那个对话；开：每次都新建一个（唤醒词和 AI 键共用）",
 +  "speechCallHidden": "语音通话默认隐藏（只留细条）",
-+  "speechCallHiddenHint": "打开后，接起电话直接收成屏幕边上的细条，声音照常；点细条展开全屏。主动来电不受此开关影响，一律细条出现。"
++  "speechCallHiddenHint": "打开后，不管是你打的还是规则发起的通话，接起来都直接收成屏幕边上的细条，声音照常；点细条先展开卡片，再点卡片回到通话页。"
  }
 diff --git a/app/lib/l10n/parts/star_zh.arb b/app/lib/l10n/parts/star_zh.arb
 index e6232459..42c5ef9d 100644
@@ -119300,7 +119333,7 @@ index 0702d0ae..d5e89519 100644
          // 不知道属于哪一轮时,一条用户消息就是一轮的分界。
          close(cut: turn == null ? null : item.seq, artifactsBefore: item.seq);
 diff --git a/app/lib/ui/chat/chat_screen.dart b/app/lib/ui/chat/chat_screen.dart
-index 46d2fd32..5f8f8240 100644
+index 46d2fd32..9389b620 100644
 --- a/app/lib/ui/chat/chat_screen.dart
 +++ b/app/lib/ui/chat/chat_screen.dart
 @@ -28,6 +28,9 @@ import '../../state/streaming_pcm_state.dart';
@@ -119313,7 +119346,15 @@ index 46d2fd32..5f8f8240 100644
  import '../../state/agents_state.dart' show subagentParentProvider;
  import '../../state/attachments.dart';
  import '../../state/balance_state.dart';
-@@ -178,6 +181,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -117,6 +120,7 @@ import 'widgets/plus_panel.dart';
+ import 'widgets/quote_chip.dart';
+ import 'widgets/read_only_bar.dart';
+ import 'widgets/unknown_results_banner.dart';
++import '../../speech/speech_settings.dart';
+ 
+ /// 聊天页:玻璃顶栏 + 消息列表 + 玻璃输入条。
+ ///
+@@ -178,6 +182,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
  
    @override
    void didChangeAppLifecycleState(AppLifecycleState state) {
@@ -119328,7 +119369,7 @@ index 46d2fd32..5f8f8240 100644
      if (state == AppLifecycleState.resumed) _scheduleInteraction();
    }
  
-@@ -366,6 +377,32 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -366,6 +378,32 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      WidgetsBinding.instance.addObserver(this);
      _scheduleInteraction();
      ref.listenManual(currentSessionProvider, (_, _) => _scheduleInteraction());
@@ -119361,7 +119402,7 @@ index 46d2fd32..5f8f8240 100644
      _voice = VoiceInputController(
        input: _input,
        bridge: ref.read(voiceBridgeProvider),
-@@ -1474,33 +1511,86 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1474,33 +1512,90 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      showUsageSheet(context, sessionId: sessionId, model: model);
    }
  
@@ -119425,6 +119466,8 @@ index 46d2fd32..5f8f8240 100644
      // The call stays with the conversation it began in, whatever is opened meanwhile.
      var pinned = sessionId;
 +    diagWake('startCall: opening the call page');
++    final startHidden = mounted && (await ref.read(callSettingsProvider.notifier).ready()).hidden;
++    if (!mounted) return;
      unawaited(
        openChatCall(
          context,
@@ -119433,6 +119476,8 @@ index 46d2fd32..5f8f8240 100644
 +        // 发的是给助手的内部指令，不是把唤醒词当问题；它的回复走通话的流式朗读，
 +        // 所以 1–2 秒内就该出声，而不是安静地开一个通话页。
 +        firstWords: wakePhrase == null ? null : wakeGreetingInstruction,
++        // 设置里的「语音通话默认隐藏」对这里点麦克风/通话按钮发起的通话同样生效。
++        startMinimized: startHidden,
          session: () async {
            // Another host now: its conversation of the same id is not this call's.
            if (!mounted || ref.read(activeHostProvider) != host) return null;
@@ -119456,7 +119501,7 @@ index 46d2fd32..5f8f8240 100644
      );
    }
  
-@@ -2176,6 +2266,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -2176,6 +2271,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                                        strip: false,
                                      ),
                                    ),
