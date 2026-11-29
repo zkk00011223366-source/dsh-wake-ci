@@ -1,9 +1,9 @@
 From: dsh <dsh@local>
-Date: Mon, 30 Nov 2026 01:39:35 +0800
-Subject: [PATCH] 空空: 轨迹编码开头跳过+唤醒隐藏原生细条+AI键主动开页+开发者模式兜底+任务开始链细化+来电隐藏统一+静默细条+proactive_rules+助手指令+前置
+Date: Mon, 30 Nov 2026 02:35:04 +0800
+Subject: [PATCH] 空空: 盲放轨迹地基(真实触摸坐标)+隐藏唤醒直接说话+AI键跟隐藏开关+开发者模式异常日志+轨迹开头跳过+任务开始链+来电隐藏统一+静默细条+proactive_rules+助手指令+前置
 
  tooling/build-wake-apk.sh                          |   68 +
- 461 files changed, 34482 insertions(+), 1635 deletions(-)
+ 462 files changed, 34781 insertions(+), 1635 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -5053,7 +5053,7 @@ index 6c701851..693480e4 100644
          private val WRITES = setOf(FOCUS_TEXT, PhoneToolCatalog.TAP, PhoneToolCatalog.TYPE, PhoneToolCatalog.TAP_XY, PhoneToolCatalog.OPEN)
          /** An uncertain effect call tightens draft eligibility; it does not prove input was dispatched. */
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
-index 4a76535f..4912f21b 100644
+index 4a76535f..450973f0 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 @@ -2,7 +2,17 @@ package io.github.ccch1mneyyy.dsh_app.phone
@@ -5116,7 +5116,7 @@ index 4a76535f..4912f21b 100644
      private lateinit var control: PhoneControl
      private var activity: ActivityPluginBinding? = null
      private var sink: ((Map<String, Any?>) -> Unit)? = null
-@@ -67,18 +89,390 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -67,18 +89,392 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          val choices: List<PhoneSkillReplayApps.Choice>)
      private var skillInspection: SkillInspection? = null
      private var skillSelectionRequest = Any()
@@ -5494,7 +5494,9 @@ index 4a76535f..4912f21b 100644
          methods = MethodChannel(binding.binaryMessenger, "dsh/phone").also { it.setMethodCallHandler(this) }
          events = EventChannel(binding.binaryMessenger, "dsh/phone/events").also { it.setStreamHandler(this) }
 +        PhoneRegistry.deviceUnlock = control.deviceUnlock
-+        PhoneRegistry.teach = TeachRuntime(appContext)
++        PhoneRegistry.teach = TeachRuntime(appContext, touchSource = { ops ->
++            control.shell.touch(ops)
++        })
 +        PhoneRegistry.proactive = ProactiveCare(appContext, binding.binaryMessenger).also { it.start() }
 +        PhoneRegistry.aicall = AiCallTelecom(
 +            appContext,
@@ -5507,7 +5509,7 @@ index 4a76535f..4912f21b 100644
          previewEvents = EventChannel(binding.binaryMessenger, "dsh/phone/preview").also { channel ->
              channel.setStreamHandler(object : EventChannel.StreamHandler {
                  override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
-@@ -103,9 +497,99 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -103,9 +499,99 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          }
      }
  
@@ -5607,7 +5609,7 @@ index 4a76535f..4912f21b 100644
          skillSelectionRequest = Any()
          skillInspection = null
          skillClient?.let { control.skillReplaySelections.retireClient(it); control.skillDrafts.retireClient(it) }
-@@ -123,6 +607,11 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -123,6 +609,11 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          events.setStreamHandler(null)
          sink?.let { control.removeSink(it) }
          sink = null
@@ -5619,7 +5621,7 @@ index 4a76535f..4912f21b 100644
      }
  
      override fun onAttachedToActivity(binding: ActivityPluginBinding) {
-@@ -167,6 +656,27 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -167,6 +658,27 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          }
      }
  
@@ -5647,7 +5649,7 @@ index 4a76535f..4912f21b 100644
      /** Both async control work and the status capture lane finish on the original main handler. */
      private fun complete(result: MethodChannel.Result, value: Result<Any?>) {
          main.post {
-@@ -219,6 +729,140 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -219,6 +731,140 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  else async(result) { control.shell.connect(port) }
              }
              "androidShellStop" -> { control.shell.cancelAll(); result.success(true) }
@@ -5788,7 +5790,7 @@ index 4a76535f..4912f21b 100644
              "acknowledgeTaskInterruption" -> async(result) {
                  (call.argument<Any?>("batchToken") as? String)?.let(control::acknowledgeTaskInterruption) == true
              }
-@@ -237,9 +881,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -237,9 +883,104 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  if (enabled == null) result.success(false)
                  else async(result, shortControl = true) { control.setSkillSavePrompt(enabled) }
              }
@@ -5844,7 +5846,8 @@ index 4a76535f..4912f21b 100644
 +                result.success(values.keys.map { key ->
 +                    mapOf("key" to key, "value" to values[key], "default" to defaults[key], "desc" to descs[key])
 +                })
-+            }.getOrElse {
++            }.getOrElse { e ->
++                WakeTrace.log("dev-config: get failed err=" + e.javaClass.simpleName + ":" + e.message)
 +                result.success(emptyList<Map<String, Any?>>())
 +            }
 +            "appConfigSet" -> {
@@ -5892,7 +5895,7 @@ index 4a76535f..4912f21b 100644
              "discardSkillReplay" -> {
                  val args = call.arguments as? Map<*, *>
                  val id = args?.get("invocation") as? String
-@@ -249,6 +987,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -249,6 +990,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  result.success(if (removed) mapOf("kind" to "discarded") else replayRejected("stale"))
              }
              "setBackgroundPreview" -> result.success(control.preview.setEnabled(call.argument<Boolean>("enabled") == true))
@@ -5996,7 +5999,7 @@ index 4a76535f..4912f21b 100644
              "setBackgroundKeep" -> {
                  val selected = call.argument<String>("mode").orEmpty()
                  val enabled = call.argument<Boolean>("enabled") == true
-@@ -388,6 +1223,165 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -388,6 +1226,165 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          control.skillDrafts.clientCurrent(value.client) && control.skillDrafts.currentEpoch() == value.epoch &&
          value.origin.runtime.phoneSkillOriginCurrent(value.origin)
  
@@ -12587,10 +12590,10 @@ index fd659fd4..60f1d157 100644
      const val COUNTER_ID = "phone_selfcheck_target_counter"
      const val BUTTON_ID = "phone_selfcheck_target_button"
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/shell/AndroidShellController.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/shell/AndroidShellController.kt
-index 6e2068f1..3485982f 100644
+index 6e2068f1..f0d6ef3d 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/shell/AndroidShellController.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/shell/AndroidShellController.kt
-@@ -68,6 +68,23 @@ class AndroidShellController(context: Context, private val onChanged: () -> Unit
+@@ -68,8 +68,32 @@ class AndroidShellController(context: Context, private val onChanged: () -> Unit
      }
  
      fun requestShizukuPermission(): Boolean = shizuku.requestPermission()
@@ -12613,12 +12616,21 @@ index 6e2068f1..3485982f 100644
 +
      fun startAdbPairing(): Map<String, Any?> = adb.startPairing()
  
++    /** 教学录制用的真实触摸坐标（读 /dev/input 原始流，Shizuku 后端才有）。 */
++    fun touch(values: Map<String, Any?>): Map<String, Any?> {
++        val link = synchronized(guard) { readyLink?.takeIf { it.alive() } }
++            ?: return mapOf("ok" to false, "reason" to "notConnected")
++        return runCatching { link.call(values) }.getOrElse { mapOf("ok" to false, "reason" to "transportLost") }
++    }
++
      fun pairAdb(code: String, port: Int?): Map<String, Any?> {
+         val ticket = synchronized(guard) {
+             if (setupBusy || active != null) return mapOf("ok" to false, "errorCode" to "busy")
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/shell/AndroidShellService.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/shell/AndroidShellService.kt
-index d087c632..71497631 100644
+index d087c632..93ce3448 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/shell/AndroidShellService.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/shell/AndroidShellService.kt
-@@ -13,9 +13,11 @@ import java.io.FileOutputStream
+@@ -13,9 +13,12 @@ import java.io.FileOutputStream
  import java.util.UUID
  import kotlin.system.exitProcess
  
@@ -12628,10 +12640,11 @@ index d087c632..71497631 100644
      private val core = ShellJobCore { command, timeout -> AndroidShellProcess(command, timeout, classpath) }
 +    private val callAudio by lazy { ShellCallAudio(checkNotNull(appContext) { "Call audio needs a shell context." }) }
 +    private val unlock by lazy { ShellUnlockInput(checkNotNull(appContext) { "Unlock needs a shell context." }) }
++    private val touch by lazy { ShellTouch(appContext) }
      fun handle(request: Bundle): Bundle {
          if (request.getString("revision") != ShellProtocol.REVISION) return shellBundle(ShellProtocol.failure("protocolMismatch"))
          val op = request.getString("op")
-@@ -28,11 +30,65 @@ internal class ShellHost(classpath: String) {
+@@ -28,11 +31,74 @@ internal class ShellHost(classpath: String) {
              "poll" -> core.poll(request.getString("jobId").orEmpty())
              "cancel" -> core.cancel(request.getString("jobId").orEmpty())
              "destroy" -> { core.destroy(); mapOf("ok" to true) }
@@ -12668,6 +12681,9 @@ index d087c632..71497631 100644
 +                unlock.enter(request.getInt("kind", -1), request.getByteArray("credential") ?: ByteArray(0))
 +            }
 +            "unlockConfirm" -> unlockHandle { unlock.confirm() }
++            "touchStart" -> touchHandle { touch.start() }
++            "touchPoll" -> touchHandle { touch.poll() }
++            "touchStop" -> touchHandle { touch.stop() }
              else -> ShellProtocol.failure("invalidArguments")
          }
 -        return shellBundle(result)
@@ -12681,6 +12697,12 @@ index d087c632..71497631 100644
 +        block()
 +    } catch (e: Exception) {
 +        ShellCallAudio.failureBundle(e.message ?: e.javaClass.simpleName)
++    }
++
++    private fun touchHandle(block: () -> Map<String, Any?>): Map<String, Any?> = try {
++        block()
++    } catch (e: Exception) {
++        mapOf("ok" to false, "reason" to (e.message ?: e.javaClass.simpleName))
 +    }
 +
 +    private fun unlockHandle(block: () -> Map<String, Any?>): Map<String, Any?> = if (appContext == null) {
@@ -12699,7 +12721,7 @@ index d087c632..71497631 100644
  }
  
  interface IAndroidShell : IInterface {
-@@ -50,7 +106,7 @@ interface IAndroidShell : IInterface {
+@@ -50,7 +116,7 @@ interface IAndroidShell : IInterface {
          }
      }
      companion object {
@@ -12708,7 +12730,7 @@ index d087c632..71497631 100644
          const val DESTROY = 16777115
          fun remote(binder: IBinder): IAndroidShell = object : IAndroidShell {
              override fun asBinder(): IBinder = binder
-@@ -73,7 +129,7 @@ interface IAndroidShell : IInterface {
+@@ -73,7 +139,7 @@ interface IAndroidShell : IInterface {
  @androidx.annotation.Keep
  class AndroidShellService(context: Context) : IAndroidShell.Stub() {
      private val appUid = context.applicationInfo.uid
@@ -12717,7 +12739,7 @@ index d087c632..71497631 100644
      private fun checkCaller() {
          val caller = Binder.getCallingUid()
          if (caller != appUid && caller != Process.myUid()) throw SecurityException("identityChanged")
-@@ -95,7 +151,7 @@ class AndroidShellService(context: Context) : IAndroidShell.Stub() {
+@@ -95,7 +161,7 @@ class AndroidShellService(context: Context) : IAndroidShell.Stub() {
  object AndroidShellMain {
      @JvmStatic
      fun main(args: Array<String>) {
@@ -13474,6 +13496,155 @@ index 12c0a259..0b2dec50 100644
  
      fun commandError(command: String): String? = when {
          command.isBlank() -> "invalidCommand"
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/shell/ShellTouch.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/shell/ShellTouch.kt
+new file mode 100644
+index 00000000..b9e429c6
+--- /dev/null
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/shell/ShellTouch.kt
+@@ -0,0 +1,143 @@
++package io.github.ccch1mneyyy.dsh_app.phone.shell
++
++import android.content.Context
++import android.view.WindowManager
++import java.io.File
++import java.io.FileInputStream
++import java.nio.ByteBuffer
++import java.nio.ByteOrder
++import java.util.concurrent.ConcurrentLinkedQueue
++import java.util.concurrent.atomic.AtomicBoolean
++
++/**
++ * 教学录制的真实触摸坐标（Shizuku 进程 uid=2000 运行）：
++ * 荣耀桌面不向无障碍服务发点击事件，只能直接读 /dev/input/eventX 的原始触摸流。
++ * 只分类成 点按/长按/滑动 三行文本，轮询取走；不含任何输入内容。
++ */
++class ShellTouch(private val appContext: Context?) {
++    private val queue = ConcurrentLinkedQueue<String>()
++    private val running = AtomicBoolean(false)
++    private var thread: Thread? = null
++    private var maxX = 10047
++    private var maxY = 22463
++    private var screenW = 0
++    private var screenH = 0
++
++    fun start(): Map<String, Any?> {
++        if (running.get()) return mapOf("ok" to true)
++        val dev = findTouchDevice() ?: return mapOf("ok" to false, "reason" to "noTouchDevice")
++        parseCaps(dev)
++        val dm = appContext?.resources?.displayMetrics
++        if (dm != null) {
++            screenW = dm.widthPixels
++            screenH = dm.heightPixels
++        } else {
++            val wm = appContext?.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
++            val metrics = android.util.DisplayMetrics()
++            runCatching { wm?.defaultDisplay?.getRealMetrics(metrics) }
++            screenW = metrics.widthPixels
++            screenH = metrics.heightPixels
++        }
++        if (screenW <= 0 || screenH <= 0) {
++            running.set(false)
++            return mapOf("ok" to false, "reason" to "noDisplayMetrics")
++        }
++        running.set(true)
++        thread = Thread({ readLoop(dev) }, "dsh-touch").apply { isDaemon = true; start() }
++        return mapOf("ok" to true, "device" to dev)
++    }
++
++    fun poll(): Map<String, Any?> {
++        val out = StringBuilder()
++        var line: String? = queue.poll()
++        while (line != null) {
++            out.append(line).append('\n')
++            line = queue.poll()
++        }
++        return mapOf("ok" to true, "lines" to out.toString())
++    }
++
++    fun stop(): Map<String, Any?> {
++        running.set(false)
++        thread?.join(300)
++        thread = null
++        return mapOf("ok" to true)
++    }
++
++    private fun findTouchDevice(): String? {
++        val text = runCatching { File("/proc/bus/input/devices").readText() }.getOrNull() ?: return null
++        val blocks = text.split("\n\n")
++        for (block in blocks) {
++            if (!block.contains("touch", ignoreCase = true) && !block.contains("mt_wrapper")) continue
++            if (!block.contains("EV=abs", ignoreCase = true)) continue
++            val handler = block.lines().firstOrNull { it.trim().startsWith("H:") } ?: continue
++            val event = Regex("""event\d+""").find(handler)?.value ?: continue
++            return "/dev/input/$event"
++        }
++        return null
++    }
++
++    /** 用 getevent -pl 拿触摸坐标的最大值（不同机型不同，不能写死）。 */
++    private fun parseCaps(dev: String) {
++        runCatching {
++            val p = ProcessBuilder("getevent", "-pl", dev).redirectErrorStream(true).start()
++            val out = p.inputStream.bufferedReader().readText()
++            p.waitFor()
++            Regex("""ABS_MT_POSITION_X\s*:.*?max\s+(\d+)""", RegexOption.DOT_MATCHES_ALL).find(out)?.let {
++                maxX = it.groupValues[1].toIntOrNull() ?: maxX
++            }
++            Regex("""ABS_MT_POSITION_Y\s*:.*?max\s+(\d+)""", RegexOption.DOT_MATCHES_ALL).find(out)?.let {
++                maxY = it.groupValues[1].toIntOrNull() ?: maxY
++            }
++        }
++    }
++
++    private fun readLoop(dev: String) {
++        val stream = runCatching { FileInputStream(dev) }.getOrNull() ?: return
++        val buf = ByteArray(24)
++        var active = false
++        var startAt = 0L
++        var sx = 0
++        var sy = 0
++        var lx = 0
++        var ly = 0
++        try {
++            while (running.get()) {
++                val n = stream.read(buf)
++                if (n < 24) continue
++                val bb = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN)
++                bb.getLong() // tv_sec
++                bb.getLong() // tv_usec
++                val type = bb.short.toInt() and 0xFFFF
++                val code = bb.short.toInt() and 0xFFFF
++                val value = bb.int
++                if (type != 3 && type != 1) continue // EV_ABS / EV_KEY
++                when {
++                    code == 0x35 -> lx = scaleX(value) // ABS_MT_POSITION_X
++                    code == 0x36 -> ly = scaleY(value) // ABS_MT_POSITION_Y
++                    code == 0x39 && value >= 0 -> { // ABS_MT_TRACKING_ID: 新手指按下
++                        active = true; startAt = System.currentTimeMillis(); sx = lx; sy = ly
++                    }
++                    code == 0x39 -> { // tracking_id = -1: 手指抬起
++                        if (!active) continue
++                        active = false
++                        val now = System.currentTimeMillis()
++                        val dur = now - startAt
++                        val dist = kotlin.math.abs(lx - sx) + kotlin.math.abs(ly - sy)
++                        when {
++                            dist <= 24 && dur >= 600 -> queue.add("L $lx $ly")
++                            dist <= 24 -> queue.add("T $lx $ly")
++                            else -> queue.add("S $sx $sy $lx $ly $dur")
++                        }
++                    }
++                }
++            }
++        } catch (_: Throwable) {
++        } finally {
++            runCatching { stream.close() }
++        }
++    }
++
++    private fun scaleX(raw: Int): Int = if (screenW > 0 && maxX > 0) raw * screenW / maxX else raw
++    private fun scaleY(raw: Int): Int = if (screenH > 0 && maxY > 0) raw * screenH / maxY else raw
++}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/shell/ShellUnlockInput.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/shell/ShellUnlockInput.kt
 new file mode 100644
 index 00000000..14af4987
@@ -14034,10 +14205,10 @@ index 6be40b5d..b65b59ab 100644
          val key = key(owner)
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/SkillReplayTrace.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/SkillReplayTrace.kt
 new file mode 100644
-index 00000000..1d5c8904
+index 00000000..fc764d81
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/SkillReplayTrace.kt
-@@ -0,0 +1,201 @@
+@@ -0,0 +1,218 @@
 +package io.github.ccch1mneyyy.dsh_app.phone.skills
 +
 +import io.github.ccch1mneyyy.dsh_app.phone.PhoneScreen
@@ -14104,8 +14275,25 @@ index 00000000..1d5c8904
 +                    items += o.toString()
 +                    any = true
 +                }
-+                TeachKind.Scroll, TeachKind.Type -> {
-+                    // 开头先滚动/输入（找入口）跳过；有可回放步骤之后遇到就停，交回模型。
++                TeachKind.Scroll -> {
++                    // 真实触摸流录到的滑动：完整盲放；没坐标的（无障碍滚动事件）保持跳过/截断。
++                    val x = step.x
++                    val y = step.y
++                    val x2 = step.x2
++                    val y2 = step.y2
++                    if (x != null && y != null && x2 != null && y2 != null) {
++                        val o = org.json.JSONObject().put("a", "S").put("s", "M")
++                            .put("x", x).put("y", y).put("x2", x2).put("y2", y2)
++                            .put("d", step.durationMs ?: 400L)
++                        items += o.toString()
++                        any = true
++                    } else {
++                        io.github.ccch1mneyyy.dsh_app.wake.WakeTrace.log("skill-trace: scroll without coords any=$any")
++                        if (any) break else continue
++                    }
++                }
++                TeachKind.Type -> {
++                    // 输入内容不盲放；有可回放步骤之后遇到就停，交回模型。
 +                    io.github.ccch1mneyyy.dsh_app.wake.WakeTrace.log("skill-trace: stop at ${step.kind} any=$any")
 +                    if (any) break else continue
 +                }
@@ -14241,10 +14429,10 @@ index 00000000..1d5c8904
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/teach/Teach.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/teach/Teach.kt
 new file mode 100644
-index 00000000..1409160a
+index 00000000..e907e073
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/teach/Teach.kt
-@@ -0,0 +1,215 @@
+@@ -0,0 +1,218 @@
 +package io.github.ccch1mneyyy.dsh_app.phone.teach
 +
 +/**
@@ -14294,6 +14482,9 @@ index 00000000..1409160a
 +    val explanation: String? = null,
 +    val x: Int? = null,
 +    val y: Int? = null,
++    val x2: Int? = null,
++    val y2: Int? = null,
++    val durationMs: Long? = null,
 +)
 +
 +data class TeachSession(
@@ -14608,14 +14799,15 @@ index 00000000..7a3383f5
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/teach/TeachRuntime.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/teach/TeachRuntime.kt
 new file mode 100644
-index 00000000..aacb8b11
+index 00000000..ac80898e
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/teach/TeachRuntime.kt
-@@ -0,0 +1,257 @@
+@@ -0,0 +1,367 @@
 +package io.github.ccch1mneyyy.dsh_app.phone.teach
 +
 +import android.content.Context
 +import android.view.accessibility.AccessibilityEvent
++import io.github.ccch1mneyyy.dsh_app.wake.WakeTrace
 +import java.util.UUID
 +import java.util.concurrent.Executors
 +import io.github.ccch1mneyyy.dsh_app.phone.skills.SkillReplayTrace
@@ -14625,7 +14817,10 @@ index 00000000..aacb8b11
 + * 进程起来时若上次停在采集或暂停，改成已停下，不继续采。
 + * 会话与步骤通过 [PhoneRegistry.teach] 暴露给 Dart 层展示。
 + */
-+class TeachRuntime(private val appContext: Context) {
++class TeachRuntime(
++    private val appContext: Context,
++    private val touchSource: ((Map<String, Any?>) -> Map<String, Any?>)? = null,
++) {
 +    private val prefs = appContext.getSharedPreferences("teach-v1", Context.MODE_PRIVATE)
 +    private val chip = TeachChip(
 +        onPause = { pause() },
@@ -14633,6 +14828,8 @@ index 00000000..aacb8b11
 +        onEnd = { end(); },
 +    )
 +    private val io = Executors.newSingleThreadExecutor { r -> Thread(r, "kongkong-teach").apply { isDaemon = true } }
++    @Volatile private var touchPolling = false
++    private var touchThread: Thread? = null
 +    @Volatile private var session: TeachSession? = null
 +    private val listeners = java.util.concurrent.CopyOnWriteArrayList<() -> Unit>()
 +
@@ -14671,6 +14868,8 @@ index 00000000..aacb8b11
 +        val cur = session ?: return
 +        if (!cur.phase.collects()) return
 +        val observation = TeachEvents.capture(event, displayId, click) ?: return
++        // 采集诊断：每次进新种类事件记一笔（限 Click/LongClick/Scroll/Text/Window）。
++        WakeTrace.log("teach: evt=" + observation.kind + " pkg=" + observation.packageName + " x=" + observation.x + " y=" + observation.y)
 +        val next = TeachTrace.reduce(cur, observation, appContext.packageName)
 +        if (next === cur) return
 +        val grew = next.steps.size != cur.steps.size || next.phase != cur.phase
@@ -14690,6 +14889,7 @@ index 00000000..aacb8b11
 +        if (session?.phase?.blocksTasks() == true) return "busy"
 +        session = TeachSession(newId(), clean, TeachPhase.Recording, updatedAt = System.currentTimeMillis())
 +        save()
++        startTouchPolling()
 +        chip.show(recording = true, count = 0, goal = clean)
 +        publish()
 +        return null
@@ -14698,6 +14898,7 @@ index 00000000..aacb8b11
 +    fun pause() {
 +        val cur = session ?: return
 +        if (cur.phase != TeachPhase.Recording) return
++        stopTouchPolling()
 +        session = cur.copy(phase = TeachPhase.Paused, updatedAt = System.currentTimeMillis())
 +        save()
 +        chip.setPhase(recording = false, count = cur.steps.size, goal = cur.goal)
@@ -14707,6 +14908,7 @@ index 00000000..aacb8b11
 +    fun resume(): String? {
 +        val cur = session ?: return "needGoal"
 +        if (cur.phase != TeachPhase.Paused) return null
++        startTouchPolling()
 +        session = cur.copy(phase = TeachPhase.Recording, updatedAt = System.currentTimeMillis())
 +        save()
 +        chip.setPhase(recording = true, count = cur.steps.size, goal = cur.goal)
@@ -14718,6 +14920,7 @@ index 00000000..aacb8b11
 +    fun end(): TeachSession? {
 +        val cur = session ?: return null
 +        if (cur.phase != TeachPhase.Recording && cur.phase != TeachPhase.Paused) return null
++        stopTouchPolling()
 +        val next = cur.copy(phase = TeachPhase.Reviewing, updatedAt = System.currentTimeMillis())
 +        session = next
 +        chip.hide()
@@ -14736,6 +14939,7 @@ index 00000000..aacb8b11
 +    }
 +
 +    fun discard() {
++        stopTouchPolling()
 +        session = null
 +        prefs.edit().remove(KEY).apply()
 +        chip.hide()
@@ -14773,7 +14977,9 @@ index 00000000..aacb8b11
 +                .append(step.nodeName ?: "").append('\u0001').append(step.viewId ?: "").append('\u0001')
 +                .append(step.insufficient).append('\u0001').append(step.sensitiveOmitted).append('\u0001')
 +                .append(step.needsClarification).append('\u0001')
-+                .append(step.x?.toString() ?: "").append('\u0001').append(step.y?.toString() ?: "").append('\u0002')
++                .append(step.x?.toString() ?: "").append('\u0001').append(step.y?.toString() ?: "").append('\u0001')
++                .append(step.x2?.toString() ?: "").append('\u0001').append(step.y2?.toString() ?: "").append('\u0001')
++                .append(step.durationMs?.toString() ?: "").append('\u0002')
 +        }
 +    }
 +
@@ -14790,6 +14996,9 @@ index 00000000..aacb8b11
 +                insufficient = f[7].toBoolean(), sensitiveOmitted = f[8].toBoolean(), needsClarification = f[9].toBoolean(),
 +                x = f.getOrNull(10)?.ifBlank { null }?.toIntOrNull(),
 +                y = f.getOrNull(11)?.ifBlank { null }?.toIntOrNull(),
++                x2 = f.getOrNull(12)?.ifBlank { null }?.toIntOrNull(),
++                y2 = f.getOrNull(13)?.ifBlank { null }?.toIntOrNull(),
++                durationMs = f.getOrNull(14)?.ifBlank { null }?.toLongOrNull(),
 +            )
 +        }
 +        TeachSession(
@@ -14798,6 +15007,98 @@ index 00000000..aacb8b11
 +        )
 +    } catch (e: Exception) {
 +        null
++    }
++
++    // ── 真实触摸坐标（Shizuku 读 /dev/input）：荣耀桌面不发无障碍点击事件，
++    // 盲放轨迹的坐标全靠这条。轮询 150ms，把 T/L/S 行并入步骤。 ──
++    private fun startTouchPolling() {
++        if (touchSource == null) return
++        if (touchPolling) return
++        touchPolling = true
++        runCatching { touchSource(mapOf("op" to "touchStart")) }.onSuccess {
++            WakeTrace.log("touch: start ok=" + it["ok"] + " dev=" + it["device"] + " reason=" + it["reason"])
++        }
++        touchThread = Thread({
++            while (touchPolling) {
++                try {
++                    val res = touchSource(mapOf("op" to "touchPoll"))
++                    val lines = res["lines"] as? String ?: ""
++                    for (line in lines.lineSequence()) parseTouchLine(line)
++                } catch (_: Throwable) {
++                }
++                try {
++                    Thread.sleep(150)
++                } catch (_: InterruptedException) {
++                }
++            }
++            runCatching { touchSource(mapOf("op" to "touchStop")) }
++        }, "kongkong-touch-poll").apply { isDaemon = true; start() }
++    }
++
++    private fun stopTouchPolling() {
++        if (!touchPolling) return
++        touchPolling = false
++        runCatching { touchSource?.invoke(mapOf("op" to "touchStop")) }
++    }
++
++    private fun parseTouchLine(line: String) {
++        val f = line.trim().split(' ')
++        if (f.size < 2) return
++        val atMs = System.currentTimeMillis()
++        when (f[0]) {
++            "T" -> { val x = f.getOrNull(1)?.toIntOrNull() ?: return; val y = f.getOrNull(2)?.toIntOrNull() ?: return
++                offerRaw(TeachKind.Click, x, y, null, null, null, atMs) }
++            "L" -> { val x = f.getOrNull(1)?.toIntOrNull() ?: return; val y = f.getOrNull(2)?.toIntOrNull() ?: return
++                offerRaw(TeachKind.LongClick, x, y, null, null, null, atMs) }
++            "S" -> { val x = f.getOrNull(1)?.toIntOrNull() ?: return; val y = f.getOrNull(2)?.toIntOrNull() ?: return
++                val x2 = f.getOrNull(3)?.toIntOrNull() ?: return; val y2 = f.getOrNull(4)?.toIntOrNull() ?: return
++                offerRaw(TeachKind.Scroll, x, y, x2, y2, f.getOrNull(5)?.toLongOrNull(), atMs) }
++        }
++    }
++
++    /** 原始手势并成步骤：与 500ms 内同类的无障碍步骤合并（拿到标签），否则单独成步。 */
++    private fun offerRaw(
++        kind: TeachKind, x: Int, y: Int, x2: Int?, y2: Int?, durationMs: Long?, atMs: Long,
++    ) {
++        val cur = session ?: return
++        if (cur.phase != TeachPhase.Recording) return
++        val last = cur.steps.lastOrNull()
++        val sameKind = when (kind) {
++            TeachKind.Click, TeachKind.LongClick ->
++                last?.kind == TeachKind.Click || last?.kind == TeachKind.LongClick
++            TeachKind.Scroll -> last?.kind == TeachKind.Scroll
++            else -> false
++        }
++        if (last != null && sameKind && atMs - last.atMs < 500) {
++            // 合并：补坐标；无坐标的那条（无障碍）只贡献标签。
++            val merged = last.copy(
++                atMs = atMs,
++                x = last.x ?: x,
++                y = last.y ?: y,
++                x2 = last.x2 ?: x2,
++                y2 = last.y2 ?: y2,
++                durationMs = last.durationMs ?: durationMs,
++                insufficient = false,
++            )
++            session = cur.copy(steps = cur.steps.dropLast(1) + merged, updatedAt = atMs)
++        } else {
++            val step = TeachStep(
++                id = (cur.steps.maxOfOrNull { it.id } ?: 0) + 1,
++                atMs = atMs,
++                packageName = null,
++                window = null,
++                kind = kind,
++                nodeName = null,
++                viewId = null,
++                insufficient = false,
++                sensitiveOmitted = false,
++                needsClarification = false,
++                x = x, y = y, x2 = x2, y2 = y2, durationMs = durationMs,
++            )
++            session = cur.copy(steps = cur.steps + step, updatedAt = atMs)
++        }
++        publish()
++        save()
 +    }
 +
 +    private fun newId(): String = UUID.randomUUID().toString().replace("-", "")
@@ -126778,7 +127079,7 @@ index 216e55cc..5a8ae0d1 100644
                        ),
                        // 模式 and 网页模式, quietly: the one solid element stays 新对话.
 diff --git a/app/lib/ui/shell/system_entry_host.dart b/app/lib/ui/shell/system_entry_host.dart
-index 172e773b..e49a92ce 100644
+index 172e773b..0a3c1546 100644
 --- a/app/lib/ui/shell/system_entry_host.dart
 +++ b/app/lib/ui/shell/system_entry_host.dart
 @@ -37,9 +37,18 @@ import '../../state/compose_inbox.dart';
@@ -126861,9 +127162,9 @@ index 172e773b..e49a92ce 100644
 +          if (!activeCall.viewOpen) activeCall.toggleView();
 +          return;
 +        }
-+        // 规则来电看设置里的「语音通话默认隐藏」；AI 键是主动打开，直接出完整通话页。
-+        final startHidden =
-+            entry.fromRule && (await ref.read(callSettingsProvider.notifier).ready()).hidden;
++        // 用户规矩：隐藏开关打开时所有语音通话（规则来电、AI 键）都以细条起步；
++        // 关掉才是完整通话页。AI 键不再被拉后台，界面保持在前台、通话落成细条。
++        final startHidden = (await ref.read(callSettingsProvider.notifier).ready()).hidden;
 +        String? id;
 +        if (entry.fromRule) {
 +          // 规则发起的通话：接在规则专用的那条对话上，不新建（手动通话不受影响）。
@@ -126903,7 +127204,7 @@ index 172e773b..e49a92ce 100644
          // The microphone opens only for an app on screen; the shortcut's
          // intent can arrive a beat before Flutter hears it is resumed.
 diff --git a/app/lib/ui/speech/voice_call_page.dart b/app/lib/ui/speech/voice_call_page.dart
-index 2f99689f..f6527feb 100644
+index 2f99689f..8d12bfc0 100644
 --- a/app/lib/ui/speech/voice_call_page.dart
 +++ b/app/lib/ui/speech/voice_call_page.dart
 @@ -13,10 +13,13 @@ import 'dart:math' as math;
@@ -127133,7 +127434,7 @@ index 2f99689f..f6527feb 100644
      // Changed in 通话设置 (or anywhere) during the call: from the next sentence on.
      ref.listenManual(speechVoiceSettingsProvider, (_, _) => unawaited(_settleVoice()));
      ref.listenManual(voiceSettingsProvider, (_, _) => unawaited(_call.refreshRecognizer()));
-@@ -172,7 +271,43 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -172,7 +271,49 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
      ref.listenManual(callSettingsProvider.select((s) => s.pause), (_, pause) => _call.setPause(pause));
      HapticFeedback.mediumImpact();
      _enter.forward();
@@ -127144,11 +127445,17 @@ index 2f99689f..f6527feb 100644
 +      if (firstWords == wakeGreetingInstruction) {
 +        // 唤醒路径：先念固定的唤醒回复，随后等用户开口（保持现状）。
 +        final reply = ref.read(wakeSettingsProvider).reply;
-+        WidgetsBinding.instance.addPostFrameCallback((_) {
-+          if (!mounted) return;
-+          diagWake('call: greeting after first frame ($reply)');
++        if (widget.startMinimized) {
++          // 隐藏细条起步：页面在后台永远不出帧，等首帧 = 等用户开 App，招呼就出不来。
++          diagWake('call: greeting immediate (hidden) ($reply)');
 +          unawaited(ref.read(wakeReplyVoiceProvider).speak(reply));
-+        });
++        } else {
++          WidgetsBinding.instance.addPostFrameCallback((_) {
++            if (!mounted) return;
++            diagWake('call: greeting after first frame ($reply)');
++            unawaited(ref.read(wakeReplyVoiceProvider).speak(reply));
++          });
++        }
 +      } else {
 +        // 主动陪伴来电：把脚本作为通话自己的第一句发给模型，回复走流式朗读。
 +        // 之前这里只念固定回复、脚本从没送达，模型全程沉默（只响铃不说话）。
@@ -127177,7 +127484,7 @@ index 2f99689f..f6527feb 100644
    }
  
    /// Live captions, once the call listens, when the streaming model is on the phone.
-@@ -209,25 +344,59 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -209,25 +350,59 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
  
    int _settling = 0;
  
@@ -127249,7 +127556,7 @@ index 2f99689f..f6527feb 100644
      } on Object {
        // Without live captions the call goes on as before.
        _live = null;
-@@ -265,6 +434,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -265,6 +440,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
      switch (phase) {
        case CallPhase.listening when _since == null:
          _since = DateTime.now();
@@ -127257,7 +127564,7 @@ index 2f99689f..f6527feb 100644
          HapticFeedback.lightImpact();
          // Anonymous usage statistics: a call got through (the microphone is on).
          ref.read(usageStatsProvider.notifier).count(UsageCount.call);
-@@ -313,22 +483,108 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -313,22 +489,108 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
  
    @override
    void didChangeAppLifecycleState(AppLifecycleState state) {
@@ -127371,7 +127678,7 @@ index 2f99689f..f6527feb 100644
    void _hangUp() {
      HapticFeedback.heavyImpact();
      _call.hangUp();
-@@ -459,6 +715,8 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -459,6 +721,8 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
  
    @override
    Widget build(BuildContext context) {
@@ -127380,7 +127687,7 @@ index 2f99689f..f6527feb 100644
      final l10n = context.l10n;
      final theme = Theme.of(context);
      _still = AppMotion.reduced(context);
-@@ -645,6 +903,17 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -645,6 +909,17 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
                          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                          crossAxisAlignment: CrossAxisAlignment.end,
                          children: [
@@ -127398,7 +127705,7 @@ index 2f99689f..f6527feb 100644
                            _rise(
                              0.4,
                              CallKey(
-@@ -658,7 +927,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -658,7 +933,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
                              distance: 28,
                            ),
                            _rise(
