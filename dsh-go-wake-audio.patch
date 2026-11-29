@@ -1,9 +1,9 @@
 From: dsh <dsh@local>
-Date: Mon, 30 Nov 2026 00:10:25 +0800
-Subject: [PATCH] 空空: 来电隐藏统一入口+开发者模式+静默细条+主动来电全权+proactive_rules+轨迹语义+唤醒细条+助手指令+前置
+Date: Mon, 30 Nov 2026 00:16:11 +0800
+Subject: [PATCH] 空空: 任务开始完整唤醒链+来电隐藏统一入口+开发者模式+静默细条+proactive_rules+轨迹语义+唤醒细条+助手指令+前置
 
  tooling/build-wake-apk.sh                          |   68 +
- 461 files changed, 34420 insertions(+), 1635 deletions(-)
+ 461 files changed, 34437 insertions(+), 1635 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -2631,7 +2631,7 @@ index 612f94d1..bb4c6402 100644
  }
  
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
-index 2fc7cd59..9bac3608 100644
+index 2fc7cd59..e53b37f4 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
 @@ -52,6 +52,8 @@ import java.util.concurrent.TimeUnit
@@ -2809,7 +2809,7 @@ index 2fc7cd59..9bac3608 100644
              "a11yKeeper" to keeperStatus(),
              "task" to tasks.snapshot().toMap(),
              "taskInterruption" to taskJournal.status(),
-@@ -943,16 +977,558 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -943,16 +977,567 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
      override fun shownControls(): TaskControls? =
          displaySelection.controls { task, owner, reason -> stopOwner(task, owner, reason) }
  
@@ -2835,22 +2835,31 @@ index 2fc7cd59..9bac3608 100644
 +            log.add("自动解锁", null, "锁屏操作已关闭", "跳过点亮与解锁")
 +            return
 +        }
-+        runCatching { deviceUnlock.wakeScreen() }
-+        val unlockResult = if (autoUnlockOn()) {
-+            runCatching { deviceUnlock.autoUnlock() }.getOrElse {
-+                mapOf("ok" to false, "reason" to "exception:${it.javaClass.simpleName}")
++        // 完整链：查电源 → 唤醒 → 等一秒（荣耀熄屏冻结虚拟屏，显示通道要时间解冻）→
++        // 按目标屏查通道（主屏=无障碍连接，虚拟屏=会话存活）→ 自动解锁。
++        // 放在工作线程，主线程不被 1 秒睡眠卡住；结果同步带回到「最近操作」。
++        core.worker.run(15_000, 25_000) {
++            runCatching { deviceUnlock.wakeScreen() }
++            Thread.sleep(1000)
++            val bgAlive = runCatching { background.sessionAlive() }.getOrDefault(false)
++            val mainOk = PhoneRegistry.mainDriver?.availability()?.ok == true
++            val unlockResult = if (autoUnlockOn()) {
++                runCatching { deviceUnlock.autoUnlock() }.getOrElse {
++                    mapOf("ok" to false, "reason" to "exception:${it.javaClass.simpleName}")
++                }
++            } else {
++                mapOf("ok" to false, "reason" to "autoUnlockOff")
 +            }
-+        } else {
-+            mapOf("ok" to false, "reason" to "autoUnlockOff")
++            // 结果落到「最近操作」，锁屏下没解锁也能看到断在哪一步（不含凭据）。
++            val state = runCatching { deviceUnlock.status() }.getOrElse { emptyMap() }
++            val summary = "任务开始唤醒+解锁 · 交互=${state["interactive"]} 锁屏=${state["keyguardLocked"]} 设备锁=${state["deviceLocked"]}" +
++                " · 主屏通道=${if (mainOk) "在" else "断"} 虚拟屏会话=${if (bgAlive) "活" else "死"}"
++            val unlocked = unlockResult["unlocked"] == true
++            val reason = unlockResult["reason"]?.toString() ?: "unknown"
++            log.add("自动解锁", null, summary, if (unlocked) "已解锁" else "未解锁:$reason")
++            // 没解锁就弹通知说清原因：用户锁屏下看不到页面，只有通知能告诉他卡在哪。
++            if (!unlocked && reason != "coolingDown") notifyUnlockFailure(reason)
 +        }
-+        // 结果落到「最近操作」，锁屏下没解锁也能看到断在哪一步（不含凭据）。
-+        val state = runCatching { deviceUnlock.status() }.getOrElse { emptyMap() }
-+        val summary = "任务开始唤醒+解锁 · 交互=${state["interactive"]} 锁屏=${state["keyguardLocked"]} 设备锁=${state["deviceLocked"]}"
-+        val unlocked = unlockResult["unlocked"] == true
-+        val reason = unlockResult["reason"]?.toString() ?: "unknown"
-+        log.add("自动解锁", null, summary, if (unlocked) "已解锁" else "未解锁:$reason")
-+        // 没解锁就弹通知说清原因：用户锁屏下看不到页面，只有通知能告诉他卡在哪。
-+        if (!unlocked && reason != "coolingDown") notifyUnlockFailure(reason)
 +    }
 +
 +    private fun notifyUnlockFailure(reason: String) {
@@ -3370,7 +3379,7 @@ index 2fc7cd59..9bac3608 100644
      override fun isLocked(): Boolean {
          val km = app.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
          val power = app.getSystemService(Context.POWER_SERVICE) as PowerManager
-@@ -990,7 +1566,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -990,7 +1575,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
          if (screen != PhoneScreen.BACKGROUND) return null
          background.endTask(owner.taskId)
          // l10n:keep agent stop reason
@@ -3379,7 +3388,7 @@ index 2fc7cd59..9bac3608 100644
      }
  
      override fun a11yState(): A11yState = when {
-@@ -999,18 +1575,121 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -999,18 +1584,121 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
          else -> A11yState.DISABLED
      }
  
@@ -7801,7 +7810,7 @@ index 36962ffa..c97f6727 100644
      fun show(context: Context) {
          val manager = context.getSystemService(NotificationManager::class.java)
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/BackgroundControl.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/BackgroundControl.kt
-index 79cae468..21a783af 100644
+index 79cae468..ebc62fce 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/BackgroundControl.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/BackgroundControl.kt
 @@ -13,6 +13,8 @@ import android.net.Network
@@ -7844,7 +7853,7 @@ index 79cae468..21a783af 100644
      private val parallelPrefs = app.getSharedPreferences("phone-background-parallelism", Context.MODE_PRIVATE)
      @Volatile private var parallelLimit = parallelPrefs.getInt("limit", 1)
      @Volatile private var selectionChange: Any? = null
-@@ -149,6 +170,123 @@ class BackgroundControl private constructor(context: Context) {
+@@ -149,6 +170,126 @@ class BackgroundControl private constructor(context: Context) {
  
      fun previewTarget(taskId: Long): BackgroundPreviewTarget? = previewTargets[taskId]
  
@@ -7902,6 +7911,9 @@ index 79cae468..21a783af 100644
 +     * window — the window keeps its preview frames.
 +     */
 +    /** 旋转跟随：把虚拟屏 resize 到新尺寸（宿主 resize，Mika 同路）。 */
++    /** 虚拟屏会话是否活着（任务开始前查一次：死了读屏会卡，先知道为好）。 */
++    fun sessionAlive(): Boolean = taskResource.boundDriver?.sessionAlive() == true
++
 +    fun resizeDisplay(width: Int, height: Int, dpi: Int): Boolean {
 +        val target = anyPreviewTarget() ?: return false
 +        val request = Bundle().apply {
@@ -7968,7 +7980,7 @@ index 79cae468..21a783af 100644
      /** Memory publication only; callers notify after releasing controller locks. */
      private fun replaceChannel(value: PrivilegedChannel?): Boolean = synchronized(previewGuard) {
          if (channel === value) false else {
-@@ -237,7 +375,7 @@ class BackgroundControl private constructor(context: Context) {
+@@ -237,7 +378,7 @@ class BackgroundControl private constructor(context: Context) {
                  mode, reason, AppStrings.get(app, R.string.background_root_legacy_client),
              ),
              "androidOk" to androidOk(),
@@ -7977,7 +7989,7 @@ index 79cae468..21a783af 100644
              "shizuku" to shizukuStatus.map(),
              "adb" to adbStatus.map(),
              "root" to rootStatus.map(),
-@@ -699,10 +837,91 @@ class BackgroundControl private constructor(context: Context) {
+@@ -699,10 +840,91 @@ class BackgroundControl private constructor(context: Context) {
                        admitOwner: ((() -> Unit) -> Boolean)): BackgroundDisplay? {
          fun current() = currentOwner() && !Thread.currentThread().isInterrupted
          if (mode == "off" || !androidOk()) return null
@@ -8069,7 +8081,7 @@ index 79cae468..21a783af 100644
                  if (selectingResource || restoring?.isDone == false || selectionChange != null) return null
                  keep.selectionTicket()
              }
-@@ -720,9 +939,14 @@ class BackgroundControl private constructor(context: Context) {
+@@ -720,9 +942,14 @@ class BackgroundControl private constructor(context: Context) {
                  record = taskResource.acquire(owner, peer, peer.backgroundLimit, ::allowed) {
                      BackgroundDisplay(
                          channelProvider = { peer },
@@ -8087,7 +8099,7 @@ index 79cae468..21a783af 100644
                          localOcr = ocr,
                          localOcrAllowed = { target -> localOcrAllowed(target) },
                          onResourceReady = { publishPreviewTarget(record, it) },
-@@ -732,11 +956,52 @@ class BackgroundControl private constructor(context: Context) {
+@@ -732,11 +959,52 @@ class BackgroundControl private constructor(context: Context) {
              }
          }
          notifyChanged()
@@ -8140,7 +8152,7 @@ index 79cae468..21a783af 100644
          var changed = false
          synchronized(this) {
              for (record in taskResource.seal(expectedTaskId)) {
-@@ -753,6 +1018,18 @@ class BackgroundControl private constructor(context: Context) {
+@@ -753,6 +1021,18 @@ class BackgroundControl private constructor(context: Context) {
       * and every later task) waiting on a receipt that may never come.
       */
      fun endTask(expectedTaskId: Long? = null) {
@@ -8159,7 +8171,7 @@ index 79cae468..21a783af 100644
          var previewChanged = false
          val captured = synchronized(this) {
              taskResource.seal(expectedTaskId).onEach {
-@@ -762,6 +1039,19 @@ class BackgroundControl private constructor(context: Context) {
+@@ -762,6 +1042,19 @@ class BackgroundControl private constructor(context: Context) {
          }
          if (previewChanged) onPreviewChanged()
          for (record in captured) {
@@ -8179,7 +8191,7 @@ index 79cae468..21a783af 100644
              if (!record.driver.release()) discardPeer(record.peer)
              taskResource.complete(record)
          }
-@@ -775,8 +1065,12 @@ class BackgroundControl private constructor(context: Context) {
+@@ -775,8 +1068,12 @@ class BackgroundControl private constructor(context: Context) {
          synchronized(this) {
              interruptStopping = true
              interruptRequested = true
@@ -8194,7 +8206,7 @@ index 79cae468..21a783af 100644
                  changed = withdrawPreviewTarget(record.driver) || changed
              }
          }
-@@ -812,6 +1106,36 @@ class BackgroundControl private constructor(context: Context) {
+@@ -812,6 +1109,36 @@ class BackgroundControl private constructor(context: Context) {
          }
      }
  
@@ -8231,7 +8243,7 @@ index 79cae468..21a783af 100644
      // ---- channel plumbing --------------------------------------------------
  
      private fun activeChannel(mayStart: () -> Boolean = { true }, explicit: Boolean = false,
-@@ -942,6 +1266,31 @@ class BackgroundControl private constructor(context: Context) {
+@@ -942,6 +1269,31 @@ class BackgroundControl private constructor(context: Context) {
      } catch (_: InterruptedException) { Thread.currentThread().interrupt(); false }
      catch (_: Exception) { false }
  
@@ -8298,7 +8310,7 @@ index f6b83a0a..76f6a06d 100644
          val result = receipt.takeIf { accepted && screen == screenId }
          clear()
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/BackgroundDisplay.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/BackgroundDisplay.kt
-index bc1810a3..b380d2e4 100644
+index bc1810a3..63e78141 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/BackgroundDisplay.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/BackgroundDisplay.kt
 @@ -3,6 +3,7 @@ package io.github.ccch1mneyyy.dsh_app.phone.background
@@ -8399,7 +8411,7 @@ index bc1810a3..b380d2e4 100644
      private var coordinateOcrEpoch: Long? = null
      private var counter = 0
      private var lastScreenId: String? = null
-@@ -70,14 +119,149 @@ class BackgroundDisplay internal constructor(
+@@ -70,14 +119,154 @@ class BackgroundDisplay internal constructor(
      override fun availability(): Availability {
          if (Build.VERSION.SDK_INT < BackgroundPolicy.MIN_SDK)
              // l10n:keep agent screen protocol
@@ -8423,6 +8435,11 @@ index bc1810a3..b380d2e4 100644
 +     *  提前终止后二开（真机 21:50:01）：任务收尾不 seal 驱动（keepAfterTask），但弱探测
 +     *  判"未就绪"，open 在 backgroundDriver 里 0.5 秒一次空转 12 秒超时，用户看到打不开。
 +     *  屏、服务其实都活着——这里直接问一次真活，答话就复用。 */
++    /** 会话是否活着（任务开始前查一次：死了读屏会卡，先知道为好）。 */
++    fun sessionAlive(): Boolean = runCatching {
++        (resourceIo.peer() ?: channelProvider())?.alive() == true
++    }.getOrDefault(false)
++
 +    fun channelProbe(): Boolean {
 +        // 【4o6】真被释放/seal 过（✕ 后 keepAfterTask=false 走了真释放链）不许兜底放行：
 +        // 服务进程可能还活着、probe 照样答话，但屏已经没了，放行会让 open 打到空屏上。
@@ -8551,7 +8568,7 @@ index bc1810a3..b380d2e4 100644
      private fun channel(): PrivilegedChannel =
          // l10n:keep agent screen protocol
          resourceIo.peer() ?: channelProvider() ?: throw IllegalStateException("背景屏通道未就绪")
-@@ -99,8 +283,14 @@ class BackgroundDisplay internal constructor(
+@@ -99,8 +288,14 @@ class BackgroundDisplay internal constructor(
                  putInt(Proto.RELEASE_RECEIPT, 1)
                  putString(Proto.OWNER, ownerToken)
                  putTarget(this, target)
@@ -8567,7 +8584,7 @@ index bc1810a3..b380d2e4 100644
                  putBoolean(Proto.LOCAL_VISUAL, true)
                  putInt(Proto.WANT_IMAGE, 0)
              }
-@@ -126,7 +316,42 @@ class BackgroundDisplay internal constructor(
+@@ -126,7 +321,42 @@ class BackgroundDisplay internal constructor(
                  }) { Reasons.of("deviceUnavailable") }
              }
              onResourceReady(active)
@@ -8611,7 +8628,7 @@ index bc1810a3..b380d2e4 100644
              result.copy(backgroundOpenConfirmed = result.ok && TargetIdentity.backgroundOpenConfirmed(target,
                  response.get(Proto.OK), response.get(Proto.BACKGROUND_OPEN_EVIDENCE), response.get(Proto.DISPLAY_ID),
                  response.get(Proto.TARGET_IDENTITY_VERSION), response.get(Proto.PKG), response.get(Proto.TARGET_UID)))
-@@ -159,12 +384,50 @@ class BackgroundDisplay internal constructor(
+@@ -159,12 +389,50 @@ class BackgroundDisplay internal constructor(
              putBoolean(Proto.LOCAL_VISUAL, true)
          }
          val response = try {
@@ -8663,7 +8680,7 @@ index bc1810a3..b380d2e4 100644
          val shown = shownApp(response) ?: return emptySnapshot(response)
          // Local OCR follows the app actually read, under that app's own permission.
          val local = if (requestLocalText) readLocalText(response, shown, ocrEpoch, started) else null
-@@ -345,7 +608,7 @@ class BackgroundDisplay internal constructor(
+@@ -345,7 +613,7 @@ class BackgroundDisplay internal constructor(
          val peer = resourceIo.peer()
          if (step.relation != relation || target == null || peer == null || !navigationSupported ||
              target.packageName != step.app.packageName || target.uid != step.app.uid || !existingReplayTarget(target))
@@ -8672,7 +8689,7 @@ index bc1810a3..b380d2e4 100644
          val request = navigationRequest(step, null)
          val parsed = checkNotNull(BackgroundNavigationProtocol.request(request.keySet(), request::get))
          val response = dispatch({ navigationCurrent(target, peer) }) {
-@@ -449,10 +712,16 @@ class BackgroundDisplay internal constructor(
+@@ -449,10 +717,16 @@ class BackgroundDisplay internal constructor(
          val started = if (afterVisualSupported) SystemClock.uptimeMillis() else 0L
          val epoch = localOcr?.enabledEpoch()
          // l10n:keep agent screen protocol
@@ -8692,7 +8709,7 @@ index bc1810a3..b380d2e4 100644
          }
          // Explicit element ids are checked by PhoneCore before perform; collect owns its internal scrolls.
          if (action is PhoneAction.Scroll && action.elementId == null && action.screenId != lastScreenId) {
-@@ -493,7 +762,8 @@ class BackgroundDisplay internal constructor(
+@@ -493,7 +767,8 @@ class BackgroundDisplay internal constructor(
              }
              is PhoneAction.Key -> {
                  request.putString(Proto.OP, Proto.OP_KEY)
@@ -8702,7 +8719,7 @@ index bc1810a3..b380d2e4 100644
              }
              is PhoneAction.TapXY -> return performCoordinates(action, target, allowed, after)
          }
-@@ -502,7 +772,150 @@ class BackgroundDisplay internal constructor(
+@@ -502,7 +777,150 @@ class BackgroundDisplay internal constructor(
              dispatch(allowed) { OwnerScopeProtocol.execute(channel(), ownerToken, request, it) }
          } catch (error: Exception) { clearSnapshot(); throw error }
              ?: return ActionResult(false, PhoneTasks.STOPPED_MESSAGE)
@@ -8854,7 +8871,7 @@ index bc1810a3..b380d2e4 100644
      }
  
      /**
-@@ -521,25 +934,75 @@ class BackgroundDisplay internal constructor(
+@@ -521,25 +939,75 @@ class BackgroundDisplay internal constructor(
  
      private class NotAdmitted : RuntimeException()
  
@@ -8934,7 +8951,7 @@ index bc1810a3..b380d2e4 100644
              putString(Proto.GESTURE, gesture)
              putInt(Proto.X, action.x); putInt(Proto.Y, action.y)
              if (action.gesture == PhoneAction.CoordinateGesture.SWIPE) {
-@@ -554,7 +1017,8 @@ class BackgroundDisplay internal constructor(
+@@ -554,7 +1022,8 @@ class BackgroundDisplay internal constructor(
              // The original lane never replays a request after a missing/throwing reply.
              return ActionResult(false, COORDINATE_UNKNOWN)
          } ?: return ActionResult(false, PhoneTasks.STOPPED_MESSAGE)
@@ -8944,7 +8961,7 @@ index bc1810a3..b380d2e4 100644
          if (result == null) { clearSnapshot(); return ActionResult(false, COORDINATE_UNKNOWN) }
          if (!result.ok) {
              clearSnapshot()
-@@ -568,13 +1032,50 @@ class BackgroundDisplay internal constructor(
+@@ -568,13 +1037,50 @@ class BackgroundDisplay internal constructor(
          } catch (_: Exception) { clearSnapshot(); null } // The gesture acknowledgement already exists.
          if (snap == null) coordinateImage.invalidateScope()
          // l10n:keep agent coordinate protocol
@@ -8996,7 +9013,7 @@ index bc1810a3..b380d2e4 100644
          val acknowledged = try {
              resourceIo.release { pinned -> OwnerScopeProtocol.release(pinned, ownerToken) }
          } catch (_: Exception) { false }
-@@ -659,7 +1160,7 @@ class BackgroundDisplay internal constructor(
+@@ -659,7 +1165,7 @@ class BackgroundDisplay internal constructor(
              clearSnapshot()
              val now = response.getString(Proto.FG_PKG)
              // l10n:keep agent target identity
@@ -9005,7 +9022,7 @@ index bc1810a3..b380d2e4 100644
              return ActionResult(false, Reasons.withDetail(message, detail), staleSnapshot = true)
          }
          if (!ok) clearSnapshot()
-@@ -693,13 +1194,13 @@ class BackgroundDisplay internal constructor(
+@@ -693,13 +1199,13 @@ class BackgroundDisplay internal constructor(
          if (response.getBoolean(Proto.SECURE)) {
              lastScreenId = id; lastElements = emptyList(); previousLabels = emptySet()
              // l10n:keep agent screen protocol
@@ -9021,7 +9038,7 @@ index bc1810a3..b380d2e4 100644
              return@commitObservation ScreenSnapshot(id, text, appLabel, pkg, secure = false, poorTree = true, readPackages = setOf(pkg))
          }
          val elements = buildElements(response, markNew)
-@@ -719,6 +1220,10 @@ class BackgroundDisplay internal constructor(
+@@ -719,6 +1225,10 @@ class BackgroundDisplay internal constructor(
          }
          previousLabels = elements.map { it.label }.filter { it.isNotEmpty() }.toSet()
          val image = if (response.getBoolean(Proto.IMAGE_OMITTED)) null else response.getByteArray("imageBytes")
@@ -9032,7 +9049,7 @@ index bc1810a3..b380d2e4 100644
          val coordinate = if (coordinatesAllowed && image != null && coordinateSupported) BackgroundCoordinateImage.Receipt.parse(
              response.get(Proto.BACKGROUND_COORDINATES), response.get(Proto.COORDINATE_OBSERVATION),
              response.get(Proto.COORDINATE_WIDTH), response.get(Proto.COORDINATE_HEIGHT)) else null
-@@ -726,13 +1231,14 @@ class BackgroundDisplay internal constructor(
+@@ -726,13 +1236,14 @@ class BackgroundDisplay internal constructor(
              response.get(Proto.COORDINATE_TARGETS_VERSION), response.get(Proto.COORDINATE_TARGET_INDICES),
              response.get(Proto.COORDINATE_TARGET_BOUNDS), elements.size, coordinate.width, coordinate.height)
          coordinateImage.candidate(id, coordinate, eligible)
@@ -9048,7 +9065,7 @@ index bc1810a3..b380d2e4 100644
          }
          if (localText != null) text += "\n" + localText.text
          val shownImage = image.takeIf { publishImage }
-@@ -789,14 +1295,14 @@ class BackgroundDisplay internal constructor(
+@@ -789,14 +1300,14 @@ class BackgroundDisplay internal constructor(
          if (opened.packageName == shown.packageName) return ""
          val name = appLabel?.let { "「$it」（${shown.packageName}）" } ?: shown.packageName
          // l10n:keep agent target identity
@@ -9065,7 +9082,7 @@ index bc1810a3..b380d2e4 100644
          // l10n:keep agent target identity
          "closed" -> "；${openedTarget?.packageName} 已经退出，需要时重新打开"
          else -> ""
-@@ -810,7 +1316,7 @@ class BackgroundDisplay internal constructor(
+@@ -810,7 +1321,7 @@ class BackgroundDisplay internal constructor(
          val id = "b${++counter}"
          lastScreenId = id; lastElements = emptyList(); previousLabels = emptySet()
          // l10n:keep agent target identity
@@ -9074,7 +9091,7 @@ index bc1810a3..b380d2e4 100644
              // l10n:keep agent target identity
              "。可以用 open 重新打开应用。", null, null)
      }
-@@ -821,7 +1327,7 @@ class BackgroundDisplay internal constructor(
+@@ -821,7 +1332,7 @@ class BackgroundDisplay internal constructor(
          val id = "b${++counter}"
          lastScreenId = id; lastElements = emptyList()
          // l10n:keep agent screen protocol
