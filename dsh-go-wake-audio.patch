@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Sun, 29 Nov 2026 18:29:06 +0800
-Subject: [PATCH] 教空空轨迹复现+录制误报修复
+Date: Sun, 29 Nov 2026 18:55:14 +0800
+Subject: [PATCH] 拍照释放+轨迹复现+录制误报
 
  dsh-go-wake.patch                                  | 2065 +++++++++++++
  tooling/build-wake-apk.sh                          |   68 +
- 450 files changed, 32727 insertions(+), 1453 deletions(-)
+ 450 files changed, 32751 insertions(+), 1453 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -2537,10 +2537,19 @@ index 612f94d1..5474e40b 100644
  }
  
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
-index 2fc7cd59..17b762c9 100644
+index 2fc7cd59..44048fe1 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
-@@ -159,7 +159,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -52,6 +52,8 @@ import java.util.concurrent.TimeUnit
+  * calls [prepareLaunch] / [launched] / [onEngineReady] / [onEngineStopped].
+  */
+ class PhoneControl private constructor(private val app: Context) : PhoneEnv, ControlListener {
++    /** 同一时刻只允许一次拍照（上一次没关完就不开新的）。 */
++    private val cameraFree = java.util.concurrent.atomic.AtomicBoolean(false)
+     private val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+     @Volatile private var policiesCache: PhonePolicies = readPolicies()
+     private val main = Handler(Looper.getMainLooper())
+@@ -159,7 +161,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
      override fun uiText(): PhoneUiText = localizedUi
  
      val skillTrace = PhoneTaskTrace()
@@ -2549,7 +2558,7 @@ index 2fc7cd59..17b762c9 100644
      internal val skillReplaySelections = io.github.ccch1mneyyy.dsh_app.phone.skills.PhoneSkillReplaySelections(SystemClock::elapsedRealtime)
      private val skillReplayOutcomes = PhoneSkillOutcomes(
          read = { prefs.getString("skillReplayOutcomesV1", null) },
-@@ -179,7 +179,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -179,7 +181,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
      val core = PhoneCore(this, tasks, log, skillTrace = skillTrace,
          onExecution = { owner -> selectExecution(tasks, owner) })
      val notificationGate = NotificationGate(app) { text, ifCurrent -> setStatusLine(text, ifCurrent) }
@@ -2558,7 +2567,7 @@ index 2fc7cd59..17b762c9 100644
          sessions.task(id)?.takeIf { it.sessionId == null || it.sessionId == session }?.tasks
      }
      private val sessions = PhoneTaskSessions(SystemClock::elapsedRealtime, taskIds::incrementAndGet, ::createSessionCore, tasks, core, ::emitStatus,
-@@ -190,10 +190,15 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -190,10 +192,15 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
          },
          journal = taskJournal,
          backgroundCapacity = { background.parallelism().effectiveLimit },
@@ -2576,7 +2585,7 @@ index 2fc7cd59..17b762c9 100644
          cancelScope = { record, state ->
              // Registry admission stays sealed until these lock-free side effects finish.
              background.sealTask(state.id)
-@@ -201,7 +206,9 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -201,7 +208,9 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
              if (state.stopped) record.activeWorker?.interruptCurrent(record.tasks)
              prompts.stopTask(record.tasks)
          })
@@ -2587,7 +2596,7 @@ index 2fc7cd59..17b762c9 100644
          diagnostics = { args, caller -> RuntimeController.get(app).diagnosticsTool.call(args, caller) })
      private val bridge = PhoneBridge(server, { line -> logger(line) }, { call ->
          if (call.name == DiagnosticsTool.NAME) PhoneCallWork({ call.run() })
-@@ -297,7 +304,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -297,7 +306,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
              override fun beforeHandoff(screen: PhoneScreen, owner: PhoneTasks.Owner): String? {
                  if (screen != PhoneScreen.BACKGROUND) return null
                  background.endTask(owner.taskId)
@@ -2596,7 +2605,7 @@ index 2fc7cd59..17b762c9 100644
              }
          }
          task.addListener { state -> onSessionTask(task, state) }
-@@ -324,12 +331,13 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -324,12 +333,13 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
      private var screenReceiver: BroadcastReceiver? = null
      private val sinks = CopyOnWriteArraySet<(Map<String, Any?>) -> Unit>()
      val background: BackgroundControl = BackgroundControl.get(app)
@@ -2611,7 +2620,7 @@ index 2fc7cd59..17b762c9 100644
      }, ::emitStatus)
  
      internal val selfCheck = PhoneSelfCheck(sessions, background, SystemClock::elapsedRealtime,
-@@ -337,7 +345,6 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -337,7 +347,6 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
              when {
                  !isEnabled() -> PhoneSelfCheckReport.Reason.PHONE_DISABLED
                  Build.VERSION.SDK_INT < io.github.ccch1mneyyy.dsh_app.phone.background.BackgroundPolicy.MIN_SDK -> PhoneSelfCheckReport.Reason.UNSUPPORTED
@@ -2619,7 +2628,7 @@ index 2fc7cd59..17b762c9 100644
                  else -> null
              }
          }, prepareReceiver = ::registerScreenOffNow,
-@@ -345,6 +352,13 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -345,6 +354,13 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
  
      init {
          PhoneRegistry.notificationGate = notificationGate
@@ -2633,7 +2642,7 @@ index 2fc7cd59..17b762c9 100644
          PhoneRegistry.promptGate = prompts
          PhoneRegistry.controlListener = this
          PhoneRegistry.unlocks = { policies().unlocks }
-@@ -352,8 +366,8 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -352,8 +368,8 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
          background.onStatusChanged = { ticker.execute { sessions.backgroundCapacityChanged() } }
          background.onPreviewChanged = { main.post { preview.refresh() } }
          background.localOcrAllowed = { target ->
@@ -2644,7 +2653,7 @@ index 2fc7cd59..17b762c9 100644
          }
          (app as? Application)?.let { AppVisibility.register(it) }
          tasks.addListener { onTask(it) }
-@@ -681,10 +695,14 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -681,10 +697,14 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
                  if (intent.action != Intent.ACTION_SCREEN_OFF) return
                  selfCheck.stop()
                  preview.refresh()
@@ -2662,7 +2671,7 @@ index 2fc7cd59..17b762c9 100644
              }
          }
          return try {
-@@ -715,7 +733,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -715,7 +735,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
      internal fun collectNavigationMaterial(driver: io.github.ccch1mneyyy.dsh_app.phone.a11y.MainScreenDriver,
                                            seq: Int, publish: (ByteArray) -> Unit) {
          fun allowed(): Boolean = app.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0 &&
@@ -2671,7 +2680,7 @@ index 2fc7cd59..17b762c9 100644
              core.safety.checkReadSources(policies(), listOf(io.github.ccch1mneyyy.dsh_app.phone.a11y.MarkorNavigation.PACKAGE)) == null
          fun unavailable(reason: String) = Json.write(mapOf("schema" to 1, "seq" to seq,
              "kind" to "unavailable", "reason" to reason)).toByteArray(Charsets.UTF_8)
-@@ -776,6 +794,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -776,6 +796,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
  
      private fun skillsStatus(): Map<String, Any?> = mapOf(
          "v" to 1, "askAfterSuccess" to prefs.getBoolean(K_SKILL_PROMPT, false),
@@ -2679,7 +2688,7 @@ index 2fc7cd59..17b762c9 100644
          "saveResults" to skillDrafts.saveResults(),
          "candidates" to skillDrafts.candidates().map { mapOf(
              "taskId" to it.owner.taskId, "generation" to it.owner.lifecycle, "steps" to it.steps) },
-@@ -799,6 +818,8 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -799,6 +820,8 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
      private fun captureStatus(): Map<String, Any?> {
          val value = linkedMapOf<String, Any?>(
              "enabled" to isEnabled(),
@@ -2688,7 +2697,7 @@ index 2fc7cd59..17b762c9 100644
              "skills" to skillsStatus(),
              "bridgeListening" to bridge.listening,
              "a11y" to linkedMapOf("enabled" to a11yEnabledInSettings(), "serviceConnected" to (PhoneRegistry.mainDriver != null)),
-@@ -806,6 +827,17 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -806,6 +829,17 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
              "notifications" to nm.areNotificationsEnabled(),
              "confirmationNotifications" to notificationGate.available(),
              "background" to backgroundStatus(),
@@ -2706,7 +2715,7 @@ index 2fc7cd59..17b762c9 100644
              "a11yKeeper" to keeperStatus(),
              "task" to tasks.snapshot().toMap(),
              "taskInterruption" to taskJournal.status(),
-@@ -943,16 +975,463 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -943,16 +977,485 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
      override fun shownControls(): TaskControls? =
          displaySelection.controls { task, owner, reason -> stopOwner(task, owner, reason) }
  
@@ -3003,13 +3012,38 @@ index 2fc7cd59..17b762c9 100644
 +        }.getOrNull())
 +    }
 +
-+    /** 静默拍照：后摄 JPEG，无预览、不打扰机主；同步等待到拍完或超时。 */
++    /**
++     * 静默拍照：后摄 JPEG，无预览、不打扰机主。
++     * 所有路径（成功/失败/超时/相机迟到打开）都必须关掉 device+session+reader：
++     * 之前把「等结果」放在相机回调线程上，回调永远排在等待后面 → 每次超时失败，
++     * 相机却一直开着（真机 dumpsys media.camera 能看到本包占着 camera 0，系统相机被挤掉）。
++     */
 +    override fun captureCamera(done: (ByteArray?) -> Unit) {
 +        if (app.checkSelfPermission(android.Manifest.permission.CAMERA) !=
 +            android.content.pm.PackageManager.PERMISSION_GRANTED) { done(null); return }
++        if (!cameraFree.compareAndSet(false, true)) { done(null); return }
 +        val worker = android.os.HandlerThread("kongkong-camera").apply { start() }
 +        val handler = android.os.Handler(worker.looper)
 +        val finished = java.util.concurrent.atomic.AtomicBoolean(false)
++        val result = java.util.concurrent.atomic.AtomicReference<ByteArray?>()
++        val deviceRef = java.util.concurrent.atomic.AtomicReference<android.hardware.camera2.CameraDevice?>()
++        val sessionRef = java.util.concurrent.atomic.AtomicReference<android.hardware.camera2.CameraCaptureSession?>()
++        val readerRef = java.util.concurrent.atomic.AtomicReference<android.media.ImageReader?>()
++        val latch = java.util.concurrent.CountDownLatch(1)
++
++        fun releaseAll() {
++            runCatching { sessionRef.getAndSet(null)?.close() }
++            runCatching { deviceRef.getAndSet(null)?.close() }
++            runCatching { readerRef.getAndSet(null)?.close() }
++        }
++
++        fun finish(bytes: ByteArray?) {
++            releaseAll()
++            runCatching { worker.quitSafely() }
++            cameraFree.set(false)
++            if (finished.compareAndSet(false, true)) done(bytes)
++        }
++
 +        handler.post {
 +            runCatching {
 +                val manager = app.getSystemService(android.hardware.camera2.CameraManager::class.java)
@@ -3019,13 +3053,11 @@ index 2fc7cd59..17b762c9 100644
 +                        android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK
 +                } ?: manager.cameraIdList.first()
 +                val characteristics = manager.getCameraCharacteristics(back)
-+                val config = characteristics.get(android.hardware.camera2.CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!
-+                val size = config.getOutputSizes(android.graphics.ImageFormat.JPEG).maxByOrNull { it.width * it.height }
++                val config = characteristics.get(android.hardware.camera2.CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
++                val size = config?.getOutputSizes(android.graphics.ImageFormat.JPEG)?.maxByOrNull { it.width * it.height }
 +                    ?: android.util.Size(1280, 720)
 +                val reader = android.media.ImageReader.newInstance(size.width, size.height, android.graphics.ImageFormat.JPEG, 1)
-+                var device: android.hardware.camera2.CameraDevice? = null
-+                val latch = java.util.concurrent.CountDownLatch(1)
-+                val result = java.util.concurrent.atomic.AtomicReference<ByteArray?>()
++                readerRef.set(reader)
 +                reader.setOnImageAvailableListener({ r ->
 +                    runCatching {
 +                        val image = r.acquireLatestImage() ?: return@runCatching
@@ -3039,11 +3071,15 @@ index 2fc7cd59..17b762c9 100644
 +                }, handler)
 +                manager.openCamera(back, object : android.hardware.camera2.CameraDevice.StateCallback() {
 +                    override fun onOpened(camera: android.hardware.camera2.CameraDevice) {
-+                        device = camera
++                        // 已经超时收尾过：立刻关掉，不能留一个开着的相机。
++                        if (finished.get() || !cameraFree.get()) { runCatching { camera.close() }; return }
++                        deviceRef.set(camera)
 +                        runCatching {
 +                            camera.createCaptureSession(listOf(reader.surface),
 +                                object : android.hardware.camera2.CameraCaptureSession.StateCallback() {
 +                                    override fun onConfigured(session: android.hardware.camera2.CameraCaptureSession) {
++                                        if (finished.get()) { runCatching { session.close() }; return }
++                                        sessionRef.set(session)
 +                                        runCatching {
 +                                            val request = camera.createCaptureRequest(android.hardware.camera2.CameraDevice.TEMPLATE_STILL_CAPTURE)
 +                                                .apply { addTarget(reader.surface) }
@@ -3057,19 +3093,14 @@ index 2fc7cd59..17b762c9 100644
 +                    override fun onDisconnected(camera: android.hardware.camera2.CameraDevice) { latch.countDown() }
 +                    override fun onError(camera: android.hardware.camera2.CameraDevice, error: Int) { latch.countDown() }
 +                }, handler)
-+                val ok = latch.await(12, java.util.concurrent.TimeUnit.SECONDS)
-+                runCatching { device?.close() }
-+                runCatching { reader.close() }
-+                worker.quitSafely()
-+                if (finished.compareAndSet(false, true)) done(if (ok) result.get() else null)
-+            }.onFailure {
-+                worker.quitSafely()
-+                if (finished.compareAndSet(false, true)) done(null)
-+            }
++            }.onFailure { latch.countDown() }
 +        }
-+        handler.postDelayed({
-+            if (finished.compareAndSet(false, true)) { done(null); worker.quitSafely() }
-+        }, 15_000L)
++
++        // 等待放在独立线程：相机回调在同一 HandlerThread 上排队，不能把它堵住。
++        Thread {
++            val ok = runCatching { latch.await(8, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault(false)
++            finish(if (ok) result.get() else null)
++        }.apply { isDaemon = true; name = "kongkong-camera-wait" }.start()
 +    }
 +
 +    override fun readNotifications(limit: Int, done: (String?) -> Unit) {
@@ -3172,7 +3203,7 @@ index 2fc7cd59..17b762c9 100644
      override fun isLocked(): Boolean {
          val km = app.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
          val power = app.getSystemService(Context.POWER_SERVICE) as PowerManager
-@@ -990,7 +1469,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -990,7 +1493,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
          if (screen != PhoneScreen.BACKGROUND) return null
          background.endTask(owner.taskId)
          // l10n:keep agent stop reason
@@ -3181,7 +3212,7 @@ index 2fc7cd59..17b762c9 100644
      }
  
      override fun a11yState(): A11yState = when {
-@@ -999,18 +1478,121 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -999,18 +1502,121 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
          else -> A11yState.DISABLED
      }
  
@@ -3237,13 +3268,13 @@ index 2fc7cd59..17b762c9 100644
          // l10n:keep agent stop reason
 -        return "不打扰模式（后台屏）用不了$reason。只能在主屏操作；要用后台屏请用户到 设置 → 手机操控 → 不打扰模式 开通。"
 +        return "虚拟屏用不了$reason。这轮请在主屏操作（background:false），或请用户到 设置 → 手机操控 → 不打扰模式 授权 Shizuku / ADB 后再用虚拟屏。"
-     }
- 
++    }
++
 +    /** 【4ou】通用自愈：open 失败后的全量重置（新身份+清账+断旧通道）。 */
 +    override fun resetVscreenForReopen() {
 +        runCatching { background.resetForReopen() }
-+    }
-+
+     }
+ 
 +    /** 【4oy】上一任务"停止"的中断收尾是否还在进行：进行中新任务 open 应等它走完，不硬拒。 */
 +    override fun vscreenInterruptInProgress(): Boolean = background.interruptInProgress()
 +
@@ -3305,7 +3336,7 @@ index 2fc7cd59..17b762c9 100644
  
      override fun notifyFix(kind: String) = notifyFixFor(tasks, kind)
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt
-index 6c701851..4bb90fa8 100644
+index 6c701851..68301d37 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt
 @@ -1,9 +1,12 @@
@@ -3744,7 +3775,7 @@ index 6c701851..4bb90fa8 100644
 +        env.captureCamera { bytes -> result.set(bytes); gate.countDown() }
 +        val waited = runCatching { gate.await(15, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault(false)
 +        val bytes = result.get()
-+        if (!waited || bytes == null) return Out("拍照失败（可能没相机权限），如实告诉机主。", error = true)
++        if (!waited || bytes == null) return Out("拍照失败：没相机权限，或相机正被别的应用占用（关掉相机/视频通话后重试），如实告诉机主。", error = true)
 +        // l10n:keep agent tool result
 +        return Out("拍了一张当前环境的照片。", screen = ScreenSnapshot(
 +            id = "cam1", text = "摄像头照片", appLabel = null, packageName = null,
