@@ -1,9 +1,9 @@
 From: dsh <dsh@local>
-Date: Sun, 29 Nov 2026 15:06:00 +0800
-Subject: [PATCH] AI电话+锁屏+教空空+设置页+任务开始自动解锁+解锁原因上报
+Date: Sun, 29 Nov 2026 15:27:01 +0800
+Subject: [PATCH] AI电话+锁屏+教空空+设置页+解锁原因上报+主动来电开口
 
  tooling/build-wake-apk.sh                          |   68 +
- 445 files changed, 30657 insertions(+), 1428 deletions(-)
+ 445 files changed, 30669 insertions(+), 1428 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -122277,7 +122277,7 @@ index 172e773b..2b5302db 100644
          // The microphone opens only for an app on screen; the shortcut's
          // intent can arrive a beat before Flutter hears it is resumed.
 diff --git a/app/lib/ui/speech/voice_call_page.dart b/app/lib/ui/speech/voice_call_page.dart
-index 2f99689f..7841de0c 100644
+index 2f99689f..9cbe3f92 100644
 --- a/app/lib/ui/speech/voice_call_page.dart
 +++ b/app/lib/ui/speech/voice_call_page.dart
 @@ -17,6 +17,10 @@ import 'package:flutter/services.dart';
@@ -122481,7 +122481,7 @@ index 2f99689f..7841de0c 100644
      // Changed in 通话设置 (or anywhere) during the call: from the next sentence on.
      ref.listenManual(speechVoiceSettingsProvider, (_, _) => unawaited(_settleVoice()));
      ref.listenManual(voiceSettingsProvider, (_, _) => unawaited(_call.refreshRecognizer()));
-@@ -172,6 +253,19 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -172,6 +253,31 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
      ref.listenManual(callSettingsProvider.select((s) => s.pause), (_, pause) => _call.setPause(pause));
      HapticFeedback.mediumImpact();
      _enter.forward();
@@ -122489,19 +122489,31 @@ index 2f99689f..7841de0c 100644
 +    // 既不会"人还没看到页面就出声"，也不用等语音预热（17:00 用户反馈）。
 +    final firstWords = widget.firstWords?.trim() ?? '';
 +    if (firstWords.isNotEmpty && !_reuse) {
-+      final reply = ref.read(wakeSettingsProvider).reply;
-+      WidgetsBinding.instance.addPostFrameCallback((_) {
-+        if (!mounted) return;
-+        diagWake('call: greeting after first frame ($reply)');
-+        unawaited(ref.read(wakeReplyVoiceProvider).speak(reply));
-+      });
++      if (firstWords == wakeGreetingInstruction) {
++        // 唤醒路径：先念固定的唤醒回复，随后等用户开口（保持现状）。
++        final reply = ref.read(wakeSettingsProvider).reply;
++        WidgetsBinding.instance.addPostFrameCallback((_) {
++          if (!mounted) return;
++          diagWake('call: greeting after first frame ($reply)');
++          unawaited(ref.read(wakeReplyVoiceProvider).speak(reply));
++        });
++      } else {
++        // 主动陪伴来电：把脚本作为通话自己的第一句发给模型，回复走流式朗读。
++        // 之前这里只念固定回复、脚本从没送达，模型全程沉默（只响铃不说话）。
++        WidgetsBinding.instance.addPostFrameCallback((_) {
++          if (!mounted) return;
++          diagWake('call: proactive script sent');
++          _call.expectReply();
++          unawaited(widget.conversation.send(firstWords));
++        });
++      }
 +    }
 +    // 唤醒招呼已经在 chat_screen._startCall 里最先说出去了（那里不需要等会话/页面），
 +    // 页面这里不再重复。
      unawaited(_start());
    }
  
-@@ -209,25 +303,59 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -209,25 +315,59 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
  
    int _settling = 0;
  
@@ -122573,7 +122585,7 @@ index 2f99689f..7841de0c 100644
      } on Object {
        // Without live captions the call goes on as before.
        _live = null;
-@@ -265,6 +393,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -265,6 +405,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
      switch (phase) {
        case CallPhase.listening when _since == null:
          _since = DateTime.now();
@@ -122581,7 +122593,7 @@ index 2f99689f..7841de0c 100644
          HapticFeedback.lightImpact();
          // Anonymous usage statistics: a call got through (the microphone is on).
          ref.read(usageStatsProvider.notifier).count(UsageCount.call);
-@@ -313,22 +442,117 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -313,22 +454,117 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
  
    @override
    void didChangeAppLifecycleState(AppLifecycleState state) {
@@ -122704,7 +122716,7 @@ index 2f99689f..7841de0c 100644
    void _hangUp() {
      HapticFeedback.heavyImpact();
      _call.hangUp();
-@@ -645,6 +869,17 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -645,6 +881,17 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
                          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                          crossAxisAlignment: CrossAxisAlignment.end,
                          children: [
@@ -122722,7 +122734,7 @@ index 2f99689f..7841de0c 100644
                            _rise(
                              0.4,
                              CallKey(
-@@ -658,7 +893,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -658,7 +905,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
                              distance: 28,
                            ),
                            _rise(
