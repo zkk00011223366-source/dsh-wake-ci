@@ -1,9 +1,9 @@
 From: dsh <dsh@local>
-Date: Sun, 29 Nov 2026 16:44:00 +0800
-Subject: [PATCH] 锁屏解锁提示+主动来电持续说话+技能记忆AI接入+滑动细节+提速
+Date: Sun, 29 Nov 2026 16:57:46 +0800
+Subject: [PATCH] 锁屏+主动来电+技能记忆+轨迹复现设置页
 
  tooling/build-wake-apk.sh                          |   68 +
- 445 files changed, 31040 insertions(+), 1436 deletions(-)
+ 448 files changed, 32265 insertions(+), 1439 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -2405,7 +2405,7 @@ index 612f94d1..c965e71e 100644
  }
  
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
-index 2fc7cd59..b15e5bc3 100644
+index 2fc7cd59..a50f8207 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
 @@ -159,7 +159,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
@@ -2539,7 +2539,15 @@ index 2fc7cd59..b15e5bc3 100644
              core.safety.checkReadSources(policies(), listOf(io.github.ccch1mneyyy.dsh_app.phone.a11y.MarkorNavigation.PACKAGE)) == null
          fun unavailable(reason: String) = Json.write(mapOf("schema" to 1, "seq" to seq,
              "kind" to "unavailable", "reason" to reason)).toByteArray(Charsets.UTF_8)
-@@ -806,6 +824,17 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -776,6 +794,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+ 
+     private fun skillsStatus(): Map<String, Any?> = mapOf(
+         "v" to 1, "askAfterSuccess" to prefs.getBoolean(K_SKILL_PROMPT, false),
++        "replayEnabled" to skillReplayEnabled(),
+         "saveResults" to skillDrafts.saveResults(),
+         "candidates" to skillDrafts.candidates().map { mapOf(
+             "taskId" to it.owner.taskId, "generation" to it.owner.lifecycle, "steps" to it.steps) },
+@@ -806,6 +825,17 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
              "notifications" to nm.areNotificationsEnabled(),
              "confirmationNotifications" to notificationGate.available(),
              "background" to backgroundStatus(),
@@ -2557,7 +2565,7 @@ index 2fc7cd59..b15e5bc3 100644
              "a11yKeeper" to keeperStatus(),
              "task" to tasks.snapshot().toMap(),
              "taskInterruption" to taskJournal.status(),
-@@ -943,16 +972,344 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -943,16 +973,436 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
      override fun shownControls(): TaskControls? =
          displaySelection.controls { task, owner, reason -> stopOwner(task, owner, reason) }
  
@@ -2620,6 +2628,98 @@ index 2fc7cd59..b15e5bc3 100644
  
      override fun enabled(): Boolean = isEnabled()
  
++    /** 轨迹复现开关：关保存的轨迹照存（历史技能仍可用），但 AI 不会读来盲放。 */
++    fun skillReplayEnabled(): Boolean = prefs.getBoolean("skillReplay", true)
++
++    fun setSkillReplay(on: Boolean) {
++        prefs.edit().putBoolean("skillReplay", on).apply()
++        emitStatus()
++    }
++
++    /** 页面用：读一条轨迹的全部步骤（可编辑结构）。 */
++    fun skillTraceSteps(name: String, done: (List<Map<String, Any?>>) -> Unit) {
++        val runtime = RuntimeController.get(app)
++        val origin = runtime.capturePhoneSkillOrigin()
++        if (origin == null) { done(emptyList()); return }
++        runtime.readPhoneSkillTrace(origin, name) { raw ->
++            val steps = if (raw.isNullOrEmpty()) emptyList()
++            else io.github.ccch1mneyyy.dsh_app.phone.skills.SkillReplayTrace.decode(raw)
++            done(steps.map { step ->
++                mapOf(
++                    "a" to (if (step.key != null) "K" else if (step.swipe) "S" else if (step.long) "L" else "T"),
++                    "s" to (if (step.screen == PhoneScreen.BACKGROUND) "B" else "M"),
++                    "x" to step.x, "y" to step.y, "x2" to step.x2, "y2" to step.y2,
++                    "d" to step.durationMs, "k" to step.key,
++                )
++            })
++        }
++    }
++
++    /** 页面保存：把编辑后的步骤校验、规范化后写盘（同一条轨迹，回放立即用新值）。 */
++    fun saveSkillTraceFromMaps(name: String, steps: List<Map<*, *>>, done: (Boolean) -> Unit) {
++        if (steps.isEmpty() || steps.size > 60) { done(false); return }
++        fun num(m: Map<*, *>, key: String): Int? = (m[key] as? Number)?.toInt()
++        val parsed = steps.mapNotNull { m ->
++            val a = m["a"] as? String ?: return@mapNotNull null
++            val screen = if (m["s"] as? String == "B") PhoneScreen.BACKGROUND else PhoneScreen.MAIN
++            when (a) {
++                "T" -> num(m, "x")?.let { x -> num(m, "y")?.let { y ->
++                    io.github.ccch1mneyyy.dsh_app.phone.skills.SkillReplayTrace.Step(
++                        tap = true, screen = screen, x = x.coerceIn(0, 20000), y = y.coerceIn(0, 20000))
++                } }
++                "L" -> num(m, "x")?.let { x -> num(m, "y")?.let { y ->
++                    io.github.ccch1mneyyy.dsh_app.phone.skills.SkillReplayTrace.Step(
++                        long = true, screen = screen, x = x.coerceIn(0, 20000), y = y.coerceIn(0, 20000))
++                } }
++                "S" -> num(m, "x")?.let { x -> num(m, "y")?.let { y -> num(m, "x2")?.let { x2 -> num(m, "y2")?.let { y2 ->
++                    io.github.ccch1mneyyy.dsh_app.phone.skills.SkillReplayTrace.Step(
++                        swipe = true, screen = screen, x = x.coerceIn(0, 20000), y = y.coerceIn(0, 20000),
++                        x2 = x2.coerceIn(0, 20000), y2 = y2.coerceIn(0, 20000),
++                        durationMs = (num(m, "d") ?: 400).coerceIn(50, 5000).toLong())
++                } } } }
++                "K" -> (m["k"] as? String)?.takeIf { it in setOf("BACK", "HOME", "RECENTS", "NOTIFICATIONS") }
++                    ?.let { io.github.ccch1mneyyy.dsh_app.phone.skills.SkillReplayTrace.Step(screen = screen, key = it) }
++                else -> null
++            }
++        }
++        if (parsed.size != steps.size) { done(false); return }
++        val json = io.github.ccch1mneyyy.dsh_app.phone.skills.SkillReplayTrace.encodeSteps(parsed)
++        if (json.isEmpty()) { done(false); return }
++        saveSkillTrace(name, json, done)
++    }
++
++    fun skillTraceList(done: (List<Pair<String, Int>>) -> Unit) {
++        val origin = RuntimeController.get(app).capturePhoneSkillOrigin()
++        if (origin == null) { done(emptyList()); return }
++        RuntimeController.get(app).listPhoneSkillTraces(origin, done)
++    }
++
++    fun saveSkillTrace(name: String, stepsJson: String, done: (Boolean) -> Unit) {
++        val origin = RuntimeController.get(app).capturePhoneSkillOrigin()
++        if (origin == null) { done(false); return }
++        RuntimeController.get(app).savePhoneSkillTrace(origin, name, stepsJson, done)
++    }
++
++    fun removeSkillTrace(name: String, done: (Boolean) -> Unit) {
++        val origin = RuntimeController.get(app).capturePhoneSkillOrigin()
++        if (origin == null) { done(false); return }
++        RuntimeController.get(app).removePhoneSkillTrace(origin, name, done)
++    }
++
++    override fun readSkillTrace(
++        name: String,
++        done: (List<io.github.ccch1mneyyy.dsh_app.phone.skills.SkillReplayTrace.Step>?) -> Unit,
++    ) {
++        if (!skillReplayEnabled()) { done(null); return }
++        val runtime = RuntimeController.get(app)
++        val origin = runtime.capturePhoneSkillOrigin()
++        if (origin == null) { done(null); return }
++        runtime.readPhoneSkillTrace(origin, name) { raw ->
++            done(if (raw.isNullOrEmpty()) null
++                else io.github.ccch1mneyyy.dsh_app.phone.skills.SkillReplayTrace.decode(raw))
++        }
++    }
++
 +    override fun readSkills(name: String?, done: (List<String>) -> Unit) {
 +        val runtime = RuntimeController.get(app)
 +        val origin = runtime.capturePhoneSkillOrigin()
@@ -2904,7 +3004,7 @@ index 2fc7cd59..b15e5bc3 100644
      override fun isLocked(): Boolean {
          val km = app.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
          val power = app.getSystemService(Context.POWER_SERVICE) as PowerManager
-@@ -990,7 +1347,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -990,7 +1440,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
          if (screen != PhoneScreen.BACKGROUND) return null
          background.endTask(owner.taskId)
          // l10n:keep agent stop reason
@@ -2913,7 +3013,7 @@ index 2fc7cd59..b15e5bc3 100644
      }
  
      override fun a11yState(): A11yState = when {
-@@ -999,18 +1356,121 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -999,18 +1449,121 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
          else -> A11yState.DISABLED
      }
  
@@ -3037,7 +3137,7 @@ index 2fc7cd59..b15e5bc3 100644
  
      override fun notifyFix(kind: String) = notifyFixFor(tasks, kind)
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt
-index 6c701851..70dac263 100644
+index 6c701851..24df02eb 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt
 @@ -1,9 +1,12 @@
@@ -3053,7 +3153,7 @@ index 6c701851..70dac263 100644
  import java.time.ZoneId
  import java.util.concurrent.atomic.AtomicReference
  
-@@ -13,8 +16,34 @@ enum class A11yState { CONNECTED, ENABLED_NOT_CONNECTED, DISABLED }
+@@ -13,8 +16,35 @@ enum class A11yState { CONNECTED, ENABLED_NOT_CONNECTED, DISABLED }
  interface PhoneEnv {
      /** The master switch. */
      fun enabled(): Boolean
@@ -3078,6 +3178,7 @@ index 6c701851..70dac263 100644
 +    /** 技能写入（模型 skill 工具的后端）。done 收稳定原因码（Saved/IO/…）。 */
 +    fun writeSkill(name: String, markdown: String, done: (String) -> Unit) {}
 +    fun readSkills(name: String?, done: (List<String>) -> Unit) {}
++    fun readSkillTrace(name: String, done: (List<io.github.ccch1mneyyy.dsh_app.phone.skills.SkillReplayTrace.Step>?) -> Unit) {}
 +
 +    /** 记忆库（模型 memory 工具的后端）。done 收稳定原因码。 */
 +    fun writeMemory(id: String, markdown: String, done: (String) -> Unit) {}
@@ -3089,7 +3190,7 @@ index 6c701851..70dac263 100644
      fun gate(): UserGate?
      fun driver(screen: PhoneScreen): PhoneDriver?
      fun driver(screen: PhoneScreen, owner: PhoneTasks.Owner): PhoneDriver? = driver(screen)
-@@ -23,6 +52,20 @@ interface PhoneEnv {
+@@ -23,6 +53,20 @@ interface PhoneEnv {
      fun a11yState(): A11yState
      /** Why the background display can't be used, as a sentence for the model. */
      fun backgroundUnavailable(): String
@@ -3110,7 +3211,7 @@ index 6c701851..70dac263 100644
      fun system(): SystemApi
      fun androidShell(): PhoneShellExecutor? = null
      fun uiText(): PhoneUiText = PhoneUiText.DEFAULT
-@@ -55,7 +98,7 @@ class PhoneCore(
+@@ -55,7 +99,7 @@ class PhoneCore(
      },
  ) {
      private val ui: PhoneUiText get() = env.uiText()
@@ -3119,7 +3220,7 @@ index 6c701851..70dac263 100644
  
      // An abandoned body may overlap a later execution of the same Owner. Keep its display
      // serial with that body, not a mutable Core-wide field or a fresh lookup when say runs.
-@@ -64,12 +107,26 @@ class PhoneCore(
+@@ -64,12 +108,26 @@ class PhoneCore(
      /** The overlay's status line; 免确认 stays visible the whole time nothing is asked. */
      private fun say(owner: PhoneTasks.Owner, text: String) {
          if (!current(owner)) return
@@ -3147,7 +3248,7 @@ index 6c701851..70dac263 100644
  
      /**
       * The task's last hard refusal (密码框, 系统设置, 不碰名单), for the `handoff` that usually
-@@ -97,15 +154,30 @@ class PhoneCore(
+@@ -97,15 +155,30 @@ class PhoneCore(
          internal val replayOutcomes: PhoneSkillOutcomes? = null,
          internal val replayDriver: PhoneDriver? = null,
          private val replayApp: PhoneAppIdentity? = null,
@@ -3179,7 +3280,7 @@ index 6c701851..70dac263 100644
      }
  
      /** Only a first claimed native Selection reaches this path; public args never construct it. */
-@@ -119,28 +191,29 @@ class PhoneCore(
+@@ -119,28 +192,29 @@ class PhoneCore(
          val app = PhoneAppIdentity(selection.app.packageName, selection.app.uid)
          val originalDriver = if (screen == PhoneScreen.BACKGROUND) {
              env.existingReplayDriver(owner, app)?.takeIf { it.screen == PhoneScreen.BACKGROUND }
@@ -3213,7 +3314,7 @@ index 6c701851..70dac263 100644
          } else when (val result = driverFor(screen, owner)) {
              is Either.Left -> return stop(result.value)
              is Either.Right -> result.value
-@@ -255,7 +328,9 @@ class PhoneCore(
+@@ -255,7 +329,9 @@ class PhoneCore(
              // l10n:keep agent tool result
              return ToolOutput("没有这个手机工具：$name。可用：${PhoneToolCatalog.names.joinToString("、")}", isError = true)
          }
@@ -3224,7 +3325,7 @@ index 6c701851..70dac263 100644
              // l10n:keep agent tool result
              return ToolOutput("手机操控已在 DSH 设置里关闭。请用户在 设置 → 手机操控 里打开后重启引擎。", isError = true)
          }
-@@ -361,7 +436,7 @@ class PhoneCore(
+@@ -361,7 +437,7 @@ class PhoneCore(
              // MAIN already excludes other app holders. Resolve again after waiting for it,
              // keeping the originally selected package if its label or launcher has changed.
              val refreshMain = name == PhoneToolCatalog.INTENT ||
@@ -3233,7 +3334,7 @@ index 6c701851..70dac263 100644
              val call = if (prepared != null && !refreshMain) prepared else when (
                  val result = prepare(name, a, owner, prepared?.requestedApp)
              ) {
-@@ -383,6 +458,19 @@ class PhoneCore(
+@@ -383,6 +459,20 @@ class PhoneCore(
                  PhoneToolCatalog.TAP, PhoneToolCatalog.TYPE, PhoneToolCatalog.SCROLL, PhoneToolCatalog.TAP_XY -> act(name, a, scope, owner)
                  PhoneToolCatalog.KEY -> key(a, owner)
                  PhoneToolCatalog.HANDOFF -> handoff(a, scope, owner)
@@ -3243,6 +3344,7 @@ index 6c701851..70dac263 100644
 +                PhoneToolCatalog.SKILL -> skillCall(a, scope, owner)
 +                PhoneToolCatalog.VOICE_CALL -> voiceCallTool(a, scope, owner)
 +                PhoneToolCatalog.SET_PROACTIVE_SILENCE -> setProactiveSilenceCall(a, owner)
++                PhoneToolCatalog.REPLAY_SKILL -> replaySkillCall(a, owner)
 +                PhoneToolCatalog.CALENDAR_READ -> calendarReadCall(a, owner)
 +                PhoneToolCatalog.APP_USAGE -> appUsageCall(a, owner)
 +                PhoneToolCatalog.CALL_LOG -> callLogCall(a, owner)
@@ -3253,7 +3355,7 @@ index 6c701851..70dac263 100644
                  // l10n:keep agent tool result
                  else -> Out("没有这个手机工具：$name", error = true)
              }
-@@ -391,6 +479,219 @@ class PhoneCore(
+@@ -391,6 +481,269 @@ class PhoneCore(
          }
      }
  
@@ -3342,6 +3444,56 @@ index 6c701851..70dac263 100644
 +        val code = result.get()
 +        if (!waited) return Out("技能保存超时（引擎没响应）。", error = true)
 +        return if (code == "Saved") Out("技能已保存：$name") else Out("技能没存成：$code", error = true)
++    }
++
++    /** 轨迹复现：按保存的技能轨迹原生连续执行，一次调用跑完多步（不经过模型，最快）。 */
++    private fun replaySkillCall(a: Args, owner: PhoneTasks.Owner): Out {
++        if (!a.onlyKeys("name")) return Out("参数不对：只用 name。", error = true)
++        val name = a.str("name")?.trim() ?: return Out("缺少技能名 name。", error = true)
++        if (!Regex("phone-task-[a-f0-9]{32}").matches(name)) {
++            return Out("技能名格式不对：必须是 phone-task- 加 32 位十六进制。", error = true)
++        }
++        val gate = java.util.concurrent.CountDownLatch(1)
++        val result = AtomicReference<List<io.github.ccch1mneyyy.dsh_app.phone.skills.SkillReplayTrace.Step>?>()
++        env.readSkillTrace(name) { steps -> result.set(steps); gate.countDown() }
++        val waited = runCatching { gate.await(10, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault(false)
++        if (!waited) return Out("读取轨迹超时。", error = true)
++        val steps = result.get()
++        if (steps.isNullOrEmpty()) {
++            // l10n:keep agent tool result
++            return Out("这个技能没有可回放的轨迹（轨迹复现已关闭或轨迹全是元素点击/输入，无法盲放）。请按技能正文逐步执行。", error = true)
++        }
++        val started = android.os.SystemClock.elapsedRealtime()
++        var doneCount = 0
++        for ((index, step) in steps.withIndex()) {
++            if (!current(owner)) return stoppedOut("skill_replay")
++            val driver = if (step.screen == PhoneScreen.BACKGROUND) backgroundDriver(owner) else driverFor(step.screen, owner)
++            val d = when (driver) {
++                is Either.Left -> return Out(
++                    "回放中断在第 ${index + 1}/${steps.size} 步：拿不到屏幕（${driver.value}）。剩余步骤请按技能正文接管。", error = true)
++                is Either.Right -> driver.value
++            }
++            val sid = "${step.screen.prefix}0"
++            val action = when {
++                step.key != null -> PhoneAction.Key(sid, when (step.key) {
++                    "BACK" -> PhoneAction.GlobalKey.BACK
++                    "HOME" -> PhoneAction.GlobalKey.HOME
++                    "RECENTS" -> PhoneAction.GlobalKey.RECENTS
++                    else -> PhoneAction.GlobalKey.NOTIFICATIONS
++                })
++                step.swipe -> PhoneAction.TapXY(sid, step.x, step.y, PhoneAction.CoordinateGesture.SWIPE,
++                    step.x2 ?: step.x, step.y2 ?: step.y, step.durationMs)
++                step.long -> PhoneAction.TapXY(sid, step.x, step.y, PhoneAction.CoordinateGesture.LONG)
++                else -> PhoneAction.TapXY(sid, step.x, step.y, PhoneAction.CoordinateGesture.TAP)
++            }
++            val res = d.perform(action)
++            if (!res.ok) return Out(
++                "回放中断在第 ${index + 1}/${steps.size} 步（${res.message}）。剩余步骤请按技能正文接管。", error = true)
++            doneCount++
++            if (index < steps.size - 1) android.os.SystemClock.sleep(350)
++        }
++        val seconds = (android.os.SystemClock.elapsedRealtime() - started) / 1000.0
++        return Out("轨迹回放完成：$doneCount 步，用时 %.1f 秒。请读屏核对结果。".format(seconds))
 +    }
 +
 +    private fun voiceCallTool(a: Args, scope: SerialWorker.Scope, owner: PhoneTasks.Owner): Out {
@@ -3473,7 +3625,7 @@ index 6c701851..70dac263 100644
      private fun current(owner: PhoneTasks.Owner): Boolean =
          tasks.isCurrent(owner) && !Thread.currentThread().isInterrupted
  
-@@ -400,7 +701,7 @@ class PhoneCore(
+@@ -400,7 +753,7 @@ class PhoneCore(
          // Arbitrary system effects cannot become an implicitly verified UI replay route.
          skillTrace.markIncomplete(owner, PhoneTaskTrace.Gap.UNCERTAIN_RESULT)
          val result = PhoneAndroidShell.run(request, owner, tasks, scope, env.androidShell(),
@@ -3482,7 +3634,7 @@ index 6c701851..70dac263 100644
          val successfulExit = when (val code = result["exitCode"]) {
              is Int -> code == 0
              is Long -> code == 0L
-@@ -457,18 +758,15 @@ class PhoneCore(
+@@ -457,18 +810,15 @@ class PhoneCore(
              PhoneToolCatalog.ANDROID_SHELL -> {
                  if (PhoneAndroidShell.parse(a) == null) return Either.Left(Out(
                      Json.write(PhoneAndroidShell.failure("invalidArguments")), error = true))
@@ -3502,7 +3654,7 @@ index 6c701851..70dac263 100644
                      UrlPolicy.check(url)?.let {
                          return Either.Left(Out(it, error = true, summary = ui.get("phone_log_open_url", "打开链接"), decision = "refused:url")) // l10n:keep test default
                      }
-@@ -496,7 +794,6 @@ class PhoneCore(
+@@ -496,7 +846,6 @@ class PhoneCore(
                      is Either.Right -> parsed.value
                  }
                  val kind = a.str("kind") ?: ""
@@ -3510,7 +3662,7 @@ index 6c701851..70dac263 100644
                  val appQuery = when (spec) {
                      is IntentSpec.Share -> spec.app
                      is IntentSpec.Settings -> spec.app
-@@ -516,15 +813,23 @@ class PhoneCore(
+@@ -516,15 +865,23 @@ class PhoneCore(
              }
          }
          if (!current(owner)) return Either.Left(stoppedOut(name))
@@ -3537,7 +3689,7 @@ index 6c701851..70dac263 100644
          val plan = checkNotNull(call.launch)
          if (url != null) {
              val summary = ui.get("phone_log_open_url_scheme", "打开链接 %1\$s:", url.substringBefore(':')) // l10n:keep test default
-@@ -543,63 +848,340 @@ class PhoneCore(
+@@ -543,63 +900,340 @@ class PhoneCore(
          // An explicit package is still subject to app rules even when its handler UID is unknown.
          val app = (plan.target as? SystemTarget.Known)?.app
              ?: checkNotNull(call.requestedApp)
@@ -3891,7 +4043,7 @@ index 6c701851..70dac263 100644
      }
  
      /** The handler is a dispatch fact. Only the following read describes the actual foreground UI. */
-@@ -690,7 +1272,6 @@ class PhoneCore(
+@@ -690,7 +1324,6 @@ class PhoneCore(
      private fun intent(call: PreparedCall, scope: SerialWorker.Scope, owner: PhoneTasks.Owner): Out {
          if (!current(owner)) return stoppedOut("intent")
          val kind = call.args.str("kind") ?: ""
@@ -3899,7 +4051,7 @@ index 6c701851..70dac263 100644
          val subject = call.requestedApp.takeIf { kind == "share" }
          subject?.let { subject ->
              safety.checkOpen(subject.packageName, subject.label)?.let {
-@@ -728,7 +1309,7 @@ class PhoneCore(
+@@ -728,7 +1361,7 @@ class PhoneCore(
              is SafetyGate.Result.Go -> Unit
          }
          if (!current(owner)) return stoppedOut(summary)
@@ -3908,7 +4060,7 @@ index 6c701851..70dac263 100644
      }
  
      /** Consent may wait; recheck the fixed request's app rules at start admission. */
-@@ -803,6 +1384,10 @@ class PhoneCore(
+@@ -803,6 +1436,10 @@ class PhoneCore(
  
      /** The driver for [screen], or the sentence explaining why there is none. */
      private fun driverFor(screen: PhoneScreen, owner: PhoneTasks.Owner): Either<String, PhoneDriver> {
@@ -3919,7 +4071,7 @@ index 6c701851..70dac263 100644
          val d = env.driver(screen, owner) ?: return Either.Left(unavailable(screen))
          val av = try {
              d.availability()
-@@ -816,8 +1401,210 @@ class PhoneCore(
+@@ -816,8 +1453,210 @@ class PhoneCore(
          return Either.Right(d)
      }
  
@@ -4130,7 +4282,7 @@ index 6c701851..70dac263 100644
      /** Admission uses the same argument coercion and routing as the actual tool body. */
      fun requiredScreens(name: String, args: Map<String, Any?>): Either<String, List<PhoneScreen>> {
          return requiredScreens(name, Args(args))
-@@ -825,10 +1612,11 @@ class PhoneCore(
+@@ -825,10 +1664,11 @@ class PhoneCore(
  
      private fun requiredScreens(name: String, a: Args): Either<String, List<PhoneScreen>> {
          return when (name) {
@@ -4145,7 +4297,7 @@ index 6c701851..70dac263 100644
              // Arbitrary system commands take the main/global unknown-app lease, without reading a screen.
              PhoneToolCatalog.INTENT, PhoneToolCatalog.ANDROID_SHELL -> Either.Right(listOf(PhoneScreen.MAIN))
              PhoneToolCatalog.HANDOFF -> Either.Right(if (lastScreen == PhoneScreen.BACKGROUND)
-@@ -852,13 +1640,9 @@ class PhoneCore(
+@@ -852,13 +1692,9 @@ class PhoneCore(
          if (id == null) return Either.Left("缺少 $parameterName（屏幕号，如 s7）。先调用 screen 拿到屏幕号。")
          return PhoneScreen.ofScreenId(id)?.let { Either.Right(it) }
              // l10n:keep agent tool result
@@ -4160,7 +4312,7 @@ index 6c701851..70dac263 100644
      /** Every returned observation passes the final read policy before a driver candidate is
       * committed. This also covers post-action and stale-refresh frames, not just screen(). */
      private fun returnedScreen(driver: PhoneDriver, snapshot: ScreenSnapshot, owner: PhoneTasks.Owner,
-@@ -871,21 +1655,60 @@ class PhoneCore(
+@@ -871,21 +1707,60 @@ class PhoneCore(
  
      private fun screen(a: Args, owner: PhoneTasks.Owner): Out {
          if (!current(owner)) return stoppedOut("screen")
@@ -4230,7 +4382,7 @@ index 6c701851..70dac263 100644
          return Out(
              // l10n:keep agent tool result
              if (refused) "没有读取这个屏幕的内容。" else "",
-@@ -897,6 +1720,40 @@ class PhoneCore(
+@@ -897,6 +1772,40 @@ class PhoneCore(
          )
      }
  
@@ -4271,7 +4423,7 @@ index 6c701851..70dac263 100644
      private fun collect(a: Args, owner: PhoneTasks.Owner): Out {
          if (!current(owner)) return stoppedOut("collect")
          val sid = a.str("screen")
-@@ -912,7 +1769,6 @@ class PhoneCore(
+@@ -912,7 +1821,6 @@ class PhoneCore(
              is Either.Left -> return Out(d.value, error = true, summary = summary, decision = "unavailable")
              is Either.Right -> d.value
          }
@@ -4279,7 +4431,7 @@ index 6c701851..70dac263 100644
          lastScreen = which
          val pkg = driver.foregroundPackage()
          safety.checkRead(pkg, null)?.let { return Out(it.message, error = true, app = pkg, summary = summary, decision = "refused:${it.rule}") }
-@@ -993,7 +1849,6 @@ class PhoneCore(
+@@ -993,7 +1901,6 @@ class PhoneCore(
              is Either.Right -> route.value
          }
          if (!current(owner)) return stoppedOut(summary)
@@ -4287,7 +4439,7 @@ index 6c701851..70dac263 100644
          val driver = when (val d = driverFor(which, owner)) {
              is Either.Left -> return Out(d.value, error = true, summary = summary, decision = "unavailable")
              is Either.Right -> d.value
-@@ -1027,7 +1882,7 @@ class PhoneCore(
+@@ -1027,7 +1934,7 @@ class PhoneCore(
              }
              val failure = AtomicReference<SafetyGate.Verdict.Refuse?>(null)
              fun allowed(): Boolean {
@@ -4296,7 +4448,7 @@ index 6c701851..70dac263 100644
                  if (failure.get() != null) return false
                  (verdict() as? SafetyGate.Verdict.Refuse)?.let { failure.compareAndSet(null, it) }
                  return failure.get() == null
-@@ -1129,7 +1984,6 @@ class PhoneCore(
+@@ -1129,7 +2036,6 @@ class PhoneCore(
              is Either.Left -> return Out(d.value, error = true, summary = summary, decision = "unavailable")
              is Either.Right -> d.value
          }
@@ -4304,7 +4456,7 @@ index 6c701851..70dac263 100644
          lastScreen = which
          val visual = (action as? PhoneAction.TapXY)?.let { driver.coordinateTarget(it) }
          val target: TargetInfo? = if (id != null && kind != WriteKind.TAP_XY) {
-@@ -1235,14 +2089,14 @@ class PhoneCore(
+@@ -1235,14 +2141,14 @@ class PhoneCore(
      /** The element no longer matches its snapshot: refuse and show the screen as it is now. */
      private fun stale(driver: PhoneDriver, sid: String, summary: String, owner: PhoneTasks.Owner, refusal: String? = null): Out {
          val now = try {
@@ -4322,7 +4474,7 @@ index 6c701851..70dac263 100644
                      else returnedScreen(driver, observed, owner)
                  }
              }
-@@ -1270,8 +2124,13 @@ class PhoneCore(
+@@ -1270,8 +2176,13 @@ class PhoneCore(
              "home" -> PhoneAction.GlobalKey.HOME
              "recents" -> PhoneAction.GlobalKey.RECENTS
              "notifications" -> PhoneAction.GlobalKey.NOTIFICATIONS
@@ -4337,7 +4489,7 @@ index 6c701851..70dac263 100644
          }
          val sid = a.str("screen")
          val which = if (sid == null) {
-@@ -1287,13 +2146,22 @@ class PhoneCore(
+@@ -1287,13 +2198,22 @@ class PhoneCore(
              is Either.Left -> return Out(d.value, error = true, summary = summary, decision = "unavailable")
              is Either.Right -> d.value
          }
@@ -4361,7 +4513,7 @@ index 6c701851..70dac263 100644
          }))
          if (!current(owner)) return stoppedOut(summary)
          val action = PhoneAction.Key(sid ?: "${which.prefix}0", key)
-@@ -1314,6 +2182,22 @@ class PhoneCore(
+@@ -1314,6 +2234,22 @@ class PhoneCore(
          } catch (e: Throwable) { skillTrace.fail(ticket); throw e }
      }
  
@@ -4384,7 +4536,7 @@ index 6c701851..70dac263 100644
      private fun handoff(a: Args, scope: SerialWorker.Scope, owner: PhoneTasks.Owner): Out {
          if (!current(owner)) return stoppedOut("handoff")
          // l10n:keep agent tool result
-@@ -1362,6 +2246,7 @@ class PhoneCore(
+@@ -1362,6 +2298,7 @@ class PhoneCore(
          summary = summary, decision = "stopped")
  
      companion object {
@@ -4392,7 +4544,7 @@ index 6c701851..70dac263 100644
          internal const val REPLAY = "replay"
          internal const val FOCUS_TEXT = "focus_text"
  
-@@ -1370,6 +2255,9 @@ class PhoneCore(
+@@ -1370,6 +2307,9 @@ class PhoneCore(
          const val PAUSE_WAIT_MS = 600_000L
          const val HANDOFF_MS = 600_000L
  
@@ -4403,7 +4555,7 @@ index 6c701851..70dac263 100644
          private val WRITES = setOf(FOCUS_TEXT, PhoneToolCatalog.TAP, PhoneToolCatalog.TYPE, PhoneToolCatalog.TAP_XY, PhoneToolCatalog.OPEN)
          /** An uncertain effect call tightens draft eligibility; it does not prove input was dispatched. */
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
-index 4a76535f..f34a5f6b 100644
+index 4a76535f..92e8193d 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 @@ -2,7 +2,17 @@ package io.github.ccch1mneyyy.dsh_app.phone
@@ -5108,7 +5260,35 @@ index 4a76535f..f34a5f6b 100644
              "acknowledgeTaskInterruption" -> async(result) {
                  (call.argument<Any?>("batchToken") as? String)?.let(control::acknowledgeTaskInterruption) == true
              }
-@@ -240,6 +866,15 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -237,9 +863,43 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+                 if (enabled == null) result.success(false)
+                 else async(result, shortControl = true) { control.setSkillSavePrompt(enabled) }
+             }
++            "skillTraces" -> control.skillTraceList { list ->
++                result.success(list.map { mapOf("name" to it.first, "steps" to it.second) })
++            }
++            "skillTrace" -> {
++                val name = (call.arguments as? Map<*, *>)?.get("name") as? String
++                if (name == null) result.success(emptyList<Map<String, Any?>>())
++                else control.skillTraceSteps(name) { result.success(it) }
++            }
++            "saveSkillTrace" -> {
++                val args = call.arguments as? Map<*, *>
++                val name = args?.get("name") as? String
++                val steps = args?.get("steps") as? List<*>
++                if (name == null || steps == null) result.success(false)
++                else control.saveSkillTraceFromMaps(name, steps.filterIsInstance<Map<*, *>>()) { result.success(it) }
++            }
++            "removeSkillTrace" -> {
++                val name = (call.arguments as? Map<*, *>)?.get("name") as? String
++                if (name == null) result.success(false)
++                else control.removeSkillTrace(name) { result.success(it) }
++            }
++            "setSkillReplay" -> {
++                val enabled = (call.arguments as? Map<*, *>)?.get("enabled") as? Boolean
++                if (enabled == null) result.success(false)
++                else async(result, shortControl = true) { control.setSkillReplay(enabled); true }
++            }
              "skillDraft", "saveSkillDraft", "discardSkillDraft" -> skillCall(call, result)
              "inspectSkillReplay" -> inspectSkillReplay(call, result)
              "prepareSkillReplay" -> prepareSkillReplay(call, result)
@@ -5124,7 +5304,7 @@ index 4a76535f..f34a5f6b 100644
              "discardSkillReplay" -> {
                  val args = call.arguments as? Map<*, *>
                  val id = args?.get("invocation") as? String
-@@ -249,6 +884,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -249,6 +909,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  result.success(if (removed) mapOf("kind" to "discarded") else replayRejected("stale"))
              }
              "setBackgroundPreview" -> result.success(control.preview.setEnabled(call.argument<Boolean>("enabled") == true))
@@ -5228,7 +5408,7 @@ index 4a76535f..f34a5f6b 100644
              "setBackgroundKeep" -> {
                  val selected = call.argument<String>("mode").orEmpty()
                  val enabled = call.argument<Boolean>("enabled") == true
-@@ -388,6 +1120,161 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -388,6 +1145,161 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          control.skillDrafts.clientCurrent(value.client) && control.skillDrafts.currentEpoch() == value.epoch &&
          value.origin.runtime.phoneSkillOriginCurrent(value.origin)
  
@@ -5755,10 +5935,10 @@ index a09015e7..f099f843 100644
          /** No confirmation surface is reachable, so this one action did not run. */
          // l10n:keep agent no-gate protocol
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
-index cbfb0de3..9774c82c 100644
+index cbfb0de3..4b57e1cf 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
-@@ -22,8 +22,21 @@ object PhoneToolCatalog {
+@@ -22,8 +22,22 @@ object PhoneToolCatalog {
      const val KEY = "key"
      const val TAP_XY = "tap_xy"
      const val HANDOFF = "handoff"
@@ -5770,6 +5950,7 @@ index cbfb0de3..9774c82c 100644
 +    const val SKILL = "skill"
 +    const val VOICE_CALL = "voice_call"
 +    const val SET_PROACTIVE_SILENCE = "set_proactive_silence"
++    const val REPLAY_SKILL = "skill_replay"
 +    const val CALENDAR_READ = "calendar_read"
 +    const val APP_USAGE = "app_usage"
 +    const val CALL_LOG = "call_log"
@@ -5780,7 +5961,7 @@ index cbfb0de3..9774c82c 100644
  
      class Tool(val name: String, val description: String, val properties: Map<String, Any?>, val required: List<String>) {
          fun toJson(): Map<String, Any?> = linkedMapOf(
-@@ -41,7 +54,7 @@ object PhoneToolCatalog {
+@@ -41,7 +55,7 @@ object PhoneToolCatalog {
          "home", "wifi", "bluetooth", "mobile_network", "airplane", "display", "sound", "battery",
          "location", "date", "language", "storage", "nfc", "app_notifications",
      )
@@ -5789,7 +5970,7 @@ index cbfb0de3..9774c82c 100644
      val DIRECTIONS = listOf("up", "down", "left", "right")
      val NAV_MODES = listOf("drive", "transit", "walk", "ride")
  
-@@ -53,13 +66,31 @@ object PhoneToolCatalog {
+@@ -53,13 +67,31 @@ object PhoneToolCatalog {
          linkedMapOf<String, Any?>("type" to "string", "enum" to values, "description" to description)
  
      // l10n:keep agent tool catalog
@@ -5823,7 +6004,7 @@ index cbfb0de3..9774c82c 100644
              linkedMapOf(
                  // l10n:keep agent tool catalog
                  "command" to str("完整 Android sh 命令，UTF-8 最多 2048 字节；不带 adb shell 前缀，不继承 Ubuntu 路径、环境或工作目录"),
-@@ -79,14 +110,22 @@ object PhoneToolCatalog {
+@@ -79,14 +111,22 @@ object PhoneToolCatalog {
          Tool(
              OPEN,
              // l10n:keep agent tool catalog
@@ -5848,7 +6029,7 @@ index cbfb0de3..9774c82c 100644
              ),
              emptyList(),
          ),
-@@ -159,7 +198,7 @@ object PhoneToolCatalog {
+@@ -159,7 +199,7 @@ object PhoneToolCatalog {
          Tool(
              CLIPBOARD,
              // l10n:keep agent tool catalog
@@ -5857,7 +6038,7 @@ index cbfb0de3..9774c82c 100644
              // l10n:keep agent tool catalog
              linkedMapOf("set" to str("要写入的文字"), "get" to bool("读取剪贴板")),
              emptyList(),
-@@ -167,14 +206,17 @@ object PhoneToolCatalog {
+@@ -167,14 +207,17 @@ object PhoneToolCatalog {
          Tool(
              SCREEN,
              // l10n:keep agent tool catalog
@@ -5877,7 +6058,7 @@ index cbfb0de3..9774c82c 100644
              ),
              emptyList(),
          ),
-@@ -204,7 +246,10 @@ object PhoneToolCatalog {
+@@ -204,7 +247,10 @@ object PhoneToolCatalog {
          Tool(
              TYPE,
              // l10n:keep agent tool catalog
@@ -5889,7 +6070,7 @@ index cbfb0de3..9774c82c 100644
              linkedMapOf(
                  "screen" to SCREEN_ID,
                  // l10n:keep agent tool catalog
-@@ -232,7 +277,7 @@ object PhoneToolCatalog {
+@@ -232,7 +278,7 @@ object PhoneToolCatalog {
          Tool(
              KEY,
              // l10n:keep agent tool catalog
@@ -5898,7 +6079,7 @@ index cbfb0de3..9774c82c 100644
              // l10n:keep agent tool catalog
              linkedMapOf("key" to enum(KEYS, "按键"), "screen" to str("屏幕号；省略时作用于主屏")),
              listOf("key"),
-@@ -240,10 +285,10 @@ object PhoneToolCatalog {
+@@ -240,10 +286,10 @@ object PhoneToolCatalog {
          Tool(
              TAP_XY,
              // l10n:keep agent tool catalog
@@ -5911,7 +6092,7 @@ index cbfb0de3..9774c82c 100644
                  // l10n:keep agent tool catalog
                  "x" to int("横坐标（像素，从 0 开始）"),
                  // l10n:keep agent tool catalog
-@@ -262,11 +307,132 @@ object PhoneToolCatalog {
+@@ -262,11 +308,141 @@ object PhoneToolCatalog {
          Tool(
              HANDOFF,
              // l10n:keep agent tool catalog
@@ -6002,6 +6183,15 @@ index cbfb0de3..9774c82c 100644
 +            listOf("text"),
 +        ),
 +        Tool(
++            REPLAY_SKILL,
++            // l10n:keep agent tool catalog
++            "按保存技能的可回放轨迹原生一口气执行（坐标点按/滑动/按键，一步约 0.4 秒，不经过模型，最快）。用户说「跟上次一样/照旧/再帮我做一次」且技能里有轨迹时用它；相似但不同的任务不要用，先用 skill read 读正文再逐步执行。回放中断会说停在第几步，从那里按技能正文接管。",
++            mapOf(
++                "name" to str("技能名，格式 phone-task- 加 32 位十六进制"),
++            ),
++            listOf("name"),
++        ),
++        Tool(
 +            SET_PROACTIVE_SILENCE,
 +            // l10n:keep agent tool catalog
 +            "设定主动语音来电里机主沉默几秒后 AI 继续说话（3-60 秒）。机主在规则里写了大白话的等待时长（比如「等 10 秒再继续说」「没回应就过一会儿再关心」）时，按规则读出的秒数调用，然后再打语音来电。",
@@ -6045,7 +6235,7 @@ index cbfb0de3..9774c82c 100644
          Tool(
              DIAGNOSTICS,
              // l10n:keep agent tool catalog
-@@ -283,7 +449,7 @@ object PhoneToolCatalog {
+@@ -283,7 +459,7 @@ object PhoneToolCatalog {
  
      val names: List<String> = tools.map { it.name }
  
@@ -12871,7 +13061,7 @@ index 2857ceef..3f6c050b 100644
  
      private fun anchor(value: PhoneTaskTrace.Anchor): String = when (value) {
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneSkillDrafts.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneSkillDrafts.kt
-index 0a4ba4a2..606289f9 100644
+index 0a4ba4a2..6adbcde6 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneSkillDrafts.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneSkillDrafts.kt
 @@ -8,7 +8,11 @@ import java.text.Normalizer
@@ -12907,7 +13097,18 @@ index 0a4ba4a2..606289f9 100644
              ?: return Rejected(Code.TOO_LARGE)
          e.document = document
          e.bundle = null
-@@ -322,6 +328,7 @@ internal class PhoneSkillDrafts(private val newId: () -> String = { UUID.randomU
+@@ -176,7 +182,9 @@ internal class PhoneSkillDrafts(private val newId: () -> String = { UUID.randomU
+             return Existing(write)
+         }
+         if (!reserveReceipt()) return Rejected(Code.BUSY)
+-        return PhoneSkillWrite(e.document, e.bundle).also { e.write = it }.let(::Started)
++        val ordered = e.order.mapNotNull { e.source.steps.getOrNull(it) }
++        return PhoneSkillWrite(e.document, e.bundle, SkillReplayTrace.encode(ordered))
++            .also { e.write = it }.let(::Started)
+     }
+ 
+     sealed interface Check {
+@@ -322,6 +330,7 @@ internal class PhoneSkillDrafts(private val newId: () -> String = { UUID.randomU
      }
      private fun settle(): Terminal? {
          val e = editor ?: return null
@@ -12915,7 +13116,7 @@ index 0a4ba4a2..606289f9 100644
          val saved = when (val result = e.write?.result()) {
              is PhoneSkillInstallResult.Saved -> Saved(result.name, result.relativePath)
              is PhoneSkillInstallResult.BundleSaved -> Saved(result.identity.name,
-@@ -336,7 +343,7 @@ internal class PhoneSkillDrafts(private val newId: () -> String = { UUID.randomU
+@@ -336,7 +345,7 @@ internal class PhoneSkillDrafts(private val newId: () -> String = { UUID.randomU
      }
      private fun shown(e: Editor): Shown = shown(e, e.write?.phase())
      private fun shown(e: Editor, phase: PhoneSkillWrite.Phase?): Shown = Shown(View(e.id, e.source.owner, e.revision, e.document.skillName,
@@ -13030,6 +13231,154 @@ index 6be40b5d..b65b59ab 100644
  
      private fun append(owner: PhoneTasks.Owner, step: Step): Ticket? {
          val key = key(owner)
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/SkillReplayTrace.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/SkillReplayTrace.kt
+new file mode 100644
+index 00000000..4dc74478
+--- /dev/null
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/SkillReplayTrace.kt
+@@ -0,0 +1,142 @@
++package io.github.ccch1mneyyy.dsh_app.phone.skills
++
++import io.github.ccch1mneyyy.dsh_app.phone.PhoneScreen
++
++/**
++ * 技能的可回放轨迹：只保留纯坐标手势和系统键的「开头连续段」。
++ * 输入内容和按元素点按无法盲放（元素编号/文字每次都变），遇到就停，交回模型。
++ * 轨迹单独存 ~/.dsh/skill-traces/<name>.steps.json，不进技能目录、不被引擎扫描。
++ */
++object SkillReplayTrace {
++    data class Step(
++        val tap: Boolean = false, val long: Boolean = false, val swipe: Boolean = false,
++        val screen: PhoneScreen = PhoneScreen.MAIN, val x: Int = 0, val y: Int = 0,
++        val x2: Int? = null, val y2: Int? = null, val durationMs: Long = 400, val key: String? = null,
++    )
++
++    private val NAME = Regex("phone-task-[a-f0-9]{32}")
++    private const val MAX_BYTES = 32 * 1024
++
++    /** 从轨迹里取开头连续可回放的一段；遇到需要模型接手的步骤就停。没有可回放步骤返回空串。 */
++    fun encode(steps: List<PhoneTaskTrace.Step>): String {
++        val items = ArrayList<String>()
++        for (step in steps) {
++            val item = encodeOne(step) ?: break
++            items += item
++        }
++        if (items.isEmpty()) return ""
++        val json = """{"v":1,"steps":[${items.joinToString(",")}]}"""
++        return if (json.toByteArray(Charsets.UTF_8).size > MAX_BYTES) "" else json
++    }
++
++    private fun encodeOne(step: PhoneTaskTrace.Step): String? {
++        val screen = if (step.screen == PhoneScreen.BACKGROUND) "B" else "M"
++        return when (step.action) {
++            PhoneTaskTrace.Action.TAP_XY -> coords(step.label)?.let { (x, y) ->
++                """{"a":"T","s":"$screen","x":$x,"y":$y}"""
++            }
++            PhoneTaskTrace.Action.LONG_TAP_XY -> coords(step.label)?.let { (x, y) ->
++                """{"a":"L","s":"$screen","x":$x,"y":$y}"""
++            }
++            PhoneTaskTrace.Action.SWIPE_XY -> swipe(step.label)?.let { (x, y, x2, y2) ->
++                """{"a":"S","s":"$screen","x":$x,"y":$y,"x2":$x2,"y2":$y2,"d":${step.durationMs ?: 400}}"""
++            }
++            PhoneTaskTrace.Action.KEY_BACK -> """{"a":"K","s":"$screen","k":"BACK"}"""
++            PhoneTaskTrace.Action.KEY_HOME -> """{"a":"K","s":"$screen","k":"HOME"}"""
++            PhoneTaskTrace.Action.KEY_RECENTS -> """{"a":"K","s":"$screen","k":"RECENTS"}"""
++            PhoneTaskTrace.Action.KEY_NOTIFICATIONS -> """{"a":"K","s":"$screen","k":"NOTIFICATIONS"}"""
++            else -> null // 打开应用/点元素/输入/滚动/读屏：盲放会出错，交给模型
++        }
++    }
++
++    private fun coords(label: String?): Pair<Int, Int>? {
++        val parts = label?.trim()?.split(',') ?: return null
++        if (parts.size != 2) return null
++        val x = parts[0].trim().toIntOrNull() ?: return null
++        val y = parts[1].trim().toIntOrNull() ?: return null
++        return x to y
++    }
++
++    private fun swipe(label: String?): List<Int>? {
++        val parts = label?.split('→') ?: return null
++        if (parts.size != 2) return null
++        val from = coords(parts[0]) ?: return null
++        val to = coords(parts[1]) ?: return null
++        return listOf(from.first, from.second, to.first, to.second)
++    }
++
++    fun decode(raw: String): List<Step> = runCatching {
++        val arr = org.json.JSONObject(raw).getJSONArray("steps")
++        (0 until arr.length()).mapNotNull { i ->
++            val o = arr.getJSONObject(i)
++            val screen = if (o.getString("s") == "B") PhoneScreen.BACKGROUND else PhoneScreen.MAIN
++            when (o.getString("a")) {
++                "T" -> Step(tap = true, screen = screen, x = o.getInt("x"), y = o.getInt("y"))
++                "L" -> Step(long = true, screen = screen, x = o.getInt("x"), y = o.getInt("y"))
++                "S" -> Step(swipe = true, screen = screen, x = o.getInt("x"), y = o.getInt("y"),
++                    x2 = o.getInt("x2"), y2 = o.getInt("y2"), durationMs = o.optLong("d", 400))
++                "K" -> Step(screen = screen, key = o.getString("k"))
++                else -> null
++            }
++        }
++    }.getOrDefault(emptyList())
++
++    /** 台账：全部已存轨迹（名字 + 步数），按名字排序。 */
++    fun list(root: java.io.File): List<Pair<String, Int>> = runCatching {
++        val dir = traceDir(root) ?: return@runCatching emptyList()
++        (dir.listFiles() ?: emptyArray())
++            .filter { it.isFile && it.name.endsWith(".steps.json") }
++            .mapNotNull { file ->
++                val name = file.name.removeSuffix(".steps.json")
++                if (!NAME.matches(name)) return@mapNotNull null
++                val steps = decode(file.readText(Charsets.UTF_8))
++                if (steps.isEmpty()) null else name to steps.size
++            }
++            .sortedBy { it.first }
++    }.getOrDefault(emptyList())
++
++    /** 删除一条轨迹（技能本身保留，只是不能再盲放）。 */
++    fun remove(root: java.io.File, name: String): Boolean = runCatching {
++        if (!NAME.matches(name)) return@runCatching false
++        val dir = traceDir(root) ?: return@runCatching false
++        java.io.File(dir, "$name.steps.json").delete()
++    }.getOrDefault(false)
++
++    /** 把编辑后的步骤规范化成存储 JSON（只接受可回放动作；用于页面保存）。 */
++    fun encodeSteps(steps: List<Step>): String {
++        if (steps.isEmpty()) return ""
++        val items = steps.map { step ->
++            val screen = if (step.screen == PhoneScreen.BACKGROUND) "B" else "M"
++            when {
++                step.key != null -> """{"a":"K","s":"$screen","k":"${step.key}"}"""
++                step.swipe -> """{"a":"S","s":"$screen","x":${step.x},"y":${step.y},"x2":${step.x2 ?: step.x},"y2":${step.y2 ?: step.y},"d":${step.durationMs}}"""
++                step.long -> """{"a":"L","s":"$screen","x":${step.x},"y":${step.y}}"""
++                else -> """{"a":"T","s":"$screen","x":${step.x},"y":${step.y}}"""
++            }
++        }
++        val json = """{"v":1,"steps":[${items.joinToString(",")}]}"""
++        return if (json.toByteArray(Charsets.UTF_8).size > MAX_BYTES) "" else json
++    }
++
++    fun writeTo(root: java.io.File, name: String, json: String): Boolean = runCatching {
++        if (!NAME.matches(name) || json.isEmpty()) return@runCatching false
++        val dir = traceDir(root) ?: return@runCatching false
++        dir.mkdirs()
++        java.io.File(dir, "$name.steps.json").writeText(json, Charsets.UTF_8)
++        true
++    }.getOrDefault(false)
++
++    fun readFrom(root: java.io.File, name: String): String? = runCatching {
++        if (!NAME.matches(name)) return@runCatching null
++        val dir = traceDir(root) ?: return@runCatching null
++        val file = java.io.File(dir, "$name.steps.json")
++        if (!file.isFile) return@runCatching null
++        file.readText(Charsets.UTF_8).takeIf { it.toByteArray(Charsets.UTF_8).size <= MAX_BYTES }
++    }.getOrNull()
++
++    private fun traceDir(root: java.io.File): java.io.File? {
++        val home = java.io.File(java.io.File(root, "root"), ".dsh")
++        if (!home.isDirectory) return null
++        return java.io.File(home, "skill-traces")
++    }
++}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/teach/Teach.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/teach/Teach.kt
 new file mode 100644
 index 00000000..a9912b42
@@ -18304,11 +18653,26 @@ index 98fceb58..78d47f76 100644
      /** Shared with staging: the caller owns these bytes without concurrent mutation for this call.
       * This checks content, not publication. Only read() also checks the final on-disk files.
       */
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/PhoneSkillInstaller.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/PhoneSkillInstaller.kt
+index e1d313bf..2684a7f4 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/PhoneSkillInstaller.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/PhoneSkillInstaller.kt
+@@ -13,7 +13,9 @@ import java.nio.file.StandardOpenOption.WRITE
+ 
+ /** One explicit save of a rendered, immutable local draft. Never accepts Markdown from Flutter. */
+ internal class PhoneSkillWrite(val document: PhoneSkillDraft.Ready,
+-    val bundle: PhoneSkillBundleInstaller.Document? = null) {
++    val bundle: PhoneSkillBundleInstaller.Document? = null,
++    /** 可回放轨迹 JSON（只含坐标/按键）；保存成功后写到 skill-traces 侧车。 */
++    val stepsJson: String? = null) {
+     enum class Phase { STAGING, COMMITTING, FINISHED, CANCELLED }
+     private var phase = Phase.STAGING
+     private var outcome: PhoneSkillInstallResult? = null
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
-index 57e1916e..cbb0e331 100644
+index 57e1916e..190eb75f 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
-@@ -387,6 +387,125 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+@@ -387,6 +387,179 @@ class RuntimeController private constructor(private val app: Context) : DshProce
          }
      }
  
@@ -18431,9 +18795,83 @@ index 57e1916e..cbb0e331 100644
 +        }
 +    }
 +
++    /** 轨迹复现：读回技能的可回放轨迹 JSON（没有返回 null）。 */
++    internal fun readPhoneSkillTrace(origin: PhoneSkillOrigin, name: String, onDone: (String?) -> Unit) {
++        try {
++            worker.execute {
++                val result = if (!phoneSkillOriginCurrent(origin)) null
++                else io.github.ccch1mneyyy.dsh_app.phone.skills.SkillReplayTrace.readFrom(origin.root, name)
++                main.post { onDone(result) }
++            }
++        } catch (e: java.util.concurrent.RejectedExecutionException) {
++            main.post { onDone(null) }
++        }
++    }
++
++    /** 轨迹复现台账：列出全部轨迹（名字+步数）。 */
++    internal fun listPhoneSkillTraces(origin: PhoneSkillOrigin, onDone: (List<Pair<String, Int>>) -> Unit) {
++        try {
++            worker.execute {
++                val result = if (!phoneSkillOriginCurrent(origin)) emptyList()
++                else io.github.ccch1mneyyy.dsh_app.phone.skills.SkillReplayTrace.list(origin.root)
++                main.post { onDone(result) }
++            }
++        } catch (e: java.util.concurrent.RejectedExecutionException) {
++            main.post { onDone(emptyList()) }
++        }
++    }
++
++    /** 轨迹复现：保存页面编辑后的轨迹（技能必须已存在；只接受可回放动作）。 */
++    internal fun savePhoneSkillTrace(origin: PhoneSkillOrigin, name: String, stepsJson: String,
++                                     onDone: (Boolean) -> Unit) {
++        try {
++            worker.execute {
++                val result = if (!phoneSkillOriginCurrent(origin)) false
++                else io.github.ccch1mneyyy.dsh_app.phone.skills.SkillReplayTrace
++                    .writeTo(origin.root, name, stepsJson)
++                main.post { onDone(result) }
++            }
++        } catch (e: java.util.concurrent.RejectedExecutionException) {
++            main.post { onDone(false) }
++        }
++    }
++
++    /** 轨迹复现：删除一条轨迹（技能本身保留）。 */
++    internal fun removePhoneSkillTrace(origin: PhoneSkillOrigin, name: String, onDone: (Boolean) -> Unit) {
++        try {
++            worker.execute {
++                val result = if (!phoneSkillOriginCurrent(origin)) false
++                else io.github.ccch1mneyyy.dsh_app.phone.skills.SkillReplayTrace.remove(origin.root, name)
++                main.post { onDone(result) }
++            }
++        } catch (e: java.util.concurrent.RejectedExecutionException) {
++            main.post { onDone(false) }
++        }
++    }
++
      /** User-selected phone draft only. Lock order: Controller -> write; no IO under either. */
      internal fun savePhoneSkill(write: PhoneSkillWrite, onDone: (PhoneSkillInstallResult) -> Unit) {
          val origin = capturePhoneSkillOrigin()?.let(write::bindSaveOrigin)
+@@ -416,6 +589,19 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+                     PhoneSkillBundleInstaller.Result.Refused.CONFLICT -> PhoneSkillInstallResult.Refused.CONFLICT
+                     PhoneSkillBundleInstaller.Result.Refused.IO, PhoneSkillBundleInstaller.Result.Refused.INVALID -> PhoneSkillInstallResult.Refused.IO
+                 }
++                // 轨迹复现：保存成功后把可回放轨迹写到 skill-traces 侧车（写失败不影响保存本身）。
++                val steps = write.stepsJson
++                if (!steps.isNullOrEmpty()) {
++                    val saved = when (result) {
++                        is PhoneSkillInstallResult.Saved -> result.name
++                        is PhoneSkillInstallResult.BundleSaved -> result.identity.name
++                        is PhoneSkillInstallResult.BundleUnverified -> result.identity.name
++                        else -> null
++                    }
++                    if (saved != null) {
++                        io.github.ccch1mneyyy.dsh_app.phone.skills.SkillReplayTrace.writeTo(origin.root, saved, steps)
++                    }
++                }
+             } finally {
+                 // Physical completion precedes any UI callback. A permit already consumed is
+                 // not proof of zero publication when the operation fails without a result.
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/share/SharePlugin.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/share/SharePlugin.kt
 index d57fadb3..231f29b3 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/share/SharePlugin.kt
@@ -106642,7 +107080,7 @@ index 00000000..8e1a253a
 +/// 全局导航键：通话悬浮球等"不挂在某个页面下"的入口用它在任何界面 push/pop。
 +final GlobalKey<NavigatorState> appNavigatorKey = GlobalKey<NavigatorState>();
 diff --git a/app/lib/l10n/app_en.arb b/app/lib/l10n/app_en.arb
-index e1de7125..21c76fa7 100644
+index e1de7125..e2e4f217 100644
 --- a/app/lib/l10n/app_en.arb
 +++ b/app/lib/l10n/app_en.arb
 @@ -498,6 +498,105 @@
@@ -106848,7 +107286,32 @@ index e1de7125..21c76fa7 100644
    "phoneTaskResultReady": "Task complete · View result",
    "phoneTaskEndedResult": "Task ended · View result",
    "phoneBackgroundGuideTitle": "Confirmations and return",
-@@ -4019,6 +4194,21 @@
+@@ -3991,6 +4166,24 @@
+   "phoneKeepFailed": "Couldn’t reconnect. Tries again when you open the app or start a task.",
+   "phoneSkillSectionTitle": "Completed tasks and skills",
+   "phoneSkillAskAfterSuccess": "Ask to save a skill after a successful task",
++  "skillTraceTitle": "Trajectory replay",
++  "skillTraceNote": "Action traces captured when a skill is saved. View every step, edit coordinates, delete steps or the whole trace, then save; the AI replays this data directly on requests like \"same as last time\" and picks up edits immediately.",
++  "skillTraceLoading": "Loading…",
++  "skillTraceEmpty": "No traces yet. Save a skill that used coordinate taps/swipes and its trace shows up here.",
++  "skillTraceSteps": "{n} steps",
++  "skillTraceGone": "That trace is gone",
++  "skillTraceDeleteTitle": "Delete this trace?",
++  "skillTraceDeleteBody": "The AI can no longer replay \"{name}\"; the skill itself stays and can still be followed step by step.",
++  "skillTraceDeleted": "Trace deleted",
++  "skillTraceSaveFailed": "Save failed, please retry",
++  "skillTraceDetailTitle": "Trace · {name}",
++  "skillTraceEditHint": "Replay runs exactly these actions in this order; save and the AI uses the new values next time.",
++  "skillTraceStepTap": "Tap ({xy}) on {screen}",
++  "skillTraceStepLong": "Long-press ({xy}) on {screen}",
++  "skillTraceStepSwipe": "Swipe ({from}) → ({to}) on {screen}, {ms}ms",
++  "skillTraceStepKey": "Press {key} on {screen}",
++  "skillTraceScreenMain": "main screen",
++  "skillTraceScreenVirtual": "virtual screen",
+   "phoneSkillAskAfterSuccessHint": "Off by default. A newly completed task asks once while this page is visible. You can also choose a task manually.",
+   "phoneSkillTask": "Task {taskId} · {steps} steps",
+   "phoneSkillCandidateHint": "Check the actual result first; successful tool calls do not prove that your goal was achieved.",
+@@ -4019,6 +4212,21 @@
    "phoneSkillInvalid": "The edit or step order exceeds the limits. Shorten the text and keep at least one step.",
    "phoneSkillWriteFailed": "The file could not be written. Check the local runtime and storage; edit and update the preview before confirming another save.",
    "phoneSkillUnavailable": "Skill drafts are unavailable. Check the local engine state and try again.",
@@ -106870,7 +107333,7 @@ index e1de7125..21c76fa7 100644
    "phoneModeTitle": "How DSH confirms",
    "phoneModeMessage": "You can change this in Settings anytime",
    "phoneModeAsk": "Ask me at key steps",
-@@ -5735,6 +5925,7 @@
+@@ -5735,6 +5943,7 @@
    "speechCallEarpiece": "Earpiece",
    "speechBackdropTitle": "Call background",
    "speechCallSettings": "Call settings",
@@ -106878,7 +107341,7 @@ index e1de7125..21c76fa7 100644
    "speechCallPause": "Pause before she answers",
    "speechCallPauseQuick": "Short",
    "speechCallPauseNormal": "Medium",
-@@ -5756,7 +5947,25 @@
+@@ -5756,7 +5965,25 @@
    "speechCallVisualRing": "Ring",
    "speechCallVisualMono": "Line",
    "speechCallVisualGlass": "Orb",
@@ -106904,7 +107367,7 @@ index e1de7125..21c76fa7 100644
    "starPromptTitle": "{hours, plural, =0{I’ve kept you company in DSH Go for half an hour now~} =1{I’ve kept you company in DSH Go for an hour now~} other{I’ve kept you company in DSH Go for {hours} hours now~}}",
    "starPromptBody": "DSH Go is free and open source. If it’s made your phone a little nicer to use, please give it a Star — it means so much to this little whale!",
    "starPromptPlea": "Pretty please~ It really matters!!",
-@@ -7932,6 +8141,7 @@
+@@ -7932,6 +8159,7 @@
    "wallpaperBlur": "Blur",
    "wallpaperLighten": "Lighten",
    "wallpaperDim": "Dim",
@@ -106913,7 +107376,7 @@ index e1de7125..21c76fa7 100644
    "wallpaperPreview": "Preview",
    "wallpaperFooter": "Shown on home, in chats and in the drawer. Lighten applies in light mode, Dim in dark mode; text always stays clear. PNG, JPEG or WebP, up to 15 MB.",
 diff --git a/app/lib/l10n/app_zh.arb b/app/lib/l10n/app_zh.arb
-index ec1a316d..b1581dcb 100644
+index ec1a316d..9c6f9047 100644
 --- a/app/lib/l10n/app_zh.arb
 +++ b/app/lib/l10n/app_zh.arb
 @@ -3,8 +3,8 @@
@@ -107572,7 +108035,99 @@ index ec1a316d..b1581dcb 100644
    "phoneKeepRestoring": "正在重新连接",
    "phoneKeepWaiting": "等通道可用后再连",
    "phoneKeepWaitingService": "等所选服务运行后再连",
-@@ -7519,6 +7809,21 @@
+@@ -7474,6 +7764,91 @@
+   "phoneKeepFailed": "没连上；下次打开 App 或开始操控时再试",
+   "phoneSkillSectionTitle": "成功任务与技能",
+   "phoneSkillAskAfterSuccess": "任务成功后询问是否存成技能",
++  "skillTraceTitle": "轨迹复现",
++  "skillTraceNote": "保存技能时自动生成的动作轨迹。这里能看每一步、改坐标、删步骤、删整条轨迹并保存；AI 收到「跟上次一样」时直接按这里的轨迹回放，改完立即生效。",
++  "skillTraceLoading": "读取中…",
++  "skillTraceEmpty": "还没有轨迹。保存一个含坐标点按/滑动的技能后，轨迹会出现在这里。",
++  "skillTraceSteps": "{n} 步",
++  "@skillTraceSteps": {
++    "placeholders": {
++      "n": {
++        "type": "int"
++      }
++    }
++  },
++  "skillTraceGone": "这条轨迹已经不在了",
++  "skillTraceDeleteTitle": "删除这条轨迹？",
++  "skillTraceDeleteBody": "删除后 AI 不能再按轨迹回放「{name}」；技能本身保留，仍可按正文步骤执行。",
++  "@skillTraceDeleteBody": {
++    "placeholders": {
++      "name": {
++        "type": "String"
++      }
++    }
++  },
++  "skillTraceDeleted": "轨迹已删除",
++  "skillTraceSaveFailed": "保存失败，请重试",
++  "skillTraceDetailTitle": "轨迹 · {name}",
++  "@skillTraceDetailTitle": {
++    "placeholders": {
++      "name": {
++        "type": "String"
++      }
++    }
++  },
++  "skillTraceEditHint": "回放只执行这里的动作和顺序；改完保存，AI 下次回放立即使用新值。",
++  "skillTraceStepTap": "在{screen}点按 ({xy})",
++  "@skillTraceStepTap": {
++    "placeholders": {
++      "screen": {
++        "type": "String"
++      },
++      "xy": {
++        "type": "String"
++      }
++    }
++  },
++  "skillTraceStepLong": "在{screen}长按 ({xy})",
++  "@skillTraceStepLong": {
++    "placeholders": {
++      "screen": {
++        "type": "String"
++      },
++      "xy": {
++        "type": "String"
++      }
++    }
++  },
++  "skillTraceStepSwipe": "在{screen}从 ({from}) 滑到 ({to})，用时 {ms}ms",
++  "@skillTraceStepSwipe": {
++    "placeholders": {
++      "screen": {
++        "type": "String"
++      },
++      "from": {
++        "type": "String"
++      },
++      "to": {
++        "type": "String"
++      },
++      "ms": {
++        "type": "String"
++      }
++    }
++  },
++  "skillTraceStepKey": "在{screen}按 {key} 键",
++  "@skillTraceStepKey": {
++    "placeholders": {
++      "screen": {
++        "type": "String"
++      },
++      "key": {
++        "type": "String"
++      }
++    }
++  },
++  "skillTraceScreenMain": "主屏",
++  "skillTraceScreenVirtual": "虚拟屏",
+   "phoneSkillAskAfterSuccessHint": "默认关闭。此页可见时，新完成的任务会询问一次；也可随时手动选择。",
+   "phoneSkillTask": "任务 {taskId} · {steps} 步",
+   "@phoneSkillTask": {
+@@ -7519,6 +7894,21 @@
    "phoneSkillInvalid": "编辑内容或步骤顺序不符合限制。请减少文字，至少保留一个步骤。",
    "phoneSkillWriteFailed": "未能写入。请核对本机运行环境和存储；修改并更新预览后才能再次确认保存。",
    "phoneSkillUnavailable": "当前无法处理技能草稿。请检查本机引擎状态后重试。",
@@ -107594,7 +108149,7 @@ index ec1a316d..b1581dcb 100644
    "phoneModeTitle": "选择确认方式",
    "phoneModeMessage": "随时可在设置里更改",
    "phoneModeAsk": "关键步骤先问我",
-@@ -7526,13 +7831,13 @@
+@@ -7526,13 +7916,13 @@
    "phoneModeAuto": "全程自动",
    "phoneModeAutoHint": "不再询问，全程免打扰",
    "phoneModeAutoNoteTitle": "这些仍由你来操作",
@@ -107610,7 +108165,7 @@ index ec1a316d..b1581dcb 100644
    "phoneYoursDenyList": "应用名单里「不碰」的 App，默认含银行、支付类",
    "phoneUnlockTitle": "解除限制",
    "phoneUnlockSubtitle": "让 AI 去做默认由你来做的事",
-@@ -7540,8 +7845,8 @@
+@@ -7540,8 +7930,8 @@
    "phoneUnlockSystemHint": "含权限页、安装器、安全中心、通知栏",
    "phoneUnlockSecrets": "密码和验证码",
    "phoneUnlockSecretsHint": "填写密码、验证码和支付密码",
@@ -107621,7 +108176,7 @@ index ec1a316d..b1581dcb 100644
    "phoneUnlockBusy": "任务进行中，结束后才能开启",
    "phoneUnlockFootnote": "开启后的后果由你承担。建议只在需要时开启，用完关闭。",
    "phoneUnlockBanks": "银行、支付类 App",
-@@ -7558,7 +7863,7 @@
+@@ -7558,7 +7948,7 @@
    "phoneUnlockedBadge": "已解除限制",
    "phoneUnlockConfirmSystemTitle": "允许 AI 操作系统设置？",
    "phoneUnlockConfirmSecretsTitle": "允许 AI 填写密码和验证码？",
@@ -107630,7 +108185,7 @@ index ec1a316d..b1581dcb 100644
    "phoneUnlockCanTitle": "开启后，AI 可以",
    "phoneUnlockRiskTitle": "可能出什么事",
    "phoneUnlockDisclaimerTitle": "免责声明",
-@@ -7572,13 +7877,13 @@
+@@ -7572,13 +7962,13 @@
    "phoneUnlockSecretsCan3": "操作记录里只显示 ••••，不记下填写的内容",
    "phoneUnlockSecretsRisk1": "恶意指令可能诱导 AI 把验证码填到别处，让他人登录你的账号",
    "phoneUnlockSecretsRisk2": "可能完成你并不想要的付款或转账",
@@ -107647,7 +108202,7 @@ index ec1a316d..b1581dcb 100644
    "phoneUnlockDisclaimer4": "建议只在需要时临时开启，用完关闭。",
    "phoneUnlockDisclaimer5": "不建议在存有支付或银行信息的设备上开启。",
    "phoneUnlockHold": "我了解风险，开启",
-@@ -7848,7 +8153,7 @@
+@@ -7848,7 +8238,7 @@
    "pluginsWriteFailed": "没能写入",
    "pluginsHostUnreachable": "没能连上主机",
    "pluginsFileWriteFailed": "没能写入文件",
@@ -107656,7 +108211,7 @@ index ec1a316d..b1581dcb 100644
    "pluginsGistTokenInvalid": "GitHub 令牌无效或没有 Gist 权限",
    "pluginsGistCreateHttpFailed": "没能创建 Gist（HTTP {status}）",
    "@pluginsGistCreateHttpFailed": {
-@@ -8286,7 +8591,7 @@
+@@ -8286,7 +8676,7 @@
    "pluginsNotificationsBlocked": "系统已关闭",
    "pluginsTurnedOn": "已开启",
    "pluginsNotifications": "通知",
@@ -107665,7 +108220,7 @@ index ec1a316d..b1581dcb 100644
    "pluginsSystemNotificationsOff": "系统通知已关闭",
    "pluginsBackgroundNoAlerts": "App 在后台时收不到任何提醒",
    "pluginsApprovalNotificationsOff": "「等你确认」通知已关闭",
-@@ -8434,7 +8739,7 @@
+@@ -8434,7 +8824,7 @@
    "pluginsShareDamaged": "这个分享码不完整或已损坏",
    "pluginsShareFileReadFailed": "没能读取这个文件",
    "pluginsShareOpenFailed": "没能打开这个分享码",
@@ -107674,7 +108229,7 @@ index ec1a316d..b1581dcb 100644
    "pluginsShareSheetOpenFailed": "没能打开分享",
    "pluginsSavePermissionDenied": "没有存储权限，没能保存",
    "pluginsQrCode": "二维码",
-@@ -8690,7 +8995,7 @@
+@@ -8690,7 +9080,7 @@
        }
      }
    },
@@ -107683,7 +108238,7 @@ index ec1a316d..b1581dcb 100644
    "@plugslotsIssueNeedsApp": {
      "placeholders": {
        "version": {
-@@ -9053,7 +9358,7 @@
+@@ -9053,7 +9443,7 @@
    "remoteErrConnectionReplaced": "远程连接已被替换",
    "remoteErrHostRejected": "主机拒绝了连接",
    "remoteErrHostNotOwned": "主机不在你的 DSH Remote 账号下",
@@ -107692,7 +108247,7 @@ index ec1a316d..b1581dcb 100644
    "remoteErrVersionIncompatible": "主机上的 DSH 或远程插件需要更新",
    "remoteErrSignInTimeout": "登录超时",
    "remoteSignInCancelled": "已取消登录",
-@@ -10076,7 +10381,7 @@
+@@ -10076,7 +10466,7 @@
    "remotePairTitle": "扫码配对电脑",
    "remotePairSubtitle": "不用注册 Remote 账号，也不会传 DeepSeek 密码或登录凭据",
    "remotePairNeedsDeepSeek": "先登录 DeepSeek 账号",
@@ -107701,7 +108256,7 @@ index ec1a316d..b1581dcb 100644
    "remotePairScanHint": "对准电脑上 Remote 插件显示的配对二维码",
    "remotePairPasteLink": "粘贴配对链接",
    "remotePairPasteEmpty": "剪贴板里没有配对链接",
-@@ -10126,7 +10431,7 @@
+@@ -10126,7 +10516,7 @@
      }
    },
    "remotePairFailedTitle": "没能配对",
@@ -107710,7 +108265,7 @@ index ec1a316d..b1581dcb 100644
    "@remotePairOtherServerBody": {
      "placeholders": {
        "server": {
-@@ -10136,7 +10441,7 @@
+@@ -10136,7 +10526,7 @@
    },
    "remotePairSwitchServer": "切换服务器并继续",
    "remotePairScanAgain": "重新扫码",
@@ -107719,7 +108274,7 @@ index ec1a316d..b1581dcb 100644
    "remotePairErrOtherServer": "这个二维码来自另一个 Remote 服务器",
    "remotePairErrUnsupported": "这个 Remote 服务器还不支持扫码配对",
    "remotePairErrExpired": "二维码已过期或已经用过了。请在电脑上重新生成二维码",
-@@ -10174,12 +10479,12 @@
+@@ -10174,12 +10564,12 @@
    "riskAllowForChatBody": "这个对话之后的命令和改动都直接放行，可在输入框上方随时关闭。",
    "riskAllowForChatAction": "全部允许",
    "riskPetOverlayTitle": "显示在其他应用上层？",
@@ -107734,7 +108289,7 @@ index ec1a316d..b1581dcb 100644
    "@askAiAboutApp": {
      "placeholders": {
        "question": {
-@@ -10187,7 +10492,7 @@
+@@ -10187,7 +10577,7 @@
        }
      }
    },
@@ -107743,7 +108298,7 @@ index ec1a316d..b1581dcb 100644
    "@askAiWithGuide": {
      "placeholders": {
        "question": {
-@@ -10195,8 +10500,8 @@
+@@ -10195,8 +10585,8 @@
        }
      }
    },
@@ -107754,7 +108309,7 @@ index ec1a316d..b1581dcb 100644
    "askAiQuestionPhoneControl": "手机操控是怎么工作的？有什么风险？",
    "askAiQuestionPhoneAlways": "手机操控选「始终免确认」会怎样？和「每次都询问」比风险在哪？",
    "askAiQuestionAppRules": "手机操控的应用名单有什么用？放开银行、支付类 App 有什么风险？",
-@@ -10980,7 +11285,7 @@
+@@ -10980,7 +11370,7 @@
    "shellJsonStringNewline": "字符串里不能直接换行",
    "shellJsonControlCharacter": "字符串里有控制字符",
    "shellJsonBadNumber": "数字格式不对",
@@ -107763,7 +108318,7 @@ index ec1a316d..b1581dcb 100644
    "@shellSkillInstallPrompt": {
      "placeholders": {
        "skill": {
-@@ -11200,6 +11505,7 @@
+@@ -11200,6 +11590,7 @@
    "speechCallEarpiece": "听筒",
    "speechBackdropTitle": "通话背景",
    "speechCallSettings": "通话设置",
@@ -107771,7 +108326,7 @@ index ec1a316d..b1581dcb 100644
    "speechCallPause": "停顿多久算说完",
    "speechCallPauseQuick": "快",
    "speechCallPauseNormal": "适中",
-@@ -11221,8 +11527,26 @@
+@@ -11221,8 +11612,26 @@
    "speechCallVisualRing": "光环",
    "speechCallVisualMono": "细线",
    "speechCallVisualGlass": "光球",
@@ -107799,7 +108354,7 @@ index ec1a316d..b1581dcb 100644
    "@starPromptTitle": {
      "description": "The star prompt's first line. hours is the whole hours of use so far, rounded down; 0 is half an hour (the first ask comes after 30 minutes). The word joiner keeps the ~ on the line of the word before it.",
      "placeholders": {
-@@ -11236,7 +11560,7 @@
+@@ -11236,7 +11645,7 @@
    "starPromptStar": "去 GitHub 点 Star",
    "starPromptDone": "已经点过啦",
    "starPromptLater": "下次再说",
@@ -107808,7 +108363,7 @@ index ec1a316d..b1581dcb 100644
    "hubStartPage": "起始页",
    "hubChatSuggestions": "聊天建议",
    "hubChatSuggestionsHint": "显示起始页的聊天建议",
-@@ -11252,7 +11576,7 @@
+@@ -11252,7 +11661,7 @@
    },
    "phoneStartupTokenTimeout": "启动等待已超时（180 秒内未收到启动标记），请查看日志",
    "phoneStartupPortNotReady": "已收到启动标记，但本机服务端口尚未就绪，请查看日志",
@@ -107817,7 +108372,7 @@ index ec1a316d..b1581dcb 100644
    "stateStoragePermission": "没有存储权限，存不进「下载」",
    "stateDiagnosticsStorageFull": "存储空间不足，没能生成诊断包",
    "stateDiagnosticsExportFailed": "没能导出诊断包",
-@@ -12047,15 +12371,15 @@
+@@ -12047,15 +12456,15 @@
    "systemActionsSubtitle": "让 AI 帮你打开应用和系统页面，随时可以关",
    "systemActionsReady": "已开启",
    "systemActionsWaitingEngine": "已开启，等本机引擎启动",
@@ -107836,7 +108391,7 @@ index ec1a316d..b1581dcb 100644
    "systemActionsCanTitle": "能做的",
    "systemActionsCanOpen": "打开应用或链接",
    "systemActionsCanOpenHint": "应用要写包名，不能按名字找",
-@@ -12089,7 +12413,7 @@
+@@ -12089,7 +12498,7 @@
    "systemActionsDisclosureWhatTitle": "能做什么",
    "systemActionsDisclosureWhatBody": "打开应用或链接，打开日历、拨号、分享、导航界面，发通知，写剪贴板，把步骤交还给你。这个版本开通了系统提醒时，还能设闹钟和计时器。",
    "systemActionsDisclosureWhenTitle": "什么时候做",
@@ -107845,7 +108400,7 @@ index ec1a316d..b1581dcb 100644
    "systemActionsDisclosureWhoTitle": "发给谁",
    "systemActionsDisclosureWhoBody": "动作的结果会回到对话，发给你选的模型。",
    "systemActionsDisclosureNeverTitle": "不会做什么",
-@@ -12097,7 +12421,7 @@
+@@ -12097,7 +12506,7 @@
    "systemActionsDisclosureStopTitle": "怎么停",
    "systemActionsDisclosureStopBody": "随时在这里关掉。交还提示可以点停止。",
    "systemActionsHandoffTitle": "轮到你来操作",
@@ -107854,7 +108409,7 @@ index ec1a316d..b1581dcb 100644
    "systemActionsHandoffFailed": "这次没算上，提示如果还在可以再点一次",
    "systemActionsResultOpened": "已打开界面，还没确认里面的事办完。",
    "systemActionsResultContinued": "你点了继续。这只说明你确认了，不代表其他应用里的操作完成了。",
-@@ -12106,7 +12430,7 @@
+@@ -12106,7 +12515,7 @@
    "systemActionsResultClipboard": "文字已写入剪贴板。",
    "systemActionsResultUnknownDetail": "系统调用可能已经发出，结果未知。不会自动重试，请自己看一下实际状态。",
    "systemActionsResultUnsupported": "鸿蒙版不支持这个动作，没有执行。",
@@ -107863,7 +108418,7 @@ index ec1a316d..b1581dcb 100644
    "systemActionsResultUnavailable": "系统操作没开或暂时连不上，没有执行。到「设置 → 系统操作」看看。",
    "systemActionsResultStopped": "已停止。",
    "systemActionsResultTimeout": "等待超时，没有结果。",
-@@ -12789,7 +13113,7 @@
+@@ -12789,7 +13198,7 @@
        }
      }
    },
@@ -107872,7 +108427,7 @@ index ec1a316d..b1581dcb 100644
    "tavernStorybookContents": "目录",
    "tavernStorybookChapter": "第 {n} 章",
    "@tavernStorybookChapter": {
-@@ -14579,13 +14903,13 @@
+@@ -14579,13 +14988,13 @@
      }
    },
    "updateSettingsOpenFailed": "没能打开系统设置",
@@ -107888,7 +108443,7 @@ index ec1a316d..b1581dcb 100644
    "updateWrongPackage": "不是 DSH 的安装包",
    "updateWrongPackageMessage": "下载到的文件不对，已删除，请稍后重试。",
    "updateDowngradeBlocked": "不能降级安装",
-@@ -14628,7 +14952,7 @@
+@@ -14628,7 +15037,7 @@
    "updateNewVersionFound": "发现新版本",
    "updateReleaseNotes": "更新内容",
    "updateNoReleaseNotes": "这个版本没有写更新说明。",
@@ -107897,7 +108452,7 @@ index ec1a316d..b1581dcb 100644
    "updateNoCompatiblePackage": "没有适合本机的安装包",
    "updateDownloading": "正在下载",
    "updateDownloadSource": "经由 {source}",
-@@ -14646,7 +14970,7 @@
+@@ -14646,7 +15055,7 @@
    "updateConfirmInstallNote": "在系统弹窗里确认安装",
    "updatePackageDownloaded": "安装包已下载",
    "updateReadyToInstall": "校验通过，可以安装了。",
@@ -107906,7 +108461,7 @@ index ec1a316d..b1581dcb 100644
    "updateAllowInstallMessage": "在系统设置里打开「安装未知应用」，回来后自动继续。",
    "updateOpenReleasePage": "打开发布页",
    "updateUpdateNow": "立即更新",
-@@ -14689,10 +15013,10 @@
+@@ -14689,10 +15098,10 @@
      }
    },
    "usageStatsTitle": "发送匿名使用统计",
@@ -107919,7 +108474,7 @@ index ec1a316d..b1581dcb 100644
    "usageUpgradeLearn": "了解",
    "usageUpgradeOff": "关闭",
    "viewArtifactSaved": "已存到 {value}",
-@@ -15401,7 +15725,7 @@
+@@ -15401,7 +15810,7 @@
    "viewTipImageZoom": "看图时双击放大、双指缩放，长按可以保存",
    "viewTipQueuedRecall": "排队中的消息可以撤回到输入框再改",
    "viewTipKeyboard": "接了键盘：Ctrl+Enter 发送，连按两次 Esc 停止",
@@ -107928,7 +108483,7 @@ index ec1a316d..b1581dcb 100644
    "viewTipShareSelect": "分享对话时长按再滑动，可以一次选中多条消息",
    "viewTipChartDrag": "回复里的图表可以左右拖动，看每个点的数值",
    "viewTipCopyPath": "改动卡里长按某个文件，可以复制它的路径",
-@@ -15571,7 +15895,7 @@
+@@ -15571,7 +15980,7 @@
        }
      }
    },
@@ -107937,7 +108492,7 @@ index ec1a316d..b1581dcb 100644
    "@viewContinueHeader": {
      "placeholders": {
        "value": {
-@@ -15608,7 +15932,7 @@
+@@ -15608,7 +16017,7 @@
    "viewShareNoPermission": "没有存储权限，没能保存",
    "viewShareOpenFailed": "没能打开分享",
    "viewShareLinkFailed": "没能生成链接，稍后再试",
@@ -107946,7 +108501,7 @@ index ec1a316d..b1581dcb 100644
    "@viewShareLinkText": {
      "placeholders": {
        "first": {
-@@ -15636,7 +15960,7 @@
+@@ -15636,7 +16045,7 @@
        }
      }
    },
@@ -107955,7 +108510,7 @@ index ec1a316d..b1581dcb 100644
    "viewShareWebHint": "任何浏览器都能打开，不用联网",
    "viewShareMarkdownHint": "纯文本，随处可读",
    "viewShareLinkHint": "端到端加密，服务器看不到内容",
-@@ -16257,6 +16581,7 @@
+@@ -16257,6 +16666,7 @@
    "wallpaperBlur": "模糊",
    "wallpaperLighten": "提亮",
    "wallpaperDim": "压暗",
@@ -107963,7 +108518,7 @@ index ec1a316d..b1581dcb 100644
    "wallpaperReplace": "更换图片",
    "wallpaperPreview": "预览",
    "wallpaperFooter": "用于首页、对话和抽屉。提亮在浅色模式、压暗在深色模式下各自生效，文字始终清晰。PNG、JPEG、WebP，15 MB 以内",
-@@ -16364,7 +16689,7 @@
+@@ -16364,7 +16774,7 @@
    "workshopAbout": "简介",
    "workshopNoDescription": "作者没有写简介。",
    "workshopSource": "来源",
@@ -107973,7 +108528,7 @@ index ec1a316d..b1581dcb 100644
      "placeholders": {
        "version": {
 diff --git a/app/lib/l10n/gen/app_localizations.dart b/app/lib/l10n/gen/app_localizations.dart
-index 05ad2de7..7902742b 100644
+index 05ad2de7..ca54b6c0 100644
 --- a/app/lib/l10n/gen/app_localizations.dart
 +++ b/app/lib/l10n/gen/app_localizations.dart
 @@ -113,13 +113,13 @@ abstract class L10n {
@@ -109510,7 +110065,122 @@ index 05ad2de7..7902742b 100644
    String get phoneKeepAdbDescription;
  
    /// No description provided for @phoneKeepRestoring.
-@@ -24206,6 +25256,96 @@ abstract class L10n {
+@@ -24038,6 +25088,114 @@ abstract class L10n {
+   /// **'任务成功后询问是否存成技能'**
+   String get phoneSkillAskAfterSuccess;
+ 
++  /// No description provided for @skillTraceTitle.
++  ///
++  /// In zh, this message translates to:
++  /// **'轨迹复现'**
++  String get skillTraceTitle;
++
++  /// No description provided for @skillTraceNote.
++  ///
++  /// In zh, this message translates to:
++  /// **'保存技能时自动生成的动作轨迹。这里能看每一步、改坐标、删步骤、删整条轨迹并保存；AI 收到「跟上次一样」时直接按这里的轨迹回放，改完立即生效。'**
++  String get skillTraceNote;
++
++  /// No description provided for @skillTraceLoading.
++  ///
++  /// In zh, this message translates to:
++  /// **'读取中…'**
++  String get skillTraceLoading;
++
++  /// No description provided for @skillTraceEmpty.
++  ///
++  /// In zh, this message translates to:
++  /// **'还没有轨迹。保存一个含坐标点按/滑动的技能后，轨迹会出现在这里。'**
++  String get skillTraceEmpty;
++
++  /// No description provided for @skillTraceSteps.
++  ///
++  /// In zh, this message translates to:
++  /// **'{n} 步'**
++  String skillTraceSteps(int n);
++
++  /// No description provided for @skillTraceGone.
++  ///
++  /// In zh, this message translates to:
++  /// **'这条轨迹已经不在了'**
++  String get skillTraceGone;
++
++  /// No description provided for @skillTraceDeleteTitle.
++  ///
++  /// In zh, this message translates to:
++  /// **'删除这条轨迹？'**
++  String get skillTraceDeleteTitle;
++
++  /// No description provided for @skillTraceDeleteBody.
++  ///
++  /// In zh, this message translates to:
++  /// **'删除后 AI 不能再按轨迹回放「{name}」；技能本身保留，仍可按正文步骤执行。'**
++  String skillTraceDeleteBody(String name);
++
++  /// No description provided for @skillTraceDeleted.
++  ///
++  /// In zh, this message translates to:
++  /// **'轨迹已删除'**
++  String get skillTraceDeleted;
++
++  /// No description provided for @skillTraceSaveFailed.
++  ///
++  /// In zh, this message translates to:
++  /// **'保存失败，请重试'**
++  String get skillTraceSaveFailed;
++
++  /// No description provided for @skillTraceDetailTitle.
++  ///
++  /// In zh, this message translates to:
++  /// **'轨迹 · {name}'**
++  String skillTraceDetailTitle(String name);
++
++  /// No description provided for @skillTraceEditHint.
++  ///
++  /// In zh, this message translates to:
++  /// **'回放只执行这里的动作和顺序；改完保存，AI 下次回放立即使用新值。'**
++  String get skillTraceEditHint;
++
++  /// No description provided for @skillTraceStepTap.
++  ///
++  /// In zh, this message translates to:
++  /// **'在{screen}点按 ({xy})'**
++  String skillTraceStepTap(String screen, String xy);
++
++  /// No description provided for @skillTraceStepLong.
++  ///
++  /// In zh, this message translates to:
++  /// **'在{screen}长按 ({xy})'**
++  String skillTraceStepLong(String screen, String xy);
++
++  /// No description provided for @skillTraceStepSwipe.
++  ///
++  /// In zh, this message translates to:
++  /// **'在{screen}从 ({from}) 滑到 ({to})，用时 {ms}ms'**
++  String skillTraceStepSwipe(String screen, String from, String to, String ms);
++
++  /// No description provided for @skillTraceStepKey.
++  ///
++  /// In zh, this message translates to:
++  /// **'在{screen}按 {key} 键'**
++  String skillTraceStepKey(String screen, String key);
++
++  /// No description provided for @skillTraceScreenMain.
++  ///
++  /// In zh, this message translates to:
++  /// **'主屏'**
++  String get skillTraceScreenMain;
++
++  /// No description provided for @skillTraceScreenVirtual.
++  ///
++  /// In zh, this message translates to:
++  /// **'虚拟屏'**
++  String get skillTraceScreenVirtual;
++
+   /// No description provided for @phoneSkillAskAfterSuccessHint.
+   ///
+   /// In zh, this message translates to:
+@@ -24206,6 +25364,96 @@ abstract class L10n {
    /// **'当前无法处理技能草稿。请检查本机引擎状态后重试。'**
    String get phoneSkillUnavailable;
  
@@ -109607,7 +110277,7 @@ index 05ad2de7..7902742b 100644
    /// No description provided for @phoneModeTitle.
    ///
    /// In zh, this message translates to:
-@@ -24251,7 +25391,7 @@ abstract class L10n {
+@@ -24251,7 +25499,7 @@ abstract class L10n {
    /// No description provided for @phoneModeAutoNote.
    ///
    /// In zh, this message translates to:
@@ -109616,7 +110286,7 @@ index 05ad2de7..7902742b 100644
    String get phoneModeAutoNote;
  
    /// No description provided for @phoneModeAutoUnlockNote.
-@@ -24287,7 +25427,7 @@ abstract class L10n {
+@@ -24287,7 +25535,7 @@ abstract class L10n {
    /// No description provided for @phoneYoursOwnApp.
    ///
    /// In zh, this message translates to:
@@ -109625,7 +110295,7 @@ index 05ad2de7..7902742b 100644
    String get phoneYoursOwnApp;
  
    /// No description provided for @phoneYoursDenyList.
-@@ -24335,13 +25475,13 @@ abstract class L10n {
+@@ -24335,13 +25583,13 @@ abstract class L10n {
    /// No description provided for @phoneUnlockOwnApp.
    ///
    /// In zh, this message translates to:
@@ -109641,7 +110311,7 @@ index 05ad2de7..7902742b 100644
    String get phoneUnlockOwnAppHint;
  
    /// No description provided for @phoneUnlockBusy.
-@@ -24401,7 +25541,7 @@ abstract class L10n {
+@@ -24401,7 +25649,7 @@ abstract class L10n {
    /// No description provided for @phoneUnlockConfirmOwnAppTitle.
    ///
    /// In zh, this message translates to:
@@ -109650,7 +110320,7 @@ index 05ad2de7..7902742b 100644
    String get phoneUnlockConfirmOwnAppTitle;
  
    /// No description provided for @phoneUnlockCanTitle.
-@@ -24485,13 +25625,13 @@ abstract class L10n {
+@@ -24485,13 +25733,13 @@ abstract class L10n {
    /// No description provided for @phoneUnlockOwnAppCan1.
    ///
    /// In zh, this message translates to:
@@ -109666,7 +110336,7 @@ index 05ad2de7..7902742b 100644
    String get phoneUnlockOwnAppCan2;
  
    /// No description provided for @phoneUnlockOwnAppRisk1.
-@@ -24521,7 +25661,7 @@ abstract class L10n {
+@@ -24521,7 +25769,7 @@ abstract class L10n {
    /// No description provided for @phoneUnlockDisclaimer3.
    ///
    /// In zh, this message translates to:
@@ -109675,7 +110345,7 @@ index 05ad2de7..7902742b 100644
    String get phoneUnlockDisclaimer3;
  
    /// No description provided for @phoneUnlockDisclaimer4.
-@@ -25463,7 +26603,7 @@ abstract class L10n {
+@@ -25463,7 +26711,7 @@ abstract class L10n {
    /// No description provided for @pluginsProfileTitle.
    ///
    /// In zh, this message translates to:
@@ -109684,7 +110354,7 @@ index 05ad2de7..7902742b 100644
    String get pluginsProfileTitle;
  
    /// No description provided for @pluginsGistTokenInvalid.
-@@ -26483,7 +27623,7 @@ abstract class L10n {
+@@ -26483,7 +27731,7 @@ abstract class L10n {
    /// No description provided for @pluginsNotificationSettingsFailed.
    ///
    /// In zh, this message translates to:
@@ -109693,7 +110363,7 @@ index 05ad2de7..7902742b 100644
    String get pluginsNotificationSettingsFailed;
  
    /// No description provided for @pluginsSystemNotificationsOff.
-@@ -26951,7 +28091,7 @@ abstract class L10n {
+@@ -26951,7 +28199,7 @@ abstract class L10n {
    /// No description provided for @pluginsPluginShareTitle.
    ///
    /// In zh, this message translates to:
@@ -109702,7 +110372,7 @@ index 05ad2de7..7902742b 100644
    String get pluginsPluginShareTitle;
  
    /// No description provided for @pluginsShareSheetOpenFailed.
-@@ -27371,7 +28511,7 @@ abstract class L10n {
+@@ -27371,7 +28619,7 @@ abstract class L10n {
    /// No description provided for @plugslotsIssueNeedsApp.
    ///
    /// In zh, this message translates to:
@@ -109711,7 +110381,7 @@ index 05ad2de7..7902742b 100644
    String plugslotsIssueNeedsApp(String version);
  
    /// No description provided for @plugslotsIssueNewerProtocol.
-@@ -28217,7 +29357,7 @@ abstract class L10n {
+@@ -28217,7 +29465,7 @@ abstract class L10n {
    /// No description provided for @remoteErrUpdateNeeded.
    ///
    /// In zh, this message translates to:
@@ -109720,7 +110390,7 @@ index 05ad2de7..7902742b 100644
    String get remoteErrUpdateNeeded;
  
    /// No description provided for @remoteErrVersionIncompatible.
-@@ -30773,7 +31913,7 @@ abstract class L10n {
+@@ -30773,7 +32021,7 @@ abstract class L10n {
    /// No description provided for @remotePairNeedsDeepSeekBody.
    ///
    /// In zh, this message translates to:
@@ -109729,7 +110399,7 @@ index 05ad2de7..7902742b 100644
    String get remotePairNeedsDeepSeekBody;
  
    /// No description provided for @remotePairScanHint.
-@@ -30947,7 +32087,7 @@ abstract class L10n {
+@@ -30947,7 +32195,7 @@ abstract class L10n {
    /// No description provided for @remotePairOtherServerBody.
    ///
    /// In zh, this message translates to:
@@ -109738,7 +110408,7 @@ index 05ad2de7..7902742b 100644
    String remotePairOtherServerBody(String server);
  
    /// No description provided for @remotePairSwitchServer.
-@@ -30965,7 +32105,7 @@ abstract class L10n {
+@@ -30965,7 +32213,7 @@ abstract class L10n {
    /// No description provided for @remotePairErrInvalidCode.
    ///
    /// In zh, this message translates to:
@@ -109747,7 +110417,7 @@ index 05ad2de7..7902742b 100644
    String get remotePairErrInvalidCode;
  
    /// No description provided for @remotePairErrOtherServer.
-@@ -31151,7 +32291,7 @@ abstract class L10n {
+@@ -31151,7 +32399,7 @@ abstract class L10n {
    /// No description provided for @riskPetOverlayBody.
    ///
    /// In zh, this message translates to:
@@ -109756,7 +110426,7 @@ index 05ad2de7..7902742b 100644
    String get riskPetOverlayBody;
  
    /// No description provided for @riskPetOverlayAction.
-@@ -31181,25 +32321,25 @@ abstract class L10n {
+@@ -31181,25 +32429,25 @@ abstract class L10n {
    /// No description provided for @askAiAboutApp.
    ///
    /// In zh, this message translates to:
@@ -109786,7 +110456,7 @@ index 05ad2de7..7902742b 100644
    String get askAiQuestionOverview;
  
    /// No description provided for @askAiQuestionPhoneControl.
-@@ -33785,7 +34925,7 @@ abstract class L10n {
+@@ -33785,7 +35033,7 @@ abstract class L10n {
    /// No description provided for @shellSkillInstallPrompt.
    ///
    /// In zh, this message translates to:
@@ -109795,7 +110465,7 @@ index 05ad2de7..7902742b 100644
    String shellSkillInstallPrompt(String skill);
  
    /// No description provided for @shellSkillInstallDirectory.
-@@ -34502,6 +35642,12 @@ abstract class L10n {
+@@ -34502,6 +35750,12 @@ abstract class L10n {
    /// **'通话设置'**
    String get speechCallSettings;
  
@@ -109808,7 +110478,7 @@ index 05ad2de7..7902742b 100644
    /// No description provided for @speechCallPause.
    ///
    /// In zh, this message translates to:
-@@ -34628,16 +35774,124 @@ abstract class L10n {
+@@ -34628,16 +35882,124 @@ abstract class L10n {
    /// **'光球'**
    String get speechCallVisualGlass;
  
@@ -109934,7 +110604,7 @@ index 05ad2de7..7902742b 100644
    String starPromptTitle(int hours);
  
    /// No description provided for @starPromptBody.
-@@ -34673,7 +35927,7 @@ abstract class L10n {
+@@ -34673,7 +36035,7 @@ abstract class L10n {
    /// No description provided for @starSettingsTitle.
    ///
    /// In zh, this message translates to:
@@ -109943,7 +110613,7 @@ index 05ad2de7..7902742b 100644
    String get starSettingsTitle;
  
    /// No description provided for @hubStartPage.
-@@ -34727,7 +35981,7 @@ abstract class L10n {
+@@ -34727,7 +36089,7 @@ abstract class L10n {
    /// No description provided for @stateDiagnosticsSubject.
    ///
    /// In zh, this message translates to:
@@ -109952,7 +110622,7 @@ index 05ad2de7..7902742b 100644
    String get stateDiagnosticsSubject;
  
    /// No description provided for @stateStoragePermission.
-@@ -37037,7 +38291,7 @@ abstract class L10n {
+@@ -37037,7 +38399,7 @@ abstract class L10n {
    /// No description provided for @systemActionsOffScreen.
    ///
    /// In zh, this message translates to:
@@ -109961,7 +110631,7 @@ index 05ad2de7..7902742b 100644
    String get systemActionsOffScreen;
  
    /// No description provided for @systemActionsConnecting.
-@@ -37079,13 +38333,13 @@ abstract class L10n {
+@@ -37079,13 +38441,13 @@ abstract class L10n {
    /// No description provided for @systemActionsOnScreenTitle.
    ///
    /// In zh, this message translates to:
@@ -109977,7 +110647,7 @@ index 05ad2de7..7902742b 100644
    String get systemActionsOnScreenBody;
  
    /// No description provided for @systemActionsCanTitle.
-@@ -37289,7 +38543,7 @@ abstract class L10n {
+@@ -37289,7 +38651,7 @@ abstract class L10n {
    /// No description provided for @systemActionsDisclosureWhenBody.
    ///
    /// In zh, this message translates to:
@@ -109986,7 +110656,7 @@ index 05ad2de7..7902742b 100644
    String get systemActionsDisclosureWhenBody;
  
    /// No description provided for @systemActionsDisclosureWhoTitle.
-@@ -37337,7 +38591,7 @@ abstract class L10n {
+@@ -37337,7 +38699,7 @@ abstract class L10n {
    /// No description provided for @systemActionsHandoffNote.
    ///
    /// In zh, this message translates to:
@@ -109995,7 +110665,7 @@ index 05ad2de7..7902742b 100644
    String get systemActionsHandoffNote;
  
    /// No description provided for @systemActionsHandoffFailed.
-@@ -37391,7 +38645,7 @@ abstract class L10n {
+@@ -37391,7 +38753,7 @@ abstract class L10n {
    /// No description provided for @systemActionsResultOffScreen.
    ///
    /// In zh, this message translates to:
@@ -110004,7 +110674,7 @@ index 05ad2de7..7902742b 100644
    String get systemActionsResultOffScreen;
  
    /// No description provided for @systemActionsResultUnavailable.
-@@ -39413,7 +40667,7 @@ abstract class L10n {
+@@ -39413,7 +40775,7 @@ abstract class L10n {
    /// No description provided for @tavernStorybookMadeWith.
    ///
    /// In zh, this message translates to:
@@ -110013,7 +110683,7 @@ index 05ad2de7..7902742b 100644
    String get tavernStorybookMadeWith;
  
    /// No description provided for @tavernStorybookContents.
-@@ -44387,7 +45641,7 @@ abstract class L10n {
+@@ -44387,7 +45749,7 @@ abstract class L10n {
    /// No description provided for @updateSettingsOpenFailedMessage.
    ///
    /// In zh, this message translates to:
@@ -110022,7 +110692,7 @@ index 05ad2de7..7902742b 100644
    String get updateSettingsOpenFailedMessage;
  
    /// No description provided for @updateInstallCancelled.
-@@ -44423,7 +45677,7 @@ abstract class L10n {
+@@ -44423,7 +45785,7 @@ abstract class L10n {
    /// No description provided for @updateSignatureMismatchMessage.
    ///
    /// In zh, this message translates to:
@@ -110031,7 +110701,7 @@ index 05ad2de7..7902742b 100644
    String get updateSignatureMismatchMessage;
  
    /// No description provided for @updateWrongPackage.
-@@ -44537,7 +45791,7 @@ abstract class L10n {
+@@ -44537,7 +45899,7 @@ abstract class L10n {
    /// No description provided for @updateInstallKeepsData.
    ///
    /// In zh, this message translates to:
@@ -110040,7 +110710,7 @@ index 05ad2de7..7902742b 100644
    String get updateInstallKeepsData;
  
    /// No description provided for @updateNoCompatiblePackage.
-@@ -44603,7 +45857,7 @@ abstract class L10n {
+@@ -44603,7 +45965,7 @@ abstract class L10n {
    /// No description provided for @updateAllowInstall.
    ///
    /// In zh, this message translates to:
@@ -110049,7 +110719,7 @@ index 05ad2de7..7902742b 100644
    String get updateAllowInstall;
  
    /// No description provided for @updateAllowInstallMessage.
-@@ -44735,7 +45989,7 @@ abstract class L10n {
+@@ -44735,7 +46097,7 @@ abstract class L10n {
    /// No description provided for @usageStatsSection.
    ///
    /// In zh, this message translates to:
@@ -110058,7 +110728,7 @@ index 05ad2de7..7902742b 100644
    String get usageStatsSection;
  
    /// No description provided for @usageStatsFooter.
-@@ -44753,7 +46007,7 @@ abstract class L10n {
+@@ -44753,7 +46115,7 @@ abstract class L10n {
    /// No description provided for @usageUpgradeNotice.
    ///
    /// In zh, this message translates to:
@@ -110067,7 +110737,7 @@ index 05ad2de7..7902742b 100644
    String get usageUpgradeNotice;
  
    /// No description provided for @usageUpgradeLearn.
-@@ -45845,7 +47099,7 @@ abstract class L10n {
+@@ -45845,7 +47207,7 @@ abstract class L10n {
    /// No description provided for @viewTipShareIn.
    ///
    /// In zh, this message translates to:
@@ -110076,7 +110746,7 @@ index 05ad2de7..7902742b 100644
    String get viewTipShareIn;
  
    /// No description provided for @viewTipShareSelect.
-@@ -46265,7 +47519,7 @@ abstract class L10n {
+@@ -46265,7 +47627,7 @@ abstract class L10n {
    /// No description provided for @viewContinueHeader.
    ///
    /// In zh, this message translates to:
@@ -110085,7 +110755,7 @@ index 05ad2de7..7902742b 100644
    String viewContinueHeader(String value);
  
    /// No description provided for @viewContinueUser.
-@@ -46361,7 +47615,7 @@ abstract class L10n {
+@@ -46361,7 +47723,7 @@ abstract class L10n {
    /// No description provided for @viewShareLinkText.
    ///
    /// In zh, this message translates to:
@@ -110094,7 +110764,7 @@ index 05ad2de7..7902742b 100644
    String viewShareLinkText(String first, String second);
  
    /// No description provided for @viewShareEmpty.
-@@ -46385,7 +47639,7 @@ abstract class L10n {
+@@ -46385,7 +47747,7 @@ abstract class L10n {
    /// No description provided for @viewShareFileHint.
    ///
    /// In zh, this message translates to:
@@ -110103,7 +110773,7 @@ index 05ad2de7..7902742b 100644
    String get viewShareFileHint;
  
    /// No description provided for @viewShareWebHint.
-@@ -47684,6 +48938,12 @@ abstract class L10n {
+@@ -47684,6 +49046,12 @@ abstract class L10n {
    /// **'压暗'**
    String get wallpaperDim;
  
@@ -110116,7 +110786,7 @@ index 05ad2de7..7902742b 100644
    /// No description provided for @wallpaperReplace.
    ///
    /// In zh, this message translates to:
-@@ -48203,7 +49463,7 @@ abstract class L10n {
+@@ -48203,7 +49571,7 @@ abstract class L10n {
    /// No description provided for @workshopMinApp.
    ///
    /// In zh, this message translates to:
@@ -110126,7 +110796,7 @@ index 05ad2de7..7902742b 100644
  
    /// No description provided for @workshopInstalledVersion.
 diff --git a/app/lib/l10n/gen/app_localizations_en.dart b/app/lib/l10n/gen/app_localizations_en.dart
-index 546fef86..2aa12aba 100644
+index 546fef86..3843f27e 100644
 --- a/app/lib/l10n/gen/app_localizations_en.dart
 +++ b/app/lib/l10n/gen/app_localizations_en.dart
 @@ -1707,6 +1707,321 @@ class L10nEn extends L10n {
@@ -110728,7 +111398,85 @@ index 546fef86..2aa12aba 100644
    @override
    String get phoneTaskResultReady => 'Task complete · View result';
  
-@@ -13800,6 +14371,52 @@ class L10nEn extends L10n {
+@@ -13702,6 +14273,77 @@ class L10nEn extends L10n {
+   @override
+   String get phoneSkillAskAfterSuccess => 'Ask to save a skill after a successful task';
+ 
++  @override
++  String get skillTraceTitle => 'Trajectory replay';
++
++  @override
++  String get skillTraceNote =>
++      'Action traces captured when a skill is saved. View every step, edit coordinates, delete steps or the whole trace, then save; the AI replays this data directly on requests like \"same as last time\" and picks up edits immediately.';
++
++  @override
++  String get skillTraceLoading => 'Loading…';
++
++  @override
++  String get skillTraceEmpty =>
++      'No traces yet. Save a skill that used coordinate taps/swipes and its trace shows up here.';
++
++  @override
++  String skillTraceSteps(int n) {
++    return '$n steps';
++  }
++
++  @override
++  String get skillTraceGone => 'That trace is gone';
++
++  @override
++  String get skillTraceDeleteTitle => 'Delete this trace?';
++
++  @override
++  String skillTraceDeleteBody(String name) {
++    return 'The AI can no longer replay \"$name\"; the skill itself stays and can still be followed step by step.';
++  }
++
++  @override
++  String get skillTraceDeleted => 'Trace deleted';
++
++  @override
++  String get skillTraceSaveFailed => 'Save failed, please retry';
++
++  @override
++  String skillTraceDetailTitle(String name) {
++    return 'Trace · $name';
++  }
++
++  @override
++  String get skillTraceEditHint =>
++      'Replay runs exactly these actions in this order; save and the AI uses the new values next time.';
++
++  @override
++  String skillTraceStepTap(String screen, String xy) {
++    return 'Tap ($xy) on $screen';
++  }
++
++  @override
++  String skillTraceStepLong(String screen, String xy) {
++    return 'Long-press ($xy) on $screen';
++  }
++
++  @override
++  String skillTraceStepSwipe(String screen, String from, String to, String ms) {
++    return 'Swipe ($from) → ($to) on $screen, ${ms}ms';
++  }
++
++  @override
++  String skillTraceStepKey(String screen, String key) {
++    return 'Press $key on $screen';
++  }
++
++  @override
++  String get skillTraceScreenMain => 'main screen';
++
++  @override
++  String get skillTraceScreenVirtual => 'virtual screen';
++
+   @override
+   String get phoneSkillAskAfterSuccessHint =>
+       'Off by default. A newly completed task asks once while this page is visible. You can also choose a task manually.';
+@@ -13800,6 +14442,52 @@ class L10nEn extends L10n {
    @override
    String get phoneSkillUnavailable => 'Skill drafts are unavailable. Check the local engine state and try again.';
  
@@ -110781,7 +111529,7 @@ index 546fef86..2aa12aba 100644
    @override
    String get phoneModeTitle => 'How DSH confirms';
  
-@@ -19818,6 +20435,9 @@ class L10nEn extends L10n {
+@@ -19818,6 +20506,9 @@ class L10nEn extends L10n {
    @override
    String get speechCallSettings => 'Call settings';
  
@@ -110791,7 +111539,7 @@ index 546fef86..2aa12aba 100644
    @override
    String get speechCallPause => 'Pause before she answers';
  
-@@ -19883,9 +20503,65 @@ class L10nEn extends L10n {
+@@ -19883,9 +20574,65 @@ class L10nEn extends L10n {
    @override
    String get speechCallVisualGlass => 'Orb';
  
@@ -110857,7 +111605,7 @@ index 546fef86..2aa12aba 100644
    @override
    String starPromptTitle(int hours) {
      String _temp0 = intl.Intl.pluralLogic(
-@@ -27559,6 +28235,9 @@ class L10nEn extends L10n {
+@@ -27559,6 +28306,9 @@ class L10nEn extends L10n {
    @override
    String get wallpaperDim => 'Dim';
  
@@ -110868,7 +111616,7 @@ index 546fef86..2aa12aba 100644
    String get wallpaperReplace => 'Replace picture';
  
 diff --git a/app/lib/l10n/gen/app_localizations_zh.dart b/app/lib/l10n/gen/app_localizations_zh.dart
-index c66b20de..eaf22440 100644
+index c66b20de..dff16663 100644
 --- a/app/lib/l10n/gen/app_localizations_zh.dart
 +++ b/app/lib/l10n/gen/app_localizations_zh.dart
 @@ -19,10 +19,10 @@ class L10nZh extends L10n {
@@ -111865,7 +112613,82 @@ index c66b20de..eaf22440 100644
  
    @override
    String get phoneKeepRestoring => '正在重新连接';
-@@ -13098,6 +13655,51 @@ class L10nZh extends L10n {
+@@ -13010,6 +13567,74 @@ class L10nZh extends L10n {
+   @override
+   String get phoneSkillAskAfterSuccess => '任务成功后询问是否存成技能';
+ 
++  @override
++  String get skillTraceTitle => '轨迹复现';
++
++  @override
++  String get skillTraceNote => '保存技能时自动生成的动作轨迹。这里能看每一步、改坐标、删步骤、删整条轨迹并保存；AI 收到「跟上次一样」时直接按这里的轨迹回放，改完立即生效。';
++
++  @override
++  String get skillTraceLoading => '读取中…';
++
++  @override
++  String get skillTraceEmpty => '还没有轨迹。保存一个含坐标点按/滑动的技能后，轨迹会出现在这里。';
++
++  @override
++  String skillTraceSteps(int n) {
++    return '$n 步';
++  }
++
++  @override
++  String get skillTraceGone => '这条轨迹已经不在了';
++
++  @override
++  String get skillTraceDeleteTitle => '删除这条轨迹？';
++
++  @override
++  String skillTraceDeleteBody(String name) {
++    return '删除后 AI 不能再按轨迹回放「$name」；技能本身保留，仍可按正文步骤执行。';
++  }
++
++  @override
++  String get skillTraceDeleted => '轨迹已删除';
++
++  @override
++  String get skillTraceSaveFailed => '保存失败，请重试';
++
++  @override
++  String skillTraceDetailTitle(String name) {
++    return '轨迹 · $name';
++  }
++
++  @override
++  String get skillTraceEditHint => '回放只执行这里的动作和顺序；改完保存，AI 下次回放立即使用新值。';
++
++  @override
++  String skillTraceStepTap(String screen, String xy) {
++    return '在$screen点按 ($xy)';
++  }
++
++  @override
++  String skillTraceStepLong(String screen, String xy) {
++    return '在$screen长按 ($xy)';
++  }
++
++  @override
++  String skillTraceStepSwipe(String screen, String from, String to, String ms) {
++    return '在$screen从 ($from) 滑到 ($to)，用时 ${ms}ms';
++  }
++
++  @override
++  String skillTraceStepKey(String screen, String key) {
++    return '在$screen按 $key 键';
++  }
++
++  @override
++  String get skillTraceScreenMain => '主屏';
++
++  @override
++  String get skillTraceScreenVirtual => '虚拟屏';
++
+   @override
+   String get phoneSkillAskAfterSuccessHint => '默认关闭。此页可见时，新完成的任务会询问一次；也可随时手动选择。';
+ 
+@@ -13098,6 +13723,51 @@ class L10nZh extends L10n {
    @override
    String get phoneSkillUnavailable => '当前无法处理技能草稿。请检查本机引擎状态后重试。';
  
@@ -111917,7 +112740,7 @@ index c66b20de..eaf22440 100644
    @override
    String get phoneModeTitle => '选择确认方式';
  
-@@ -13120,7 +13722,7 @@ class L10nZh extends L10n {
+@@ -13120,7 +13790,7 @@ class L10nZh extends L10n {
    String get phoneModeAutoNoteTitle => '这些仍由你来操作';
  
    @override
@@ -111926,7 +112749,7 @@ index c66b20de..eaf22440 100644
  
    @override
    String get phoneModeAutoUnlockNote => '如需让 AI 操作系统设置、密码等，可在 设置 › 手机操控 › 解除限制 中开启。';
-@@ -13138,7 +13740,7 @@ class L10nZh extends L10n {
+@@ -13138,7 +13808,7 @@ class L10nZh extends L10n {
    String get phoneYoursSecrets => '密码和验证码';
  
    @override
@@ -111935,7 +112758,7 @@ index c66b20de..eaf22440 100644
  
    @override
    String get phoneYoursDenyList => '应用名单里「不碰」的 App，默认含银行、支付类';
-@@ -13162,10 +13764,10 @@ class L10nZh extends L10n {
+@@ -13162,10 +13832,10 @@ class L10nZh extends L10n {
    String get phoneUnlockSecretsHint => '填写密码、验证码和支付密码';
  
    @override
@@ -111948,7 +112771,7 @@ index c66b20de..eaf22440 100644
  
    @override
    String get phoneUnlockBusy => '任务进行中，结束后才能开启';
-@@ -13198,7 +13800,7 @@ class L10nZh extends L10n {
+@@ -13198,7 +13868,7 @@ class L10nZh extends L10n {
    String get phoneUnlockConfirmSecretsTitle => '允许 AI 填写密码和验证码？';
  
    @override
@@ -111957,7 +112780,7 @@ index c66b20de..eaf22440 100644
  
    @override
    String get phoneUnlockCanTitle => '开启后，AI 可以';
-@@ -13240,10 +13842,10 @@ class L10nZh extends L10n {
+@@ -13240,10 +13910,10 @@ class L10nZh extends L10n {
    String get phoneUnlockSecretsRisk2 => '可能完成你并不想要的付款或转账';
  
    @override
@@ -111970,7 +112793,7 @@ index c66b20de..eaf22440 100644
  
    @override
    String get phoneUnlockOwnAppRisk1 => '恶意指令可能诱导 AI 批准它自己发起的操作，或关掉确认';
-@@ -13258,7 +13860,7 @@ class L10nZh extends L10n {
+@@ -13258,7 +13928,7 @@ class L10nZh extends L10n {
    String get phoneUnlockDisclaimer2 => 'AI 可能被网页、消息或文件中的内容误导。';
  
    @override
@@ -111979,7 +112802,7 @@ index c66b20de..eaf22440 100644
  
    @override
    String get phoneUnlockDisclaimer4 => '建议只在需要时临时开启，用完关闭。';
-@@ -13757,7 +14359,7 @@ class L10nZh extends L10n {
+@@ -13757,7 +14427,7 @@ class L10nZh extends L10n {
    String get pluginsFileWriteFailed => '没能写入文件';
  
    @override
@@ -111988,7 +112811,7 @@ index c66b20de..eaf22440 100644
  
    @override
    String get pluginsGistTokenInvalid => 'GitHub 令牌无效或没有 Gist 权限';
-@@ -14341,7 +14943,7 @@ class L10nZh extends L10n {
+@@ -14341,7 +15011,7 @@ class L10nZh extends L10n {
    String get pluginsNotifications => '通知';
  
    @override
@@ -111997,7 +112820,7 @@ index c66b20de..eaf22440 100644
  
    @override
    String get pluginsSystemNotificationsOff => '系统通知已关闭';
-@@ -14595,7 +15197,7 @@ class L10nZh extends L10n {
+@@ -14595,7 +15265,7 @@ class L10nZh extends L10n {
    String get pluginsShareOpenFailed => '没能打开这个分享码';
  
    @override
@@ -112006,7 +112829,7 @@ index c66b20de..eaf22440 100644
  
    @override
    String get pluginsShareSheetOpenFailed => '没能打开分享';
-@@ -14855,7 +15457,7 @@ class L10nZh extends L10n {
+@@ -14855,7 +15525,7 @@ class L10nZh extends L10n {
  
    @override
    String plugslotsIssueNeedsApp(String version) {
@@ -112015,7 +112838,7 @@ index c66b20de..eaf22440 100644
    }
  
    @override
-@@ -15338,7 +15940,7 @@ class L10nZh extends L10n {
+@@ -15338,7 +16008,7 @@ class L10nZh extends L10n {
    String get remoteErrHostNotOwned => '主机不在你的 DSH Remote 账号下';
  
    @override
@@ -112024,7 +112847,7 @@ index c66b20de..eaf22440 100644
  
    @override
    String get remoteErrVersionIncompatible => '主机上的 DSH 或远程插件需要更新';
-@@ -16772,7 +17374,7 @@ class L10nZh extends L10n {
+@@ -16772,7 +17442,7 @@ class L10nZh extends L10n {
    String get remotePairNeedsDeepSeek => '先登录 DeepSeek 账号';
  
    @override
@@ -112033,7 +112856,7 @@ index c66b20de..eaf22440 100644
  
    @override
    String get remotePairScanHint => '对准电脑上 Remote 插件显示的配对二维码';
-@@ -16866,7 +17468,7 @@ class L10nZh extends L10n {
+@@ -16866,7 +17536,7 @@ class L10nZh extends L10n {
  
    @override
    String remotePairOtherServerBody(String server) {
@@ -112042,7 +112865,7 @@ index c66b20de..eaf22440 100644
    }
  
    @override
-@@ -16876,7 +17478,7 @@ class L10nZh extends L10n {
+@@ -16876,7 +17546,7 @@ class L10nZh extends L10n {
    String get remotePairScanAgain => '重新扫码';
  
    @override
@@ -112051,7 +112874,7 @@ index c66b20de..eaf22440 100644
  
    @override
    String get remotePairErrOtherServer => '这个二维码来自另一个 Remote 服务器';
-@@ -16971,7 +17573,7 @@ class L10nZh extends L10n {
+@@ -16971,7 +17641,7 @@ class L10nZh extends L10n {
    String get riskPetOverlayTitle => '显示在其他应用上层？';
  
    @override
@@ -112060,7 +112883,7 @@ index c66b20de..eaf22440 100644
  
    @override
    String get riskPetOverlayAction => '去设置';
-@@ -16987,19 +17589,19 @@ class L10nZh extends L10n {
+@@ -16987,19 +17657,19 @@ class L10nZh extends L10n {
  
    @override
    String askAiAboutApp(String question) {
@@ -112084,7 +112907,7 @@ index c66b20de..eaf22440 100644
  
    @override
    String get askAiQuestionPhoneControl => '手机操控是怎么工作的？有什么风险？';
-@@ -18389,7 +18991,7 @@ class L10nZh extends L10n {
+@@ -18389,7 +19059,7 @@ class L10nZh extends L10n {
  
    @override
    String shellSkillInstallPrompt(String skill) {
@@ -112093,7 +112916,7 @@ index c66b20de..eaf22440 100644
    }
  
    @override
-@@ -18775,6 +19377,9 @@ class L10nZh extends L10n {
+@@ -18775,6 +19445,9 @@ class L10nZh extends L10n {
    @override
    String get speechCallSettings => '通话设置';
  
@@ -112103,7 +112926,7 @@ index c66b20de..eaf22440 100644
    @override
    String get speechCallPause => '停顿多久算说完';
  
-@@ -18838,17 +19443,71 @@ class L10nZh extends L10n {
+@@ -18838,17 +19511,71 @@ class L10nZh extends L10n {
    @override
    String get speechCallVisualGlass => '光球';
  
@@ -112178,7 +113001,7 @@ index c66b20de..eaf22440 100644
      );
      return '$_temp0';
    }
-@@ -18869,7 +19528,7 @@ class L10nZh extends L10n {
+@@ -18869,7 +19596,7 @@ class L10nZh extends L10n {
    String get starPromptLater => '下次再说';
  
    @override
@@ -112187,7 +113010,7 @@ index c66b20de..eaf22440 100644
  
    @override
    String get hubStartPage => '起始页';
-@@ -18898,7 +19557,7 @@ class L10nZh extends L10n {
+@@ -18898,7 +19625,7 @@ class L10nZh extends L10n {
    String get phoneStartupPortNotReady => '已收到启动标记，但本机服务端口尚未就绪，请查看日志';
  
    @override
@@ -112196,7 +113019,7 @@ index c66b20de..eaf22440 100644
  
    @override
    String get stateStoragePermission => '没有存储权限，存不进「下载」';
-@@ -20159,7 +20818,7 @@ class L10nZh extends L10n {
+@@ -20159,7 +20886,7 @@ class L10nZh extends L10n {
    String get systemActionsWaitingEngine => '已开启，等本机引擎启动';
  
    @override
@@ -112205,7 +113028,7 @@ index c66b20de..eaf22440 100644
  
    @override
    String get systemActionsConnecting => '正在连接';
-@@ -20180,10 +20839,10 @@ class L10nZh extends L10n {
+@@ -20180,10 +20907,10 @@ class L10nZh extends L10n {
    String get systemActionsRemoteHint => '系统操作只在本机引擎的对话里有效';
  
    @override
@@ -112218,7 +113041,7 @@ index c66b20de..eaf22440 100644
  
    @override
    String get systemActionsCanTitle => '能做的';
-@@ -20285,7 +20944,7 @@ class L10nZh extends L10n {
+@@ -20285,7 +21012,7 @@ class L10nZh extends L10n {
    String get systemActionsDisclosureWhenTitle => '什么时候做';
  
    @override
@@ -112227,7 +113050,7 @@ index c66b20de..eaf22440 100644
  
    @override
    String get systemActionsDisclosureWhoTitle => '发给谁';
-@@ -20309,7 +20968,7 @@ class L10nZh extends L10n {
+@@ -20309,7 +21036,7 @@ class L10nZh extends L10n {
    String get systemActionsHandoffTitle => '轮到你来操作';
  
    @override
@@ -112236,7 +113059,7 @@ index c66b20de..eaf22440 100644
  
    @override
    String get systemActionsHandoffFailed => '这次没算上，提示如果还在可以再点一次';
-@@ -20336,7 +20995,7 @@ class L10nZh extends L10n {
+@@ -20336,7 +21063,7 @@ class L10nZh extends L10n {
    String get systemActionsResultUnsupported => '鸿蒙版不支持这个动作，没有执行。';
  
    @override
@@ -112245,7 +113068,7 @@ index c66b20de..eaf22440 100644
  
    @override
    String get systemActionsResultUnavailable => '系统操作没开或暂时连不上，没有执行。到「设置 → 系统操作」看看。';
-@@ -21440,7 +22099,7 @@ class L10nZh extends L10n {
+@@ -21440,7 +22167,7 @@ class L10nZh extends L10n {
    }
  
    @override
@@ -112254,7 +113077,7 @@ index c66b20de..eaf22440 100644
  
    @override
    String get tavernStorybookContents => '目录';
-@@ -24200,7 +24859,7 @@ class L10nZh extends L10n {
+@@ -24200,7 +24927,7 @@ class L10nZh extends L10n {
    String get updateSettingsOpenFailed => '没能打开系统设置';
  
    @override
@@ -112263,7 +113086,7 @@ index c66b20de..eaf22440 100644
  
    @override
    String get updateInstallCancelled => '已取消安装';
-@@ -24218,7 +24877,7 @@ class L10nZh extends L10n {
+@@ -24218,7 +24945,7 @@ class L10nZh extends L10n {
    String get updateSignatureMismatch => '签名不一致，不能直接覆盖';
  
    @override
@@ -112272,7 +113095,7 @@ index c66b20de..eaf22440 100644
  
    @override
    String get updateWrongPackage => '不是 DSH 的安装包';
-@@ -24281,7 +24940,7 @@ class L10nZh extends L10n {
+@@ -24281,7 +25008,7 @@ class L10nZh extends L10n {
    String get updateNoReleaseNotes => '这个版本没有写更新说明。';
  
    @override
@@ -112281,7 +113104,7 @@ index c66b20de..eaf22440 100644
  
    @override
    String get updateNoCompatiblePackage => '没有适合本机的安装包';
-@@ -24316,7 +24975,7 @@ class L10nZh extends L10n {
+@@ -24316,7 +25043,7 @@ class L10nZh extends L10n {
    String get updateReadyToInstall => '校验通过，可以安装了。';
  
    @override
@@ -112290,7 +113113,7 @@ index c66b20de..eaf22440 100644
  
    @override
    String get updateAllowInstallMessage => '在系统设置里打开「安装未知应用」，回来后自动继续。';
-@@ -24389,7 +25048,7 @@ class L10nZh extends L10n {
+@@ -24389,7 +25116,7 @@ class L10nZh extends L10n {
    String get usageStatsTitle => '发送匿名使用统计';
  
    @override
@@ -112299,7 +113122,7 @@ index c66b20de..eaf22440 100644
  
    @override
    String get usageStatsFooter =>
-@@ -24399,7 +25058,7 @@ class L10nZh extends L10n {
+@@ -24399,7 +25126,7 @@ class L10nZh extends L10n {
    String get usageNoticeBody => '不含对话和个人信息，可随时关闭';
  
    @override
@@ -112308,7 +113131,7 @@ index c66b20de..eaf22440 100644
  
    @override
    String get usageUpgradeLearn => '了解';
-@@ -25081,7 +25740,7 @@ class L10nZh extends L10n {
+@@ -25081,7 +25808,7 @@ class L10nZh extends L10n {
    String get viewTipKeyboard => '接了键盘：Ctrl+Enter 发送，连按两次 Esc 停止';
  
    @override
@@ -112317,7 +113140,7 @@ index c66b20de..eaf22440 100644
  
    @override
    String get viewTipShareSelect => '分享对话时长按再滑动，可以一次选中多条消息';
-@@ -25318,7 +25977,7 @@ class L10nZh extends L10n {
+@@ -25318,7 +26045,7 @@ class L10nZh extends L10n {
  
    @override
    String viewContinueHeader(String value) {
@@ -112326,7 +113149,7 @@ index c66b20de..eaf22440 100644
    }
  
    @override
-@@ -25372,7 +26031,7 @@ class L10nZh extends L10n {
+@@ -25372,7 +26099,7 @@ class L10nZh extends L10n {
  
    @override
    String viewShareLinkText(String first, String second) {
@@ -112335,7 +113158,7 @@ index c66b20de..eaf22440 100644
    }
  
    @override
-@@ -25389,7 +26048,7 @@ class L10nZh extends L10n {
+@@ -25389,7 +26116,7 @@ class L10nZh extends L10n {
    }
  
    @override
@@ -112344,7 +113167,7 @@ index c66b20de..eaf22440 100644
  
    @override
    String get viewShareWebHint => '任何浏览器都能打开，不用联网';
-@@ -26148,6 +26807,9 @@ class L10nZh extends L10n {
+@@ -26148,6 +26875,9 @@ class L10nZh extends L10n {
    @override
    String get wallpaperDim => '压暗';
  
@@ -112354,7 +113177,7 @@ index c66b20de..eaf22440 100644
    @override
    String get wallpaperReplace => '更换图片';
  
-@@ -26414,7 +27076,7 @@ class L10nZh extends L10n {
+@@ -26414,7 +27144,7 @@ class L10nZh extends L10n {
  
    @override
    String workshopMinApp(String version) {
@@ -113097,10 +113920,102 @@ index 0f54347f..a3a3b188 100644
    "phoneKeepWaiting": "等通道可用后再连",
    "phoneKeepWaitingService": "等所选服务运行后再连",
 diff --git a/app/lib/l10n/parts/phone_skill_en.arb b/app/lib/l10n/parts/phone_skill_en.arb
-index f446e849..32df706f 100644
+index f446e849..491b431b 100644
 --- a/app/lib/l10n/parts/phone_skill_en.arb
 +++ b/app/lib/l10n/parts/phone_skill_en.arb
-@@ -46,5 +46,20 @@
+@@ -2,6 +2,91 @@
+   "@@locale": "en",
+   "phoneSkillSectionTitle": "Completed tasks and skills",
+   "phoneSkillAskAfterSuccess": "Ask to save a skill after a successful task",
++  "skillTraceTitle": "Trajectory replay",
++  "skillTraceNote": "Action traces captured when a skill is saved. View every step, edit coordinates, delete steps or the whole trace, then save; the AI replays this data directly on requests like \"same as last time\" and picks up edits immediately.",
++  "skillTraceLoading": "Loading…",
++  "skillTraceEmpty": "No traces yet. Save a skill that used coordinate taps/swipes and its trace shows up here.",
++  "skillTraceSteps": "{n} steps",
++  "@skillTraceSteps": {
++    "placeholders": {
++      "n": {
++        "type": "int"
++      }
++    }
++  },
++  "skillTraceGone": "That trace is gone",
++  "skillTraceDeleteTitle": "Delete this trace?",
++  "skillTraceDeleteBody": "The AI can no longer replay \"{name}\"; the skill itself stays and can still be followed step by step.",
++  "@skillTraceDeleteBody": {
++    "placeholders": {
++      "name": {
++        "type": "String"
++      }
++    }
++  },
++  "skillTraceDeleted": "Trace deleted",
++  "skillTraceSaveFailed": "Save failed, please retry",
++  "skillTraceDetailTitle": "Trace · {name}",
++  "@skillTraceDetailTitle": {
++    "placeholders": {
++      "name": {
++        "type": "String"
++      }
++    }
++  },
++  "skillTraceEditHint": "Replay runs exactly these actions in this order; save and the AI uses the new values next time.",
++  "skillTraceStepTap": "Tap ({xy}) on {screen}",
++  "@skillTraceStepTap": {
++    "placeholders": {
++      "screen": {
++        "type": "String"
++      },
++      "xy": {
++        "type": "String"
++      }
++    }
++  },
++  "skillTraceStepLong": "Long-press ({xy}) on {screen}",
++  "@skillTraceStepLong": {
++    "placeholders": {
++      "screen": {
++        "type": "String"
++      },
++      "xy": {
++        "type": "String"
++      }
++    }
++  },
++  "skillTraceStepSwipe": "Swipe ({from}) → ({to}) on {screen}, {ms}ms",
++  "@skillTraceStepSwipe": {
++    "placeholders": {
++      "screen": {
++        "type": "String"
++      },
++      "from": {
++        "type": "String"
++      },
++      "to": {
++        "type": "String"
++      },
++      "ms": {
++        "type": "String"
++      }
++    }
++  },
++  "skillTraceStepKey": "Press {key} on {screen}",
++  "@skillTraceStepKey": {
++    "placeholders": {
++      "screen": {
++        "type": "String"
++      },
++      "key": {
++        "type": "String"
++      }
++    }
++  },
++  "skillTraceScreenMain": "main screen",
++  "skillTraceScreenVirtual": "virtual screen",
+   "phoneSkillAskAfterSuccessHint": "Off by default. A newly completed task asks once while this page is visible. You can also choose a task manually.",
+   "phoneSkillTask": "Task {taskId} · {steps} steps",
+   "@phoneSkillTask": {
+@@ -46,5 +131,20 @@
    "phoneSkillSensitive": "The edit contains sensitive content. Remove it before updating the preview.",
    "phoneSkillInvalid": "The edit or step order exceeds the limits. Shorten the text and keep at least one step.",
    "phoneSkillWriteFailed": "The file could not be written. Check the local runtime and storage; edit and update the preview before confirming another save.",
@@ -113123,10 +114038,102 @@ index f446e849..32df706f 100644
 +  "phoneSkillSaveFailed": "Save failed. Try again."
  }
 diff --git a/app/lib/l10n/parts/phone_skill_zh.arb b/app/lib/l10n/parts/phone_skill_zh.arb
-index 40aa7258..9d400d53 100644
+index 40aa7258..ea6c9bf6 100644
 --- a/app/lib/l10n/parts/phone_skill_zh.arb
 +++ b/app/lib/l10n/parts/phone_skill_zh.arb
-@@ -46,5 +46,20 @@
+@@ -2,6 +2,91 @@
+   "@@locale": "zh",
+   "phoneSkillSectionTitle": "成功任务与技能",
+   "phoneSkillAskAfterSuccess": "任务成功后询问是否存成技能",
++  "skillTraceTitle": "轨迹复现",
++  "skillTraceNote": "保存技能时自动生成的动作轨迹。这里能看每一步、改坐标、删步骤、删整条轨迹并保存；AI 收到「跟上次一样」时直接按这里的轨迹回放，改完立即生效。",
++  "skillTraceLoading": "读取中…",
++  "skillTraceEmpty": "还没有轨迹。保存一个含坐标点按/滑动的技能后，轨迹会出现在这里。",
++  "skillTraceSteps": "{n} 步",
++  "@skillTraceSteps": {
++    "placeholders": {
++      "n": {
++        "type": "int"
++      }
++    }
++  },
++  "skillTraceGone": "这条轨迹已经不在了",
++  "skillTraceDeleteTitle": "删除这条轨迹？",
++  "skillTraceDeleteBody": "删除后 AI 不能再按轨迹回放「{name}」；技能本身保留，仍可按正文步骤执行。",
++  "@skillTraceDeleteBody": {
++    "placeholders": {
++      "name": {
++        "type": "String"
++      }
++    }
++  },
++  "skillTraceDeleted": "轨迹已删除",
++  "skillTraceSaveFailed": "保存失败，请重试",
++  "skillTraceDetailTitle": "轨迹 · {name}",
++  "@skillTraceDetailTitle": {
++    "placeholders": {
++      "name": {
++        "type": "String"
++      }
++    }
++  },
++  "skillTraceEditHint": "回放只执行这里的动作和顺序；改完保存，AI 下次回放立即使用新值。",
++  "skillTraceStepTap": "在{screen}点按 ({xy})",
++  "@skillTraceStepTap": {
++    "placeholders": {
++      "screen": {
++        "type": "String"
++      },
++      "xy": {
++        "type": "String"
++      }
++    }
++  },
++  "skillTraceStepLong": "在{screen}长按 ({xy})",
++  "@skillTraceStepLong": {
++    "placeholders": {
++      "screen": {
++        "type": "String"
++      },
++      "xy": {
++        "type": "String"
++      }
++    }
++  },
++  "skillTraceStepSwipe": "在{screen}从 ({from}) 滑到 ({to})，用时 {ms}ms",
++  "@skillTraceStepSwipe": {
++    "placeholders": {
++      "screen": {
++        "type": "String"
++      },
++      "from": {
++        "type": "String"
++      },
++      "to": {
++        "type": "String"
++      },
++      "ms": {
++        "type": "String"
++      }
++    }
++  },
++  "skillTraceStepKey": "在{screen}按 {key} 键",
++  "@skillTraceStepKey": {
++    "placeholders": {
++      "screen": {
++        "type": "String"
++      },
++      "key": {
++        "type": "String"
++      }
++    }
++  },
++  "skillTraceScreenMain": "主屏",
++  "skillTraceScreenVirtual": "虚拟屏",
+   "phoneSkillAskAfterSuccessHint": "默认关闭。此页可见时，新完成的任务会询问一次；也可随时手动选择。",
+   "phoneSkillTask": "任务 {taskId} · {steps} 步",
+   "@phoneSkillTask": {
+@@ -46,5 +131,20 @@
    "phoneSkillSensitive": "编辑中包含敏感内容，请移除后再更新预览。",
    "phoneSkillInvalid": "编辑内容或步骤顺序不符合限制。请减少文字，至少保留一个步骤。",
    "phoneSkillWriteFailed": "未能写入。请核对本机运行环境和存储；修改并更新预览后才能再次确认保存。",
@@ -114786,7 +115793,7 @@ index 00000000..403e6231
 +  }
 +}
 diff --git a/app/lib/phone/phone_channel.dart b/app/lib/phone/phone_channel.dart
-index 61789e5d..814f7abc 100644
+index 61789e5d..062b79fb 100644
 --- a/app/lib/phone/phone_channel.dart
 +++ b/app/lib/phone/phone_channel.dart
 @@ -8,6 +8,8 @@ import 'dart:async';
@@ -114958,7 +115965,7 @@ index 61789e5d..814f7abc 100644
  
    final MethodChannel _methods;
    final EventChannel _events;
-@@ -1355,6 +1423,84 @@ class PhoneChannel {
+@@ -1355,8 +1423,115 @@ class PhoneChannel {
      return controller.stream.map(PhonePreviewFrame.parse);
    }
  
@@ -115042,8 +116049,39 @@ index 61789e5d..814f7abc 100644
 +
    Future<bool> setSkillSavePrompt(bool enabled) => _bool('setSkillSavePrompt', {'enabled': enabled});
  
++  Future<bool> setSkillReplay(bool enabled) => _bool('setSkillReplay', {'enabled': enabled});
++
++  /// 轨迹复现台账：全部轨迹（name + steps 条数）。
++  Future<List<Map<String, Object?>>> skillTraces() => _maps('skillTraces');
++
++  /// 一条轨迹的全部步骤（可编辑结构：a/s/x/y/x2/y2/d/k）。
++  Future<List<Map<String, Object?>>> skillTrace(String name) =>
++      _maps('skillTrace', <String, Object?>{'name': name});
++
++  Future<List<Map<String, Object?>>> _maps(String method, [Object? args]) async {
++    try {
++      final value = await _methods.invokeMethod<Object?>(method, args);
++      return [
++        for (final e in (value as List? ?? const []))
++          if (e is Map) e.cast<String, Object?>(),
++      ];
++    } on MissingPluginException {
++      return const [];
++    } on PlatformException {
++      return const [];
++    }
++  }
++
++  Future<bool> saveSkillTrace(String name, List<Map<String, Object?>> steps) =>
++      _bool('saveSkillTrace', {'name': name, 'steps': steps});
++
++  Future<bool> removeSkillTrace(String name) =>
++      _bool('removeSkillTrace', {'name': name});
++
    Future<PhoneSkillReply> openSkillDraft(PhoneSkillCandidate candidate, {required bool confirmed}) =>
-@@ -1391,6 +1537,87 @@ class PhoneChannel {
+       _skillReply('skillDraft', {'action': 'open', 'taskId': candidate.taskId,
+         'generation': candidate.generation, 'confirmed': confirmed});
+@@ -1391,6 +1566,87 @@ class PhoneChannel {
      }
    }
  
@@ -115132,7 +116170,7 @@ index 61789e5d..814f7abc 100644
      required String sessionId, required PhoneSkillReplayApp app}) async {
      try {
 diff --git a/app/lib/phone/phone_skill.dart b/app/lib/phone/phone_skill.dart
-index f7b0da28..2181623c 100644
+index f7b0da28..fcb9d2fd 100644
 --- a/app/lib/phone/phone_skill.dart
 +++ b/app/lib/phone/phone_skill.dart
 @@ -3,6 +3,34 @@ import 'dart:convert';
@@ -115170,7 +116208,30 @@ index f7b0da28..2181623c 100644
  /// Completed native trace candidate; the person still has to confirm the goal succeeded.
  class PhoneSkillCandidate {
    const PhoneSkillCandidate({required this.taskId, required this.generation, required this.steps});
-@@ -49,7 +77,7 @@ class PhoneSkillStatus {
+@@ -19,9 +47,13 @@ class PhoneSkillCandidate {
+ }
+ 
+ class PhoneSkillStatus {
+-  const PhoneSkillStatus({this.available = false, this.askAfterSuccess = false, this.candidates = const [], this.saveResults = const []});
++  const PhoneSkillStatus({this.available = false, this.askAfterSuccess = false, this.replayEnabled = true,
++      this.candidates = const [], this.saveResults = const []});
+   final bool available;
+   final bool askAfterSuccess;
++
++  /// 轨迹复现：保存技能时连带存轨迹，AI 收到「跟上次一样」可一键回放。
++  final bool replayEnabled;
+   final List<PhoneSkillCandidate> candidates;
+   final List<PhoneSkillSaveResult> saveResults;
+ 
+@@ -36,6 +68,7 @@ class PhoneSkillStatus {
+       ]),
+       available: true,
+       askAfterSuccess: raw['askAfterSuccess'] == true,
++      replayEnabled: raw['replayEnabled'] != false,
+       candidates: List.unmodifiable([
+         if (values is List)
+           for (final value in values.take(8))
+@@ -49,7 +82,7 @@ class PhoneSkillStatus {
  class PhoneSkillDraftView {
    const PhoneSkillDraftView({required this.draftId, required this.taskId, required this.generation,
      required this.revision, required this.skillName, required this.markdown, required this.stepOrder,
@@ -115179,7 +116240,7 @@ index f7b0da28..2181623c 100644
    final String draftId;
    final int taskId;
    final int generation;
-@@ -58,6 +86,9 @@ class PhoneSkillDraftView {
+@@ -58,6 +91,9 @@ class PhoneSkillDraftView {
    final String markdown;
    final List<int> stepOrder;
    final List<String> parameterizedFields;
@@ -115189,7 +116250,7 @@ index f7b0da28..2181623c 100644
    final String? phase;
    final String? bundleRevision;
  
-@@ -67,6 +98,7 @@ class PhoneSkillDraftView {
+@@ -67,6 +103,7 @@ class PhoneSkillDraftView {
      final name = raw['skillName'], markdown = raw['markdown'], order = raw['stepOrder'], fields = raw['parameterizedFields'];
      final phase = raw['phase'];
      final bundle = raw['bundleRevision'];
@@ -115197,7 +116258,7 @@ index f7b0da28..2181623c 100644
      if (raw.containsKey('bundleRevision') && (bundle is! String || !_draftId.hasMatch(bundle))) return null;
      if (id is! String || !_draftId.hasMatch(id) || task is! int || task <= 0 ||
          generation is! int || generation <= 0 || revision is! int || revision <= 0 ||
-@@ -78,9 +110,12 @@ class PhoneSkillDraftView {
+@@ -78,9 +115,12 @@ class PhoneSkillDraftView {
          phase != null && !const {'staging', 'committing', 'finished', 'cancelled'}.contains(phase)) {
        return null;
      }
@@ -116827,7 +117888,7 @@ index 00000000..3565cb0c
 +final cloudDialProvider =
 +    NotifierProvider<CloudDialController, CloudDialSettings>(CloudDialController.new);
 diff --git a/app/lib/state/phone_state.dart b/app/lib/state/phone_state.dart
-index a99b77b5..49d2595f 100644
+index a99b77b5..5d3e04c4 100644
 --- a/app/lib/state/phone_state.dart
 +++ b/app/lib/state/phone_state.dart
 @@ -4,6 +4,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -116890,6 +117951,15 @@ index a99b77b5..49d2595f 100644
    Future<void> refreshPolicies() async {
      final policies = await _channel.getPolicies();
      if (!ref.mounted) return;
+@@ -460,6 +494,8 @@ class PhoneController extends Notifier<PhoneState> {
+   }
+ 
+   Future<bool> setSkillSavePrompt(bool enabled) => _thenRefresh(_channel.setSkillSavePrompt(enabled));
++
++  Future<bool> setSkillReplay(bool enabled) => _thenRefresh(_channel.setSkillReplay(enabled));
+ }
+ 
+ final phoneProvider = NotifierProvider<PhoneController, PhoneState>(PhoneController.new);
 diff --git a/app/lib/state/update_state.dart b/app/lib/state/update_state.dart
 index c089d192..5f01b451 100644
 --- a/app/lib/state/update_state.dart
@@ -119501,7 +120571,7 @@ index 00000000..98941257
 +  }
 +}
 diff --git a/app/lib/ui/phone/phone_control_screen.dart b/app/lib/ui/phone/phone_control_screen.dart
-index fc641e25..c399135a 100644
+index fc641e25..afe03358 100644
 --- a/app/lib/ui/phone/phone_control_screen.dart
 +++ b/app/lib/ui/phone/phone_control_screen.dart
 @@ -16,6 +16,7 @@ import '../../state/phone_overlay_prefs.dart';
@@ -119512,7 +120582,7 @@ index fc641e25..c399135a 100644
  import '../common/app_dialog.dart';
  import '../common/ask_ai.dart';
  import '../common/brief_notice.dart';
-@@ -38,10 +39,14 @@ import 'app_rules_page.dart';
+@@ -38,10 +39,15 @@ import 'app_rules_page.dart';
  import 'dnd_mode_page.dart';
  import 'ios_pet_pip_section.dart';
  import 'ios_phone_link_section.dart';
@@ -119523,11 +120593,12 @@ index fc641e25..c399135a 100644
  import 'phone_unlock_page.dart';
  import 'phone_skill_section.dart';
 +import 'phone_skill_manage.dart';
++import 'skill_trace_page.dart';
 +import 'phone_tool_desc_page.dart';
  import 'phone_self_check_panel.dart';
  import 'phone_widgets.dart';
  import 'restricted_settings_guide.dart';
-@@ -568,6 +573,35 @@ class _PhoneControlScreenState extends ConsumerState<PhoneControlScreen> {
+@@ -568,6 +574,41 @@ class _PhoneControlScreenState extends ConsumerState<PhoneControlScreen> {
                  _localOcr(state),
                  if (status.skills.available) ...[gap, PhoneSkillSection(status: status.skills)],
                  gap,
@@ -119538,6 +120609,12 @@ index fc641e25..c399135a 100644
 +                      icon: AppIcons.skill,
 +                      title: l10n.phoneSkillManageTitle,
 +                      onTap: () => _push(const PhoneSkillManagePage()),
++                    ),
++                    ListPageRow(
++                      key: const ValueKey('phone-skill-trace-entry'),
++                      icon: AppIcons.phoneControl,
++                      title: l10n.skillTraceTitle,
++                      onTap: () => _push(const SkillTracePage()),
 +                    ),
 +                    ListPageRow(
 +                      key: const ValueKey('phone-tool-desc-entry'),
@@ -120745,6 +121822,278 @@ index 00000000..a7e2393a
 +      ],
 +    );
 +  }
++}
+diff --git a/app/lib/ui/phone/skill_trace_page.dart b/app/lib/ui/phone/skill_trace_page.dart
+new file mode 100644
+index 00000000..3284bc25
+--- /dev/null
++++ b/app/lib/ui/phone/skill_trace_page.dart
+@@ -0,0 +1,266 @@
++// 轨迹复现设置页：列出全部已保存的动作轨迹，可查看每一步、改坐标、删步骤、删整条轨迹并保存。
++// 与 AI 的 skill_replay 共用同一份数据（~/.dsh/skill-traces），保存后回放立即用新值。
++
++import 'dart:async';
++
++import 'package:flutter/material.dart';
++import 'package:flutter_riverpod/flutter_riverpod.dart';
++
++import '../../l10n/l10n.dart';
++import '../../phone/phone_channel.dart';
++import '../common/list_page_row.dart';
++import '../shell/page_frame.dart';
++import '../theme/app_icons.dart';
++
++class SkillTracePage extends ConsumerStatefulWidget {
++  const SkillTracePage({super.key});
++
++  @override
++  ConsumerState<SkillTracePage> createState() => _SkillTracePageState();
++}
++
++class _SkillTracePageState extends ConsumerState<SkillTracePage> {
++  final _channel = PhoneChannel();
++  List<Map<String, Object?>>? _traces;
++  bool _busy = false;
++
++  @override
++  void initState() {
++    super.initState();
++    unawaited(_load());
++  }
++
++  Future<void> _load() async {
++    final traces = await _channel.skillTraces();
++    if (!mounted) return;
++    setState(() => _traces = traces);
++  }
++
++  Future<void> _open(Map<String, Object?> trace) async {
++    if (_busy) return;
++    final name = trace['name'] as String? ?? '';
++    if (name.isEmpty) return;
++    setState(() => _busy = true);
++    final steps = await _channel.skillTrace(name);
++    if (!mounted) return;
++    setState(() => _busy = false);
++    if (steps.isEmpty) {
++      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(context.l10n.skillTraceGone)));
++      await _load();
++      return;
++    }
++    final changed = await showDialog<bool>(
++      context: context,
++      barrierDismissible: false,
++      builder: (_) => _TraceEditor(channel: _channel, name: name, steps: steps),
++    );
++    if (changed == true) await _load();
++  }
++
++  Future<void> _remove(Map<String, Object?> trace) async {
++    final name = trace['name'] as String? ?? '';
++    if (name.isEmpty) return;
++    final l10n = context.l10n;
++    final ok = await showDialog<bool>(
++      context: context,
++      builder: (context) => AlertDialog(
++        title: Text(l10n.skillTraceDeleteTitle),
++        content: Text(l10n.skillTraceDeleteBody(name)),
++        actions: [
++          TextButton(onPressed: () => Navigator.pop(context, false), child: Text(l10n.commonCancel)),
++          FilledButton(onPressed: () => Navigator.pop(context, true), child: Text(l10n.commonDelete)),
++        ],
++      ),
++    );
++    if (ok != true || !mounted) return;
++    final removed = await _channel.removeSkillTrace(name);
++    if (!mounted) return;
++    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
++      content: Text(removed ? l10n.skillTraceDeleted : l10n.skillTraceSaveFailed),
++    ));
++    await _load();
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final l10n = context.l10n;
++    final traces = _traces;
++    return AppPage.list(
++      title: l10n.skillTraceTitle,
++      children: [
++        ListPageCard(
++          children: [
++            ListPageRow(icon: AppIcons.info, title: l10n.skillTraceNote, chevron: false),
++          ],
++        ),
++        ListPageCard(
++          children: [
++            if (traces == null)
++              ListPageRow(icon: AppIcons.time, title: l10n.skillTraceLoading, chevron: false)
++            else if (traces.isEmpty)
++              ListPageRow(icon: AppIcons.bookmark, title: l10n.skillTraceEmpty, chevron: false)
++            else
++              for (final trace in traces)
++                ListPageRow(
++                  icon: AppIcons.phoneControl,
++                  title: '${trace['name'] ?? ''}',
++                  subtitle: l10n.skillTraceSteps((trace['steps'] as num?)?.toInt() ?? 0),
++                  trailing: IconButton(
++                    tooltip: l10n.commonDelete,
++                    icon: const Icon(AppIcons.delete),
++                    onPressed: _busy ? null : () => _remove(trace),
++                  ),
++                  onTap: () => _open(trace),
++                ),
++          ],
++        ),
++      ],
++    );
++  }
++}
++
++/// 一条轨迹的编辑器：每一步都能改坐标、调次序、删掉；保存写回原生，AI 回放立刻生效。
++class _TraceEditor extends StatefulWidget {
++  const _TraceEditor({required this.channel, required this.name, required this.steps});
++  final PhoneChannel channel;
++  final String name;
++  final List<Map<String, Object?>> steps;
++
++  @override
++  State<_TraceEditor> createState() => _TraceEditorState();
++}
++
++class _TraceEditorState extends State<_TraceEditor> {
++  late List<Map<String, Object?>> _steps;
++  bool _busy = false;
++  bool _dirty = false;
++
++  @override
++  void initState() {
++    super.initState();
++    _steps = [for (final s in widget.steps) Map<String, Object?>.from(s)];
++  }
++
++  Future<void> _save() async {
++    if (_busy) return;
++    setState(() => _busy = true);
++    final ok = await widget.channel.saveSkillTrace(widget.name, _steps);
++    if (!mounted) return;
++    setState(() => _busy = false);
++    if (!ok) {
++      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(context.l10n.skillTraceSaveFailed)));
++      return;
++    }
++    Navigator.pop(context, _dirty || true);
++  }
++
++  void _move(int index, int delta) {
++    final target = index + delta;
++    if (target < 0 || target >= _steps.length) return;
++    setState(() {
++      final item = _steps.removeAt(index);
++      _steps.insert(target, item);
++      _dirty = true;
++    });
++  }
++
++  void _delete(int index) {
++    if (_steps.length <= 1) return;
++    setState(() {
++      _steps.removeAt(index);
++      _dirty = true;
++    });
++  }
++
++  void _setNum(Map<String, Object?> step, String key, String value) {
++    final parsed = int.tryParse(value.trim());
++    if (parsed == null) return;
++    setState(() {
++      step[key] = parsed;
++      _dirty = true;
++    });
++  }
++
++  String _describe(L10n l10n, Map<String, Object?> step) {
++    final x = step['x'] ?? 0;
++    final y = step['y'] ?? 0;
++    final screen = step['s'] == 'B' ? l10n.skillTraceScreenVirtual : l10n.skillTraceScreenMain;
++    return switch (step['a']) {
++      'T' => l10n.skillTraceStepTap(screen, '$x,$y'),
++      'L' => l10n.skillTraceStepLong(screen, '$x,$y'),
++      'S' => l10n.skillTraceStepSwipe(screen, '$x,$y', '${step['x2'] ?? x},${step['y2'] ?? y}', '${step['d'] ?? 400}'),
++      'K' => l10n.skillTraceStepKey(screen, '${step['k'] ?? ''}'),
++      _ => '$step',
++    };
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final l10n = context.l10n;
++    return AlertDialog(
++      title: Text(l10n.skillTraceDetailTitle(widget.name)),
++      content: SizedBox(
++        width: 640,
++        child: SingleChildScrollView(
++          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
++            if (_busy) const LinearProgressIndicator(),
++            for (var i = 0; i < _steps.length; i++) ...[
++              Text(_describe(l10n, _steps[i]), style: Theme.of(context).textTheme.bodyMedium),
++              Row(children: [
++                if (_steps[i]['a'] != 'K') ...[
++                  _NumField(label: 'x', value: '${_steps[i]['x'] ?? 0}',
++                      onChanged: (v) => _setNum(_steps[i], 'x', v)),
++                  const SizedBox(width: 6),
++                  _NumField(label: 'y', value: '${_steps[i]['y'] ?? 0}',
++                      onChanged: (v) => _setNum(_steps[i], 'y', v)),
++                ],
++                if (_steps[i]['a'] == 'S') ...[
++                  const SizedBox(width: 6),
++                  _NumField(label: 'x2', value: '${_steps[i]['x2'] ?? 0}',
++                      onChanged: (v) => _setNum(_steps[i], 'x2', v)),
++                  const SizedBox(width: 6),
++                  _NumField(label: 'y2', value: '${_steps[i]['y2'] ?? 0}',
++                      onChanged: (v) => _setNum(_steps[i], 'y2', v)),
++                  const SizedBox(width: 6),
++                  _NumField(label: 'ms', value: '${_steps[i]['d'] ?? 400}',
++                      onChanged: (v) => _setNum(_steps[i], 'd', v)),
++                ],
++                const Spacer(),
++                IconButton(tooltip: l10n.phoneSkillMoveUp, icon: const Icon(AppIcons.collapse),
++                    onPressed: _busy || i == 0 ? null : () => _move(i, -1)),
++                IconButton(tooltip: l10n.phoneSkillMoveDown, icon: const Icon(AppIcons.expand),
++                    onPressed: _busy || i == _steps.length - 1 ? null : () => _move(i, 1)),
++                IconButton(tooltip: l10n.commonDelete, icon: const Icon(AppIcons.delete),
++                    onPressed: _busy || _steps.length <= 1 ? null : () => _delete(i)),
++              ]),
++              const Divider(),
++            ],
++            Text(l10n.skillTraceEditHint, style: Theme.of(context).textTheme.bodySmall),
++          ]),
++        ),
++      ),
++      actions: [
++        TextButton(onPressed: _busy ? null : () => Navigator.pop(context, false), child: Text(l10n.commonClose)),
++        FilledButton(onPressed: _busy ? null : _save, child: Text(l10n.commonSave)),
++      ],
++    );
++  }
++}
++
++class _NumField extends StatelessWidget {
++  const _NumField({required this.label, required this.value, required this.onChanged});
++  final String label;
++  final String value;
++  final ValueChanged<String> onChanged;
++
++  @override
++  Widget build(BuildContext context) => SizedBox(
++        width: 84,
++        child: TextField(
++          controller: TextEditingController(text: value),
++          keyboardType: TextInputType.number,
++          decoration: InputDecoration(labelText: label, isDense: true),
++          onChanged: onChanged,
++        ),
++      );
 +}
 diff --git a/app/lib/ui/phone/teach_page.dart b/app/lib/ui/phone/teach_page.dart
 new file mode 100644
