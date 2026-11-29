@@ -1,9 +1,9 @@
 From: dsh <dsh@local>
-Date: Sun, 29 Nov 2026 15:27:01 +0800
-Subject: [PATCH] AI电话+锁屏+教空空+设置页+解锁原因上报+主动来电开口
+Date: Sun, 29 Nov 2026 15:47:31 +0800
+Subject: [PATCH] AI电话+锁屏+教空空+设置页+解锁原因上报+主动来电持续说话+技能记忆AI接入
 
  tooling/build-wake-apk.sh                          |   68 +
- 445 files changed, 30669 insertions(+), 1428 deletions(-)
+ 445 files changed, 30875 insertions(+), 1436 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -384,7 +384,7 @@ index 1473ba24..6029d848 100644
      <!-- Required to query activities that can process text, see:
           https://developer.android.com/training/package-visibility and
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt
-index f7f94904..1ed3d68c 100644
+index f7f94904..412abe3e 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt
 @@ -8,6 +8,7 @@ import android.content.res.Configuration
@@ -501,7 +501,7 @@ index f7f94904..1ed3d68c 100644
                      )
                      result.success(null)
                  }
-@@ -213,7 +280,34 @@ class MainActivity : FlutterActivity() {
+@@ -213,7 +280,39 @@ class MainActivity : FlutterActivity() {
      /** Flutter produced a frame recently (see RefreshRateService): auto mode follows it. */
      private var framesActive = true
  
@@ -526,6 +526,11 @@ index f7f94904..1ed3d68c 100644
 +        // 主动陪伴的语音来电：把规则文案透传为通话开场招呼。
 +        incoming.getStringExtra(io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_TEXT)?.let { text ->
 +            incoming.putExtra(io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_TEXT, text)
++        }
++        // 机主沉默几秒后继续说话的间隔（设置里 3~60 秒），跟着一起透传。
++        val silence = incoming.getIntExtra(io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_SILENCE, 0)
++        if (silence > 0) {
++            incoming.putExtra(io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_SILENCE, silence)
 +        }
 +    }
 +
@@ -1089,10 +1094,10 @@ index 00000000..0a7a277b
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt
 new file mode 100644
-index 00000000..81df392c
+index 00000000..b1eb32d3
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt
-@@ -0,0 +1,319 @@
+@@ -0,0 +1,331 @@
 +package io.github.ccch1mneyyy.dsh_app.companion
 +
 +import android.app.AppOpsManager
@@ -1218,6 +1223,15 @@ index 00000000..81df392c
 +        return mapOf("ok" to true)
 +    }
 +
++    /** 主动来电里机主沉默几秒后 AI 继续说话（可调 3~60，默认 8）。 */
++    fun silenceSeconds(): Long = prefs.getLong(K_SILENCE, 8L).coerceIn(3, 60)
++
++    fun setSilenceSeconds(seconds: Long): Map<String, Any?> {
++        if (seconds !in 3..60) return mapOf("ok" to false, "reason" to "invalid")
++        prefs.edit().putLong(K_SILENCE, seconds).apply()
++        return mapOf("ok" to true)
++    }
++
 +    fun status(): Map<String, Any?> = mapOf(
 +        "rules" to rules().map(::ruleToJson),
 +        "usageAccess" to usageAccess(),
@@ -1225,6 +1239,7 @@ index 00000000..81df392c
 +        "idleHours" to idleHours(),
 +        "unrepliedCalls" to callTasks.values.filter { !it.active }.map { it.rule.text },
 +        "intervalMinutes" to intervalMinutes(),
++        "silenceSeconds" to silenceSeconds(),
 +    )
 +
 +    /** 系统「使用情况访问」是否已开（读手机使用时长需要）。 */
@@ -1338,6 +1353,7 @@ index 00000000..81df392c
 +            val intent = Intent(context, MainActivity::class.java)
 +                .setAction("io.github.ccch1mneyyy.kongkong.action.VOICE_CALL")
 +                .putExtra(io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_TEXT, rule.text)
++                .putExtra(io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_SILENCE, silenceSeconds().toInt())
 +                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 +            val pending = PendingIntent.getActivity(
 +                context, Random.nextInt(1000, 2000), intent,
@@ -1408,6 +1424,7 @@ index 00000000..81df392c
 +        const val WINDOW_MS = 3 * 60 * 60_000L
 +        const val K_RULES = "rules"
 +        const val K_INTERVAL = "interval_minutes"
++        const val K_SILENCE = "silence_seconds"
 +        val CONDITIONS = setOf("screenMinutes", "idleHours", "dailyAt", "free")
 +        val ACTIONS = setOf("popup", "notify", "voiceCall", "free")
 +    }
@@ -2388,7 +2405,7 @@ index 612f94d1..c965e71e 100644
  }
  
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
-index 2fc7cd59..f7435e78 100644
+index 2fc7cd59..68396e31 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
 @@ -159,7 +159,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
@@ -2540,7 +2557,7 @@ index 2fc7cd59..f7435e78 100644
              "a11yKeeper" to keeperStatus(),
              "task" to tasks.snapshot().toMap(),
              "taskInterruption" to taskJournal.status(),
-@@ -943,16 +972,304 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -943,16 +972,316 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
      override fun shownControls(): TaskControls? =
          displaySelection.controls { task, owner, reason -> stopOwner(task, owner, reason) }
  
@@ -2575,6 +2592,13 @@ index 2fc7cd59..f7435e78 100644
  
      override fun enabled(): Boolean = isEnabled()
  
++    override fun readSkills(name: String?, done: (List<String>) -> Unit) {
++        val runtime = RuntimeController.get(app)
++        val origin = runtime.capturePhoneSkillOrigin()
++        if (origin == null) { done(emptyList()); return }
++        runtime.readPhoneSkills(origin, name, done)
++    }
++
 +    override fun writeSkill(name: String, markdown: String, done: (String) -> Unit) {
 +        val runtime = RuntimeController.get(app)
 +        val origin = runtime.capturePhoneSkillOrigin()
@@ -2833,6 +2857,11 @@ index 2fc7cd59..f7435e78 100644
 +        }.getOrNull())
 +    }
 +
++    override fun setProactiveSilence(seconds: Int, done: (Map<String, Any?>) -> Unit) {
++        done(PhoneRegistry.proactive?.setSilenceSeconds(seconds.toLong())
++            ?: mapOf("ok" to false, "reason" to "unavailable"))
++    }
++
 +    override fun proactiveVoiceCall(text: String, done: (Boolean) -> Unit) {
 +        done(runCatching {
 +            val intent = android.content.Intent(app, io.github.ccch1mneyyy.dsh_app.MainActivity::class.java)
@@ -2847,7 +2876,7 @@ index 2fc7cd59..f7435e78 100644
      override fun isLocked(): Boolean {
          val km = app.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
          val power = app.getSystemService(Context.POWER_SERVICE) as PowerManager
-@@ -990,7 +1307,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -990,7 +1319,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
          if (screen != PhoneScreen.BACKGROUND) return null
          background.endTask(owner.taskId)
          // l10n:keep agent stop reason
@@ -2856,7 +2885,7 @@ index 2fc7cd59..f7435e78 100644
      }
  
      override fun a11yState(): A11yState = when {
-@@ -999,18 +1316,121 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -999,18 +1328,121 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
          else -> A11yState.DISABLED
      }
  
@@ -2980,7 +3009,7 @@ index 2fc7cd59..f7435e78 100644
  
      override fun notifyFix(kind: String) = notifyFixFor(tasks, kind)
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt
-index 6c701851..443fa7ae 100644
+index 6c701851..67984d44 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt
 @@ -1,9 +1,12 @@
@@ -2996,12 +3025,13 @@ index 6c701851..443fa7ae 100644
  import java.time.ZoneId
  import java.util.concurrent.atomic.AtomicReference
  
-@@ -13,8 +16,32 @@ enum class A11yState { CONNECTED, ENABLED_NOT_CONNECTED, DISABLED }
+@@ -13,8 +16,34 @@ enum class A11yState { CONNECTED, ENABLED_NOT_CONNECTED, DISABLED }
  interface PhoneEnv {
      /** The master switch. */
      fun enabled(): Boolean
 +    /** 主动陪伴：发起语音来电（开场白即文案）；done 收 true/false。 */
 +    fun proactiveVoiceCall(text: String, done: (Boolean) -> Unit) {}
++    fun setProactiveSilence(seconds: Int, done: (Map<String, Any?>) -> Unit) {}
 +
 +    /** 感官：日历/应用时长/通话记录（模型判断主动规则的依据）。 */
 +    fun readCalendar(days: Int, done: (String?) -> Unit) {}
@@ -3019,6 +3049,7 @@ index 6c701851..443fa7ae 100644
 +
 +    /** 技能写入（模型 skill 工具的后端）。done 收稳定原因码（Saved/IO/…）。 */
 +    fun writeSkill(name: String, markdown: String, done: (String) -> Unit) {}
++    fun readSkills(name: String?, done: (List<String>) -> Unit) {}
 +
 +    /** 记忆库（模型 memory 工具的后端）。done 收稳定原因码。 */
 +    fun writeMemory(id: String, markdown: String, done: (String) -> Unit) {}
@@ -3030,7 +3061,7 @@ index 6c701851..443fa7ae 100644
      fun gate(): UserGate?
      fun driver(screen: PhoneScreen): PhoneDriver?
      fun driver(screen: PhoneScreen, owner: PhoneTasks.Owner): PhoneDriver? = driver(screen)
-@@ -23,6 +50,20 @@ interface PhoneEnv {
+@@ -23,6 +52,20 @@ interface PhoneEnv {
      fun a11yState(): A11yState
      /** Why the background display can't be used, as a sentence for the model. */
      fun backgroundUnavailable(): String
@@ -3051,7 +3082,7 @@ index 6c701851..443fa7ae 100644
      fun system(): SystemApi
      fun androidShell(): PhoneShellExecutor? = null
      fun uiText(): PhoneUiText = PhoneUiText.DEFAULT
-@@ -55,7 +96,7 @@ class PhoneCore(
+@@ -55,7 +98,7 @@ class PhoneCore(
      },
  ) {
      private val ui: PhoneUiText get() = env.uiText()
@@ -3060,7 +3091,7 @@ index 6c701851..443fa7ae 100644
  
      // An abandoned body may overlap a later execution of the same Owner. Keep its display
      // serial with that body, not a mutable Core-wide field or a fresh lookup when say runs.
-@@ -64,12 +105,26 @@ class PhoneCore(
+@@ -64,12 +107,26 @@ class PhoneCore(
      /** The overlay's status line; 免确认 stays visible the whole time nothing is asked. */
      private fun say(owner: PhoneTasks.Owner, text: String) {
          if (!current(owner)) return
@@ -3088,7 +3119,7 @@ index 6c701851..443fa7ae 100644
  
      /**
       * The task's last hard refusal (密码框, 系统设置, 不碰名单), for the `handoff` that usually
-@@ -97,15 +152,30 @@ class PhoneCore(
+@@ -97,15 +154,30 @@ class PhoneCore(
          internal val replayOutcomes: PhoneSkillOutcomes? = null,
          internal val replayDriver: PhoneDriver? = null,
          private val replayApp: PhoneAppIdentity? = null,
@@ -3120,7 +3151,7 @@ index 6c701851..443fa7ae 100644
      }
  
      /** Only a first claimed native Selection reaches this path; public args never construct it. */
-@@ -119,28 +189,29 @@ class PhoneCore(
+@@ -119,28 +191,29 @@ class PhoneCore(
          val app = PhoneAppIdentity(selection.app.packageName, selection.app.uid)
          val originalDriver = if (screen == PhoneScreen.BACKGROUND) {
              env.existingReplayDriver(owner, app)?.takeIf { it.screen == PhoneScreen.BACKGROUND }
@@ -3154,7 +3185,7 @@ index 6c701851..443fa7ae 100644
          } else when (val result = driverFor(screen, owner)) {
              is Either.Left -> return stop(result.value)
              is Either.Right -> result.value
-@@ -255,7 +326,9 @@ class PhoneCore(
+@@ -255,7 +328,9 @@ class PhoneCore(
              // l10n:keep agent tool result
              return ToolOutput("没有这个手机工具：$name。可用：${PhoneToolCatalog.names.joinToString("、")}", isError = true)
          }
@@ -3165,7 +3196,7 @@ index 6c701851..443fa7ae 100644
              // l10n:keep agent tool result
              return ToolOutput("手机操控已在 DSH 设置里关闭。请用户在 设置 → 手机操控 里打开后重启引擎。", isError = true)
          }
-@@ -361,7 +434,7 @@ class PhoneCore(
+@@ -361,7 +436,7 @@ class PhoneCore(
              // MAIN already excludes other app holders. Resolve again after waiting for it,
              // keeping the originally selected package if its label or launcher has changed.
              val refreshMain = name == PhoneToolCatalog.INTENT ||
@@ -3174,7 +3205,7 @@ index 6c701851..443fa7ae 100644
              val call = if (prepared != null && !refreshMain) prepared else when (
                  val result = prepare(name, a, owner, prepared?.requestedApp)
              ) {
-@@ -383,6 +456,18 @@ class PhoneCore(
+@@ -383,6 +458,19 @@ class PhoneCore(
                  PhoneToolCatalog.TAP, PhoneToolCatalog.TYPE, PhoneToolCatalog.SCROLL, PhoneToolCatalog.TAP_XY -> act(name, a, scope, owner)
                  PhoneToolCatalog.KEY -> key(a, owner)
                  PhoneToolCatalog.HANDOFF -> handoff(a, scope, owner)
@@ -3183,6 +3214,7 @@ index 6c701851..443fa7ae 100644
 +                PhoneToolCatalog.MEMORY -> memoryCall(a, scope, owner)
 +                PhoneToolCatalog.SKILL -> skillCall(a, scope, owner)
 +                PhoneToolCatalog.VOICE_CALL -> voiceCallTool(a, scope, owner)
++                PhoneToolCatalog.SET_PROACTIVE_SILENCE -> setProactiveSilenceCall(a, owner)
 +                PhoneToolCatalog.CALENDAR_READ -> calendarReadCall(a, owner)
 +                PhoneToolCatalog.APP_USAGE -> appUsageCall(a, owner)
 +                PhoneToolCatalog.CALL_LOG -> callLogCall(a, owner)
@@ -3193,7 +3225,7 @@ index 6c701851..443fa7ae 100644
                  // l10n:keep agent tool result
                  else -> Out("没有这个手机工具：$name", error = true)
              }
-@@ -391,6 +476,187 @@ class PhoneCore(
+@@ -391,6 +479,213 @@ class PhoneCore(
          }
      }
  
@@ -3246,7 +3278,21 @@ index 6c701851..443fa7ae 100644
 +
 +    private fun skillCall(a: Args, scope: SerialWorker.Scope, owner: PhoneTasks.Owner): Out {
 +        if (!a.onlyKeys("action", "name", "markdown")) return Out("技能工具参数不对：只用 action/name/markdown。", error = true)
-+        if (a.str("action") != "save") return Out("技能工具 action 只支持 save。", error = true)
++        val action = a.str("action") ?: return Out("技能工具缺少 action。", error = true)
++        if (action == "read") {
++            val name = a.str("name")?.trim()?.takeIf { it.isNotEmpty() }
++            val gate = java.util.concurrent.CountDownLatch(1)
++            val result = AtomicReference<List<String>?>()
++            env.readSkills(name) { r -> result.set(r); gate.countDown() }
++            val waited = runCatching { gate.await(10, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault(false)
++            if (!waited) return Out("读取技能超时。", error = true)
++            val lines = result.get()
++            if (lines.isNullOrEmpty()) {
++                return Out(if (name == null) "本机还没有保存的技能。" else "没有这个技能或读不到：$name")
++            }
++            return Out(if (name == null) "本机已保存的技能（名字 | 摘要）：\n" + lines.joinToString("\n") else lines.joinToString("\n"))
++        }
++        if (action != "save") return Out("技能工具 action 只支持 save/read。", error = true)
 +        val name = a.str("name") ?: return Out("技能名（name）缺失。", error = true)
 +        val markdown = a.str("markdown") ?: return Out("技能正文（markdown）缺失。", error = true)
 +        if (!Regex("phone-task-[a-f0-9]{32}").matches(name)) {
@@ -3274,6 +3320,18 @@ index 6c701851..443fa7ae 100644
 +        val waited = runCatching { gate.await(10, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault(false)
 +        return if (waited && result.get() == true) Out("已给机主拨出语音来电。")
 +            else Out("语音来电没能拨出。", error = true)
++    }
++
++    private fun setProactiveSilenceCall(a: Args, owner: PhoneTasks.Owner): Out {
++        if (!a.onlyKeys("seconds")) return Out("参数不对：只用 seconds。", error = true)
++        val seconds = a.str("seconds")?.toIntOrNull() ?: -1
++        if (seconds !in 3..60) return Out("秒数要在 3~60 之间。", error = true)
++        val gate = java.util.concurrent.CountDownLatch(1)
++        val result = AtomicReference<Map<String, Any?>>()
++        env.setProactiveSilence(seconds) { r -> result.set(r); gate.countDown() }
++        val waited = runCatching { gate.await(10, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault(false)
++        return if (waited && result.get()?.get("ok") == true) Out("已设定：机主沉默 $seconds 秒后继续说话。")
++            else Out("设定失败。", error = true)
 +    }
 +
 +    private fun senseCall(days: Int = 0, hours: Int = 3, pkg: String? = null, limit: Int = 5,
@@ -3381,7 +3439,7 @@ index 6c701851..443fa7ae 100644
      private fun current(owner: PhoneTasks.Owner): Boolean =
          tasks.isCurrent(owner) && !Thread.currentThread().isInterrupted
  
-@@ -400,7 +666,7 @@ class PhoneCore(
+@@ -400,7 +695,7 @@ class PhoneCore(
          // Arbitrary system effects cannot become an implicitly verified UI replay route.
          skillTrace.markIncomplete(owner, PhoneTaskTrace.Gap.UNCERTAIN_RESULT)
          val result = PhoneAndroidShell.run(request, owner, tasks, scope, env.androidShell(),
@@ -3390,7 +3448,7 @@ index 6c701851..443fa7ae 100644
          val successfulExit = when (val code = result["exitCode"]) {
              is Int -> code == 0
              is Long -> code == 0L
-@@ -457,18 +723,15 @@ class PhoneCore(
+@@ -457,18 +752,15 @@ class PhoneCore(
              PhoneToolCatalog.ANDROID_SHELL -> {
                  if (PhoneAndroidShell.parse(a) == null) return Either.Left(Out(
                      Json.write(PhoneAndroidShell.failure("invalidArguments")), error = true))
@@ -3410,7 +3468,7 @@ index 6c701851..443fa7ae 100644
                      UrlPolicy.check(url)?.let {
                          return Either.Left(Out(it, error = true, summary = ui.get("phone_log_open_url", "打开链接"), decision = "refused:url")) // l10n:keep test default
                      }
-@@ -496,7 +759,6 @@ class PhoneCore(
+@@ -496,7 +788,6 @@ class PhoneCore(
                      is Either.Right -> parsed.value
                  }
                  val kind = a.str("kind") ?: ""
@@ -3418,7 +3476,7 @@ index 6c701851..443fa7ae 100644
                  val appQuery = when (spec) {
                      is IntentSpec.Share -> spec.app
                      is IntentSpec.Settings -> spec.app
-@@ -516,15 +778,23 @@ class PhoneCore(
+@@ -516,15 +807,23 @@ class PhoneCore(
              }
          }
          if (!current(owner)) return Either.Left(stoppedOut(name))
@@ -3445,7 +3503,7 @@ index 6c701851..443fa7ae 100644
          val plan = checkNotNull(call.launch)
          if (url != null) {
              val summary = ui.get("phone_log_open_url_scheme", "打开链接 %1\$s:", url.substringBefore(':')) // l10n:keep test default
-@@ -543,12 +813,15 @@ class PhoneCore(
+@@ -543,63 +842,340 @@ class PhoneCore(
          // An explicit package is still subject to app rules even when its handler UID is unknown.
          val app = (plan.target as? SystemTarget.Known)?.app
              ?: checkNotNull(call.requestedApp)
@@ -3459,9 +3517,10 @@ index 6c701851..443fa7ae 100644
              val summary = ui.get("phone_log_open_app", "打开 %1\$s", app.packageName) // l10n:keep test default
 +            mainOpenProbe("grant", app.packageName, owner)
              confirmSystem(plan, scope, owner, summary)?.let { return it }
-             val ticket = skillTrace.beginOpen(owner, PhoneScreen.MAIN)
+-            val ticket = skillTrace.beginOpen(owner, PhoneScreen.MAIN)
++            val ticket = skillTrace.beginOpen(owner, PhoneScreen.MAIN, app.label)
              val result = try {
-@@ -556,50 +829,324 @@ class PhoneCore(
+                 launchSystem(plan, owner, call.requestedApp).also {
                      skillTrace.finish(ticket, it.ok, false, false)
                  }
              } catch (e: Throwable) { skillTrace.fail(ticket); throw e }
@@ -3514,9 +3573,10 @@ index 6c701851..443fa7ae 100644
 +                summary = ui.get("phone_log_open_background", "虚拟屏打开 %1\$s", app.packageName), decision = "refused:${it.rule}") // l10n:keep test default
          }
          val openRefusal = AtomicReference<SafetyGate.Verdict.Refuse?>(null)
-         val ticket = skillTrace.beginOpen(owner, PhoneScreen.BACKGROUND)
+-        val ticket = skillTrace.beginOpen(owner, PhoneScreen.BACKGROUND)
 -        val res = traceResult(ticket) {
 -            driver.open(app.identity) {
++        val ticket = skillTrace.beginOpen(owner, PhoneScreen.BACKGROUND, app.label)
 +        // 首次打开虚拟屏时服务常常还没就绪：launch 返回 deviceUnavailable
 +        // （日志 20:15:24：第一次 ok=false，1 秒后重试就成功了）。
 +        // 这种瞬时失败自动重试两轮，别把"服务刚起来"当成真正的错误抛给模型。
@@ -3797,7 +3857,7 @@ index 6c701851..443fa7ae 100644
      }
  
      /** The handler is a dispatch fact. Only the following read describes the actual foreground UI. */
-@@ -690,7 +1237,6 @@ class PhoneCore(
+@@ -690,7 +1266,6 @@ class PhoneCore(
      private fun intent(call: PreparedCall, scope: SerialWorker.Scope, owner: PhoneTasks.Owner): Out {
          if (!current(owner)) return stoppedOut("intent")
          val kind = call.args.str("kind") ?: ""
@@ -3805,7 +3865,7 @@ index 6c701851..443fa7ae 100644
          val subject = call.requestedApp.takeIf { kind == "share" }
          subject?.let { subject ->
              safety.checkOpen(subject.packageName, subject.label)?.let {
-@@ -728,7 +1274,7 @@ class PhoneCore(
+@@ -728,7 +1303,7 @@ class PhoneCore(
              is SafetyGate.Result.Go -> Unit
          }
          if (!current(owner)) return stoppedOut(summary)
@@ -3814,7 +3874,7 @@ index 6c701851..443fa7ae 100644
      }
  
      /** Consent may wait; recheck the fixed request's app rules at start admission. */
-@@ -803,6 +1349,10 @@ class PhoneCore(
+@@ -803,6 +1378,10 @@ class PhoneCore(
  
      /** The driver for [screen], or the sentence explaining why there is none. */
      private fun driverFor(screen: PhoneScreen, owner: PhoneTasks.Owner): Either<String, PhoneDriver> {
@@ -3825,7 +3885,7 @@ index 6c701851..443fa7ae 100644
          val d = env.driver(screen, owner) ?: return Either.Left(unavailable(screen))
          val av = try {
              d.availability()
-@@ -816,8 +1366,210 @@ class PhoneCore(
+@@ -816,8 +1395,210 @@ class PhoneCore(
          return Either.Right(d)
      }
  
@@ -4036,7 +4096,7 @@ index 6c701851..443fa7ae 100644
      /** Admission uses the same argument coercion and routing as the actual tool body. */
      fun requiredScreens(name: String, args: Map<String, Any?>): Either<String, List<PhoneScreen>> {
          return requiredScreens(name, Args(args))
-@@ -825,10 +1577,11 @@ class PhoneCore(
+@@ -825,10 +1606,11 @@ class PhoneCore(
  
      private fun requiredScreens(name: String, a: Args): Either<String, List<PhoneScreen>> {
          return when (name) {
@@ -4051,7 +4111,7 @@ index 6c701851..443fa7ae 100644
              // Arbitrary system commands take the main/global unknown-app lease, without reading a screen.
              PhoneToolCatalog.INTENT, PhoneToolCatalog.ANDROID_SHELL -> Either.Right(listOf(PhoneScreen.MAIN))
              PhoneToolCatalog.HANDOFF -> Either.Right(if (lastScreen == PhoneScreen.BACKGROUND)
-@@ -852,13 +1605,9 @@ class PhoneCore(
+@@ -852,13 +1634,9 @@ class PhoneCore(
          if (id == null) return Either.Left("缺少 $parameterName（屏幕号，如 s7）。先调用 screen 拿到屏幕号。")
          return PhoneScreen.ofScreenId(id)?.let { Either.Right(it) }
              // l10n:keep agent tool result
@@ -4066,7 +4126,7 @@ index 6c701851..443fa7ae 100644
      /** Every returned observation passes the final read policy before a driver candidate is
       * committed. This also covers post-action and stale-refresh frames, not just screen(). */
      private fun returnedScreen(driver: PhoneDriver, snapshot: ScreenSnapshot, owner: PhoneTasks.Owner,
-@@ -871,21 +1620,55 @@ class PhoneCore(
+@@ -871,21 +1649,60 @@ class PhoneCore(
  
      private fun screen(a: Args, owner: PhoneTasks.Owner): Out {
          if (!current(owner)) return stoppedOut("screen")
@@ -4127,11 +4187,16 @@ index 6c701851..443fa7ae 100644
 +        }
          val shown = returnedScreen(driver, snap, owner)
          val refused = shown !== snap
++        // 技能草稿：每次读屏核对记成一步，任务轨迹才是一步一步的完整过程。
++        val observeTicket = skillTrace.beginObserve(owner, which)
++        if (observeTicket != null) {
++            skillTrace.finish(observeTicket, ok = !refused, staleRejected = false, postObservationAvailable = !refused)
++        }
 +        Log.i(TAG, "vscreen target: tool=screen target=${if (which == PhoneScreen.BACKGROUND) "virtual" else "main"} screenId=${snap.id}")
          return Out(
              // l10n:keep agent tool result
              if (refused) "没有读取这个屏幕的内容。" else "",
-@@ -897,6 +1680,40 @@ class PhoneCore(
+@@ -897,6 +1714,40 @@ class PhoneCore(
          )
      }
  
@@ -4172,7 +4237,7 @@ index 6c701851..443fa7ae 100644
      private fun collect(a: Args, owner: PhoneTasks.Owner): Out {
          if (!current(owner)) return stoppedOut("collect")
          val sid = a.str("screen")
-@@ -912,7 +1729,6 @@ class PhoneCore(
+@@ -912,7 +1763,6 @@ class PhoneCore(
              is Either.Left -> return Out(d.value, error = true, summary = summary, decision = "unavailable")
              is Either.Right -> d.value
          }
@@ -4180,7 +4245,7 @@ index 6c701851..443fa7ae 100644
          lastScreen = which
          val pkg = driver.foregroundPackage()
          safety.checkRead(pkg, null)?.let { return Out(it.message, error = true, app = pkg, summary = summary, decision = "refused:${it.rule}") }
-@@ -993,7 +1809,6 @@ class PhoneCore(
+@@ -993,7 +1843,6 @@ class PhoneCore(
              is Either.Right -> route.value
          }
          if (!current(owner)) return stoppedOut(summary)
@@ -4188,7 +4253,7 @@ index 6c701851..443fa7ae 100644
          val driver = when (val d = driverFor(which, owner)) {
              is Either.Left -> return Out(d.value, error = true, summary = summary, decision = "unavailable")
              is Either.Right -> d.value
-@@ -1027,7 +1842,7 @@ class PhoneCore(
+@@ -1027,7 +1876,7 @@ class PhoneCore(
              }
              val failure = AtomicReference<SafetyGate.Verdict.Refuse?>(null)
              fun allowed(): Boolean {
@@ -4197,7 +4262,7 @@ index 6c701851..443fa7ae 100644
                  if (failure.get() != null) return false
                  (verdict() as? SafetyGate.Verdict.Refuse)?.let { failure.compareAndSet(null, it) }
                  return failure.get() == null
-@@ -1129,7 +1944,6 @@ class PhoneCore(
+@@ -1129,7 +1978,6 @@ class PhoneCore(
              is Either.Left -> return Out(d.value, error = true, summary = summary, decision = "unavailable")
              is Either.Right -> d.value
          }
@@ -4205,7 +4270,7 @@ index 6c701851..443fa7ae 100644
          lastScreen = which
          val visual = (action as? PhoneAction.TapXY)?.let { driver.coordinateTarget(it) }
          val target: TargetInfo? = if (id != null && kind != WriteKind.TAP_XY) {
-@@ -1235,14 +2049,14 @@ class PhoneCore(
+@@ -1235,14 +2083,14 @@ class PhoneCore(
      /** The element no longer matches its snapshot: refuse and show the screen as it is now. */
      private fun stale(driver: PhoneDriver, sid: String, summary: String, owner: PhoneTasks.Owner, refusal: String? = null): Out {
          val now = try {
@@ -4223,7 +4288,7 @@ index 6c701851..443fa7ae 100644
                      else returnedScreen(driver, observed, owner)
                  }
              }
-@@ -1270,8 +2084,13 @@ class PhoneCore(
+@@ -1270,8 +2118,13 @@ class PhoneCore(
              "home" -> PhoneAction.GlobalKey.HOME
              "recents" -> PhoneAction.GlobalKey.RECENTS
              "notifications" -> PhoneAction.GlobalKey.NOTIFICATIONS
@@ -4238,7 +4303,7 @@ index 6c701851..443fa7ae 100644
          }
          val sid = a.str("screen")
          val which = if (sid == null) {
-@@ -1287,13 +2106,22 @@ class PhoneCore(
+@@ -1287,13 +2140,22 @@ class PhoneCore(
              is Either.Left -> return Out(d.value, error = true, summary = summary, decision = "unavailable")
              is Either.Right -> d.value
          }
@@ -4262,7 +4327,7 @@ index 6c701851..443fa7ae 100644
          }))
          if (!current(owner)) return stoppedOut(summary)
          val action = PhoneAction.Key(sid ?: "${which.prefix}0", key)
-@@ -1314,6 +2142,22 @@ class PhoneCore(
+@@ -1314,6 +2176,22 @@ class PhoneCore(
          } catch (e: Throwable) { skillTrace.fail(ticket); throw e }
      }
  
@@ -4285,7 +4350,7 @@ index 6c701851..443fa7ae 100644
      private fun handoff(a: Args, scope: SerialWorker.Scope, owner: PhoneTasks.Owner): Out {
          if (!current(owner)) return stoppedOut("handoff")
          // l10n:keep agent tool result
-@@ -1362,6 +2206,7 @@ class PhoneCore(
+@@ -1362,6 +2240,7 @@ class PhoneCore(
          summary = summary, decision = "stopped")
  
      companion object {
@@ -4293,7 +4358,7 @@ index 6c701851..443fa7ae 100644
          internal const val REPLAY = "replay"
          internal const val FOCUS_TEXT = "focus_text"
  
-@@ -1370,6 +2215,9 @@ class PhoneCore(
+@@ -1370,6 +2249,9 @@ class PhoneCore(
          const val PAUSE_WAIT_MS = 600_000L
          const val HANDOFF_MS = 600_000L
  
@@ -4304,7 +4369,7 @@ index 6c701851..443fa7ae 100644
          private val WRITES = setOf(FOCUS_TEXT, PhoneToolCatalog.TAP, PhoneToolCatalog.TYPE, PhoneToolCatalog.TAP_XY, PhoneToolCatalog.OPEN)
          /** An uncertain effect call tightens draft eligibility; it does not prove input was dispatched. */
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
-index 4a76535f..85c2a63d 100644
+index 4a76535f..f34a5f6b 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 @@ -2,7 +2,17 @@ package io.github.ccch1mneyyy.dsh_app.phone
@@ -4882,7 +4947,7 @@ index 4a76535f..85c2a63d 100644
      /** Both async control work and the status capture lane finish on the original main handler. */
      private fun complete(result: MethodChannel.Result, value: Result<Any?>) {
          main.post {
-@@ -219,6 +725,120 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -219,6 +725,126 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  else async(result) { control.shell.connect(port) }
              }
              "androidShellStop" -> { control.shell.cancelAll(); result.success(true) }
@@ -4894,6 +4959,12 @@ index 4a76535f..85c2a63d 100644
 +                val minutes = ((call.arguments as? Map<*, *>)?.get("minutes") as? Number)?.toLong()
 +                if (minutes == null) { result.success(mapOf("ok" to false, "reason" to "invalid")); return }
 +                result.success(PhoneRegistry.proactive?.setIntervalMinutes(minutes)
++                    ?: mapOf("ok" to false, "reason" to "unavailable"))
++            }
++            "proactiveSetSilence" -> {
++                val seconds = ((call.arguments as? Map<*, *>)?.get("seconds") as? Number)?.toLong()
++                if (seconds == null) { result.success(mapOf("ok" to false, "reason" to "invalid")); return }
++                result.success(PhoneRegistry.proactive?.setSilenceSeconds(seconds)
 +                    ?: mapOf("ok" to false, "reason" to "unavailable"))
 +            }
 +            "proactiveRules" -> result.success(PhoneRegistry.proactive?.status()?.get("rules") ?: emptyList<Map<String, Any?>>())
@@ -5003,7 +5074,7 @@ index 4a76535f..85c2a63d 100644
              "acknowledgeTaskInterruption" -> async(result) {
                  (call.argument<Any?>("batchToken") as? String)?.let(control::acknowledgeTaskInterruption) == true
              }
-@@ -240,6 +860,15 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -240,6 +866,15 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
              "skillDraft", "saveSkillDraft", "discardSkillDraft" -> skillCall(call, result)
              "inspectSkillReplay" -> inspectSkillReplay(call, result)
              "prepareSkillReplay" -> prepareSkillReplay(call, result)
@@ -5019,7 +5090,7 @@ index 4a76535f..85c2a63d 100644
              "discardSkillReplay" -> {
                  val args = call.arguments as? Map<*, *>
                  val id = args?.get("invocation") as? String
-@@ -249,6 +878,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -249,6 +884,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  result.success(if (removed) mapOf("kind" to "discarded") else replayRejected("stale"))
              }
              "setBackgroundPreview" -> result.success(control.preview.setEnabled(call.argument<Boolean>("enabled") == true))
@@ -5123,7 +5194,7 @@ index 4a76535f..85c2a63d 100644
              "setBackgroundKeep" -> {
                  val selected = call.argument<String>("mode").orEmpty()
                  val enabled = call.argument<Boolean>("enabled") == true
-@@ -388,6 +1114,161 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -388,6 +1120,161 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          control.skillDrafts.clientCurrent(value.client) && control.skillDrafts.currentEpoch() == value.epoch &&
          value.origin.runtime.phoneSkillOriginCurrent(value.origin)
  
@@ -5650,10 +5721,10 @@ index a09015e7..f099f843 100644
          /** No confirmation surface is reachable, so this one action did not run. */
          // l10n:keep agent no-gate protocol
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
-index cbfb0de3..7f1a51a0 100644
+index cbfb0de3..1aac014d 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
-@@ -22,8 +22,20 @@ object PhoneToolCatalog {
+@@ -22,8 +22,21 @@ object PhoneToolCatalog {
      const val KEY = "key"
      const val TAP_XY = "tap_xy"
      const val HANDOFF = "handoff"
@@ -5664,6 +5735,7 @@ index cbfb0de3..7f1a51a0 100644
 +    const val MEMORY = "memory"
 +    const val SKILL = "skill"
 +    const val VOICE_CALL = "voice_call"
++    const val SET_PROACTIVE_SILENCE = "set_proactive_silence"
 +    const val CALENDAR_READ = "calendar_read"
 +    const val APP_USAGE = "app_usage"
 +    const val CALL_LOG = "call_log"
@@ -5674,7 +5746,7 @@ index cbfb0de3..7f1a51a0 100644
  
      class Tool(val name: String, val description: String, val properties: Map<String, Any?>, val required: List<String>) {
          fun toJson(): Map<String, Any?> = linkedMapOf(
-@@ -41,7 +53,7 @@ object PhoneToolCatalog {
+@@ -41,7 +54,7 @@ object PhoneToolCatalog {
          "home", "wifi", "bluetooth", "mobile_network", "airplane", "display", "sound", "battery",
          "location", "date", "language", "storage", "nfc", "app_notifications",
      )
@@ -5683,7 +5755,7 @@ index cbfb0de3..7f1a51a0 100644
      val DIRECTIONS = listOf("up", "down", "left", "right")
      val NAV_MODES = listOf("drive", "transit", "walk", "ride")
  
-@@ -53,13 +65,31 @@ object PhoneToolCatalog {
+@@ -53,13 +66,31 @@ object PhoneToolCatalog {
          linkedMapOf<String, Any?>("type" to "string", "enum" to values, "description" to description)
  
      // l10n:keep agent tool catalog
@@ -5717,7 +5789,7 @@ index cbfb0de3..7f1a51a0 100644
              linkedMapOf(
                  // l10n:keep agent tool catalog
                  "command" to str("完整 Android sh 命令，UTF-8 最多 2048 字节；不带 adb shell 前缀，不继承 Ubuntu 路径、环境或工作目录"),
-@@ -79,14 +109,22 @@ object PhoneToolCatalog {
+@@ -79,14 +110,22 @@ object PhoneToolCatalog {
          Tool(
              OPEN,
              // l10n:keep agent tool catalog
@@ -5742,7 +5814,7 @@ index cbfb0de3..7f1a51a0 100644
              ),
              emptyList(),
          ),
-@@ -159,7 +197,7 @@ object PhoneToolCatalog {
+@@ -159,7 +198,7 @@ object PhoneToolCatalog {
          Tool(
              CLIPBOARD,
              // l10n:keep agent tool catalog
@@ -5751,7 +5823,7 @@ index cbfb0de3..7f1a51a0 100644
              // l10n:keep agent tool catalog
              linkedMapOf("set" to str("要写入的文字"), "get" to bool("读取剪贴板")),
              emptyList(),
-@@ -167,14 +205,17 @@ object PhoneToolCatalog {
+@@ -167,14 +206,17 @@ object PhoneToolCatalog {
          Tool(
              SCREEN,
              // l10n:keep agent tool catalog
@@ -5771,7 +5843,7 @@ index cbfb0de3..7f1a51a0 100644
              ),
              emptyList(),
          ),
-@@ -204,7 +245,10 @@ object PhoneToolCatalog {
+@@ -204,7 +246,10 @@ object PhoneToolCatalog {
          Tool(
              TYPE,
              // l10n:keep agent tool catalog
@@ -5783,7 +5855,7 @@ index cbfb0de3..7f1a51a0 100644
              linkedMapOf(
                  "screen" to SCREEN_ID,
                  // l10n:keep agent tool catalog
-@@ -232,7 +276,7 @@ object PhoneToolCatalog {
+@@ -232,7 +277,7 @@ object PhoneToolCatalog {
          Tool(
              KEY,
              // l10n:keep agent tool catalog
@@ -5792,7 +5864,7 @@ index cbfb0de3..7f1a51a0 100644
              // l10n:keep agent tool catalog
              linkedMapOf("key" to enum(KEYS, "按键"), "screen" to str("屏幕号；省略时作用于主屏")),
              listOf("key"),
-@@ -240,10 +284,10 @@ object PhoneToolCatalog {
+@@ -240,10 +285,10 @@ object PhoneToolCatalog {
          Tool(
              TAP_XY,
              // l10n:keep agent tool catalog
@@ -5805,7 +5877,7 @@ index cbfb0de3..7f1a51a0 100644
                  // l10n:keep agent tool catalog
                  "x" to int("横坐标（像素，从 0 开始）"),
                  // l10n:keep agent tool catalog
-@@ -262,11 +306,123 @@ object PhoneToolCatalog {
+@@ -262,11 +307,132 @@ object PhoneToolCatalog {
          Tool(
              HANDOFF,
              // l10n:keep agent tool catalog
@@ -5896,20 +5968,29 @@ index cbfb0de3..7f1a51a0 100644
 +            listOf("text"),
 +        ),
 +        Tool(
++            SET_PROACTIVE_SILENCE,
++            // l10n:keep agent tool catalog
++            "设定主动语音来电里机主沉默几秒后 AI 继续说话（3-60 秒）。机主在规则里写了大白话的等待时长（比如「等 10 秒再继续说」「没回应就过一会儿再关心」）时，按规则读出的秒数调用，然后再打语音来电。",
++            mapOf(
++                "seconds" to str("机主沉默几秒后继续说（3-60）"),
++            ),
++            listOf("seconds"),
++        ),
++        Tool(
 +            SKILL,
 +            // l10n:keep agent tool catalog
-+            "把整理好的手机操作步骤存成本机技能。用户在「教空空」里录了操作示范后，会让你整理并保存：把观察到的步骤整理成一份结构化的技能正文（含目标、分步说明、注意事项），然后调 save 存下。name 必须是 phone-task- 加 32 位十六进制；markdown 是技能全文，第一步之前先写目标，每步一行，末尾写必须停下的情况。",
++            "存技能和读技能库。执行手机任务前，先 read 一遍技能库清单；遇到相同或相似任务（哪怕只有一两步相似），读对应技能全文后套用、按当前情况调整。用户在「教空空」里录了操作示范、或任务完成后询问保存时，把观察到的步骤整理成结构化的技能正文（含目标、分步说明、必须停下的情况），再 save 存下。name 必须是 phone-task- 加 32 位十六进制。",
 +            mapOf(
-+                "action" to enum(listOf("save"), "save 保存一份技能"),
-+                "name" to str("技能名，格式 phone-task- 加 32 位十六进制"),
-+                "markdown" to str("技能全文 markdown：目标、分步说明、必须停下的情况"),
++                "action" to enum(listOf("save", "read"), "save 保存一份技能；read 读技能库（不传 name 列清单，传 name 读全文）"),
++                "name" to str("技能名，格式 phone-task- 加 32 位十六进制；read 时可选"),
++                "markdown" to str("技能全文 markdown：目标、分步说明、必须停下的情况（save 时用）"),
 +            ),
-+            listOf("action", "name", "markdown"),
++            listOf("action"),
 +        ),
 +        Tool(
 +            MEMORY,
 +            // l10n:keep agent tool catalog
-+            "读写本机记忆库。每次回答用户问题或开始任务前，先用 action=list 读一遍记忆，相关的再 read 全文；这些记忆可能包含用户偏好和办过的事，先读再答。用户交代的偏好、事实、办过的事，判断以后用得上就主动 add 存一条；用户明确说「别记」就不存。密码、验证码、银行卡号、完整身份信息绝不写入，也不要往记忆里写长段原文。",
++            "读写本机记忆库。每次回答用户问题或开始任务前，先用 action=list 读一遍记忆，相关的再 read 全文；这些记忆可能包含用户偏好和办过的事，先读再答。用户交代的偏好、事实、办过的事，判断以后用得上就主动 add 存一条；任务完成后，把这次学到的操作要点、用户新交代的偏好或约定，值得长期记住的就主动 add 总结一条（只写要点和关键词，不写长段原文）。用户明确说「别记」就不存。密码、验证码、银行卡号、完整身份信息绝不写入。",
 +            mapOf(
 +                "action" to enum(listOf("list", "add", "remove", "read"), "list 列出全部记忆；add 存一条新记忆；remove 删除一条；read 读一条的全文"),
 +                "id" to str("记忆编号，remove/read 用，来自 list 结果"),
@@ -5930,7 +6011,7 @@ index cbfb0de3..7f1a51a0 100644
          Tool(
              DIAGNOSTICS,
              // l10n:keep agent tool catalog
-@@ -283,7 +439,7 @@ object PhoneToolCatalog {
+@@ -283,7 +449,7 @@ object PhoneToolCatalog {
  
      val names: List<String> = tools.map { it.name }
  
@@ -12603,16 +12684,30 @@ index eba22a37..dc680a1d 100644
                  if (v.bundleRevision != null) it["bundleRevision"] = v.bundleRevision
              }) }
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneSkillDraft.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneSkillDraft.kt
-index 2857ceef..e0dbe639 100644
+index 2857ceef..aba413cc 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneSkillDraft.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneSkillDraft.kt
-@@ -24,20 +24,18 @@ object PhoneSkillDraft {
+@@ -16,28 +16,29 @@ object PhoneSkillDraft {
+         override val markdown: String) : Ready
+ 
+     /** Name is generated by native code, not a path/title/free-text input. Edits require a later validated revision. */
+-    fun render(trace: PhoneTaskTrace.Snapshot?, skillName: String, userConfirmed: Boolean, userEdited: Boolean = false): Result {
++    fun render(trace: PhoneTaskTrace.Snapshot?, skillName: String, userConfirmed: Boolean, userEdited: Boolean = false,
++               goal: String? = null): Result {
+         if (!userConfirmed) return Rejected(Reason.CONFIRMATION_REQUIRED)
+         if (trace == null) return Rejected(Reason.TRACE_UNAVAILABLE)
+         if (!trace.canDraft) return Rejected(Reason.TRACE_INELIGIBLE)
+         if (!Regex("phone-task-[a-f0-9]{32}").matches(skillName)) return Rejected(Reason.INVALID_NAME)
          val markdown = buildString {
              append("---\nname: ").append(skillName)
-             append("\ndescription: 手机任务的本地参数化步骤，使用前核对目标与环境\n")
+-            append("\ndescription: 手机任务的本地参数化步骤，使用前核对目标与环境\n")
 -            append("disable-model-invocation: true\nuser-invocable: true\n---\n\n")
+-            append("# 手机任务步骤草稿\n\n## 目标与参数\n\n")
++            append("\ndescription: ").append(describe(trace, goal)).append("\n")
 +            append("user-invocable: true\n---\n\n")
-             append("# 手机任务步骤草稿\n\n## 目标与参数\n\n")
++            append("# 手机任务步骤草稿\n\n")
++            append("如果当前任务与本技能相似但不完全相同，按实际情况调整步骤；单步也能单独套用。\n\n")
++            append("## 目标与参数\n\n")
              if (userEdited) append("这是用户重新整理的步骤模板，顺序可能不同于原任务；不是可执行的历史路线。\n")
 -            append("目标：{{goal}}。所有参数在本次使用时由用户提供；不要把个人值写回技能。\n")
 -            append("应用、版本及登录前提未保留：{{application_requirements}}。先核对当前应用与权限。\n")
@@ -12634,7 +12729,40 @@ index 2857ceef..e0dbe639 100644
              }
              append("\n## 必须停下的情况\n\n")
              append("每步都重新读取页面，不复用旧屏幕号、元素号或坐标。目标不唯一、页面/应用不符、权限改变或没有可核对结果时停下，请用户或模型重新判断。\n")
-@@ -55,7 +53,7 @@ object PhoneSkillDraft {
+@@ -49,13 +50,40 @@ object PhoneSkillDraft {
+         return Document(trace.owner, skillName, markdown)
+     }
+ 
++    /** 描述写进 frontmatter 给引擎的模型匹配用：优先用户写的目标首行，否则应用名+步骤摘要。 */
++    private fun describe(trace: PhoneTaskTrace.Snapshot, goal: String?): String {
++        val steps = trace.steps.size
++        val g = goal?.trim()?.lineSequence()?.firstOrNull()?.take(60)
++        val app = trace.steps.firstOrNull { it.action == PhoneTaskTrace.Action.OPEN_APP }?.label
++        val kinds = trace.steps.map { it.action }.distinct().mapNotNull { action ->
++            when (action) {
++                PhoneTaskTrace.Action.OPEN_APP -> "打开应用"
++                PhoneTaskTrace.Action.TAP, PhoneTaskTrace.Action.TAP_XY -> "点按"
++                PhoneTaskTrace.Action.LONG_TAP, PhoneTaskTrace.Action.LONG_TAP_XY -> "长按"
++                PhoneTaskTrace.Action.SWIPE_XY, PhoneTaskTrace.Action.SCROLL_UP, PhoneTaskTrace.Action.SCROLL_DOWN,
++                PhoneTaskTrace.Action.SCROLL_LEFT, PhoneTaskTrace.Action.SCROLL_RIGHT -> "滑动"
++                PhoneTaskTrace.Action.TYPE, PhoneTaskTrace.Action.TYPE_SUBMIT -> "输入"
++                PhoneTaskTrace.Action.CHECK_SCREEN -> "读屏核对"
++                PhoneTaskTrace.Action.KEY_BACK, PhoneTaskTrace.Action.KEY_HOME,
++                PhoneTaskTrace.Action.KEY_RECENTS, PhoneTaskTrace.Action.KEY_NOTIFICATIONS -> "按键"
++            }
++        }
++        val base = when {
++            g != null -> "手机任务：$g"
++            app != null -> "手机任务：打开「$app」后按步骤操作"
++            else -> "手机任务：按步骤操作"
++        }
++        val detail = if (kinds.isEmpty()) "" else "：" + kinds.joinToString("、")
++        return (base + "（共 $steps 步$detail）。相似任务可套用后按现状调整。").take(120)
++    }
++
+     /** Reviewed native public route summary only; no MethodChannel accepts this text.
+      * The caller must bind this exact preview and bundle at a new editor revision. */
+     internal fun withRouteSummary(document: Ready, summary: String): Ready? {
          val markdown = buildString {
              append("---\nname: ").append(document.skillName)
              append("\ndescription: 本机公共路线，使用时重新核对应用、目标与许可\n")
@@ -12643,7 +12771,7 @@ index 2857ceef..e0dbe639 100644
              append("# 公共路线预览\n\n").append(summary)
              append("\n\n保存确认不授予执行权限。任一步前置、唯一目标、许可或后置不符就停止交回模型；失败或未知不自动重复。\n")
              append("不可逆操作仍须本次独立确认。编辑步骤会移除此数据路线。\n")
-@@ -64,22 +62,32 @@ object PhoneSkillDraft {
+@@ -64,22 +92,33 @@ object PhoneSkillDraft {
          return Document(document.owner, document.skillName, markdown)
      }
  
@@ -12659,8 +12787,10 @@ index 2857ceef..e0dbe639 100644
 +        val label = step.label ?: step.anchor?.let { "「${anchor(it)}」" } ?: "页面上的目标"
 +        val target = step.label?.let { "「$it」" } ?: step.anchor?.let { "「${anchor(it)}」" } ?: "页面上的目标"
          return when (step.action) {
-             PhoneTaskTrace.Action.OPEN_APP -> "打开用户指定的应用"
+-            PhoneTaskTrace.Action.OPEN_APP -> "打开用户指定的应用"
 -            PhoneTaskTrace.Action.TAP -> "点击$target"
++            PhoneTaskTrace.Action.OPEN_APP -> if (step.label != null) "打开${target}应用" else "打开用户指定的应用"
++            PhoneTaskTrace.Action.CHECK_SCREEN -> "先读屏核对当前页面，确认目标与页面一致再继续"
 +            PhoneTaskTrace.Action.TAP -> "点击$target（核对该按钮/文字唯一）"
              PhoneTaskTrace.Action.LONG_TAP -> "长按$target"
 -            PhoneTaskTrace.Action.TYPE -> "向$target 输入 {{input_$n}}"
@@ -12686,7 +12816,7 @@ index 2857ceef..e0dbe639 100644
      }
  
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneSkillDrafts.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneSkillDrafts.kt
-index 0a4ba4a2..ae530dd1 100644
+index 0a4ba4a2..606289f9 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneSkillDrafts.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneSkillDrafts.kt
 @@ -8,7 +8,11 @@ import java.text.Normalizer
@@ -12711,7 +12841,18 @@ index 0a4ba4a2..ae530dd1 100644
      sealed interface Reply
      sealed interface SaveReply
      data class Shown(val view: View) : Reply
-@@ -322,6 +326,7 @@ internal class PhoneSkillDrafts(private val newId: () -> String = { UUID.randomU
+@@ -140,7 +144,9 @@ internal class PhoneSkillDrafts(private val newId: () -> String = { UUID.randomU
+         if (clean.any { SECRET.containsMatchIn(it.second) }) return Rejected(Code.SENSITIVE)
+         if (e.revision == Long.MAX_VALUE) return Rejected(Code.STALE)
+         val ordered = e.source.copy(steps = edit.stepOrder.map { e.source.steps[it] })
+-        val document = PhoneSkillDraft.render(ordered, e.document.skillName, true, userEdited = true) as? PhoneSkillDraft.Ready
++        val goalLine = clean.firstOrNull { it.first == "goal" }?.second?.takeIf { it.isNotEmpty() }
++        val document = PhoneSkillDraft.render(ordered, e.document.skillName, true, userEdited = true,
++            goal = goalLine) as? PhoneSkillDraft.Ready
+             ?: return Rejected(Code.TOO_LARGE)
+         e.document = document
+         e.bundle = null
+@@ -322,6 +328,7 @@ internal class PhoneSkillDrafts(private val newId: () -> String = { UUID.randomU
      }
      private fun settle(): Terminal? {
          val e = editor ?: return null
@@ -12719,7 +12860,7 @@ index 0a4ba4a2..ae530dd1 100644
          val saved = when (val result = e.write?.result()) {
              is PhoneSkillInstallResult.Saved -> Saved(result.name, result.relativePath)
              is PhoneSkillInstallResult.BundleSaved -> Saved(result.identity.name,
-@@ -336,7 +341,7 @@ internal class PhoneSkillDrafts(private val newId: () -> String = { UUID.randomU
+@@ -336,7 +343,7 @@ internal class PhoneSkillDrafts(private val newId: () -> String = { UUID.randomU
      }
      private fun shown(e: Editor): Shown = shown(e, e.write?.phase())
      private fun shown(e: Editor, phase: PhoneSkillWrite.Phase?): Shown = Shown(View(e.id, e.source.owner, e.revision, e.document.skillName,
@@ -12729,7 +12870,7 @@ index 0a4ba4a2..ae530dd1 100644
          val id = newId()
          return id.takeIf { HEX.matches(it) && it != editor?.id && it !in receipts }
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneTaskTrace.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneTaskTrace.kt
-index 6be40b5d..0cf99ba3 100644
+index 6be40b5d..fbd87cca 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneTaskTrace.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneTaskTrace.kt
 @@ -4,13 +4,14 @@ import io.github.ccch1mneyyy.dsh_app.phone.PhoneAction
@@ -12744,7 +12885,7 @@ index 6be40b5d..0cf99ba3 100644
      data class OwnerKey(val taskId: Long, val lifecycle: Long)
      enum class Action { OPEN_APP, TAP, LONG_TAP, TYPE, TYPE_SUBMIT, SCROLL_UP, SCROLL_DOWN, SCROLL_LEFT, SCROLL_RIGHT,
 -        KEY_BACK, KEY_HOME, KEY_RECENTS, KEY_NOTIFICATIONS }
-+        KEY_BACK, KEY_HOME, KEY_RECENTS, KEY_NOTIFICATIONS, TAP_XY, LONG_TAP_XY, SWIPE_XY }
++        KEY_BACK, KEY_HOME, KEY_RECENTS, KEY_NOTIFICATIONS, TAP_XY, LONG_TAP_XY, SWIPE_XY, CHECK_SCREEN }
      enum class Role { BUTTON, INPUT, TAB, LIST, SWITCH, UNKNOWN }
      enum class Anchor { SEARCH, NEXT, BACK, CANCEL, CONFIRM, SAVE, SEND, SUBMIT, DELETE }
      /** CALLED means crossing Core's driver/system boundary, not proof input reached the app. */
@@ -12800,7 +12941,7 @@ index 6be40b5d..0cf99ba3 100644
          }
          val screen = PhoneScreen.ofScreenId(action.screenId) ?: run {
              markIncomplete(owner, Gap.UNSUPPORTED_EFFECT); return null
-@@ -102,7 +121,15 @@ class PhoneTaskTrace {
+@@ -102,12 +121,25 @@ class PhoneTaskTrace {
                  else -> null
              }
          } else null
@@ -12816,7 +12957,20 @@ index 6be40b5d..0cf99ba3 100644
 +        return append(owner, Step(kind, screen, role, anchor, label))
      }
  
-     /** App/package/version are intentionally parameters in this first slice. */
+-    /** App/package/version are intentionally parameters in this first slice. */
+-    @Synchronized fun beginOpen(owner: PhoneTasks.Owner, screen: PhoneScreen): Ticket? =
+-        append(owner, Step(Action.OPEN_APP, screen, Role.UNKNOWN, null))
++    /** 应用名只是展示上下文（不含包名/版本），不进任何其他字段。 */
++    @Synchronized fun beginOpen(owner: PhoneTasks.Owner, screen: PhoneScreen, appLabel: String? = null): Ticket? =
++        append(owner, Step(Action.OPEN_APP, screen, Role.UNKNOWN, null,
++            appLabel?.trim()?.take(40)?.takeIf { it.isNotEmpty() }))
++
++    /** 读屏核对也进轨迹：草稿才是完整的一步一步（观察 → 动作 → 观察变化）。 */
++    @Synchronized fun beginObserve(owner: PhoneTasks.Owner, screen: PhoneScreen): Ticket? =
++        append(owner, Step(Action.CHECK_SCREEN, screen, Role.UNKNOWN, null))
+ 
+     private fun append(owner: PhoneTasks.Owner, step: Step): Ticket? {
+         val key = key(owner)
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/teach/Teach.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/teach/Teach.kt
 new file mode 100644
 index 00000000..a9912b42
@@ -18092,10 +18246,10 @@ index 98fceb58..78d47f76 100644
       * This checks content, not publication. Only read() also checks the final on-disk files.
       */
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
-index 57e1916e..ce758393 100644
+index 57e1916e..cbb0e331 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
-@@ -387,6 +387,103 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+@@ -387,6 +387,125 @@ class RuntimeController private constructor(private val app: Context) : DshProce
          }
      }
  
@@ -18196,6 +18350,28 @@ index 57e1916e..ce758393 100644
 +        }
 +    }
 +
++    /** 模型 SKILL 工具 read：不传 name 列出全部技能（名字+摘要），传 name 读一份全文。 */
++    internal fun readPhoneSkills(origin: PhoneSkillOrigin, name: String?, onDone: (List<String>) -> Unit) {
++        try {
++            worker.execute {
++                val result = if (!phoneSkillOriginCurrent(origin)) emptyList()
++                else runCatching {
++                    if (name.isNullOrEmpty()) {
++                        PhoneSkillBundleReader.list(origin.root).map { "${it.name} | ${it.summary}" }
++                    } else {
++                        when (val read = PhoneSkillBundleReader.readManual(origin.root, name)) {
++                            is PhoneSkillManualSave.Content -> listOf("技能 $name 全文：\n${read.markdown}")
++                            else -> emptyList()
++                        }
++                    }
++                }.getOrDefault(emptyList())
++                main.post { onDone(if (phoneSkillOriginCurrent(origin)) result else emptyList()) }
++            }
++        } catch (e: java.util.concurrent.RejectedExecutionException) {
++            main.post { onDone(emptyList()) }
++        }
++    }
++
      /** User-selected phone draft only. Lock order: Controller -> write; no IO under either. */
      internal fun savePhoneSkill(write: PhoneSkillWrite, onDone: (PhoneSkillInstallResult) -> Unit) {
          val origin = capturePhoneSkillOrigin()?.let(write::bindSaveOrigin)
@@ -18250,7 +18426,7 @@ index d2e531f3..550773c2 100644
              ACTION_SCREENSHOT -> ShortcutsPlugin.KIND_SCREENSHOT
              else -> null
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/shortcuts/ShortcutsPlugin.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/shortcuts/ShortcutsPlugin.kt
-index cbcc8f18..e87f3d84 100644
+index cbcc8f18..7ca58a79 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/shortcuts/ShortcutsPlugin.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/shortcuts/ShortcutsPlugin.kt
 @@ -139,6 +139,11 @@ class ShortcutsPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHa
@@ -18265,7 +18441,7 @@ index cbcc8f18..e87f3d84 100644
          if (kind == KIND_SCREENSHOT) {
              val event = ScreenshotEntry.event(context.cacheDir, token,
                  intent.getStringExtra(EXTRA_TOKEN), intent.getStringExtra(EXTRA_PATH)) ?: return true
-@@ -146,8 +151,11 @@ class ShortcutsPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHa
+@@ -146,13 +151,18 @@ class ShortcutsPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHa
              return true
          }
          // Consumed either way: an entry without our token goes nowhere.
@@ -18279,7 +18455,14 @@ index cbcc8f18..e87f3d84 100644
          val sessionId = intent.getStringExtra(EXTRA_SESSION)
          if (kind == KIND_CHAT && sessionId.isNullOrEmpty()) return true
          val event = mapOf(
-@@ -160,17 +168,18 @@ class ShortcutsPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHa
+             "kind" to kind, "sessionId" to sessionId, "host" to intent.getStringExtra(EXTRA_HOST),
+             "text" to intent.getStringExtra(EXTRA_TEXT),
++            // 主动陪伴来电：机主沉默几秒后继续说话的间隔（0=没带，取默认）。
++            "silence" to intent.getIntExtra(EXTRA_SILENCE, 0),
+         )
+         if (ready) methods.invokeMethod("entry", event) else pending += event
+         return true
+@@ -160,17 +170,19 @@ class ShortcutsPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHa
  
      companion object {
          const val CHANNEL = "dsh/shortcuts"
@@ -18296,6 +18479,7 @@ index cbcc8f18..e87f3d84 100644
 +        const val EXTRA_SESSION = "io.github.ccch1mneyyy.kongkong.entry.SESSION"
 +        const val EXTRA_HOST = "io.github.ccch1mneyyy.kongkong.entry.HOST"
 +        const val EXTRA_TEXT = "io.github.ccch1mneyyy.kongkong.entry.TEXT"
++        const val EXTRA_SILENCE = "io.github.ccch1mneyyy.kongkong.entry.SILENCE"
 +        const val EXTRA_PATH = "io.github.ccch1mneyyy.kongkong.entry.PATH"
 +        const val EXTRA_TOKEN = "io.github.ccch1mneyyy.kongkong.entry.TOKEN"
 +        private const val EXTRA_TAKEN = "io.github.ccch1mneyyy.kongkong.entry.TAKEN"
@@ -112587,7 +112771,7 @@ index b1175369..0c5f743b 100644
 +  "phonePrivilegedRootRiskBody": "root 管理器（Magisk、KernelSU 或 APatch）会弹窗问你。允许后，空空 以 root 运行自己的后台服务；只有打开「保持 root 通道」，断开或重启后才会自己再去申请。"
  }
 diff --git a/app/lib/l10n/parts/phone_en.arb b/app/lib/l10n/parts/phone_en.arb
-index 47d0cdf6..c4112b91 100644
+index 47d0cdf6..24d68b2f 100644
 --- a/app/lib/l10n/parts/phone_en.arb
 +++ b/app/lib/l10n/parts/phone_en.arb
 @@ -253,6 +253,9 @@
@@ -112605,7 +112789,6 @@ index 47d0cdf6..c4112b91 100644
    "phoneIosSetupHint": "Keep LocalDevVPN connected. On first use, allow control for 30 minutes.",
    "phoneIosReturnHint": "Return to this conversation when the task finishes, then stop the phone-control service.",
 -  "phoneIosNeedsSetup": "The runner is not ready. Check the local engine and developer setup."
--}
 +  "phoneIosNeedsSetup": "The runner is not ready. Check the local engine and developer setup.",
 +  "phoneVirtualWindowTitle": "Floating screen",
 +  "phoneVirtualWindowDescription": "The background display in a draggable window; it parks at an edge without getting in the way",
@@ -112746,8 +112929,7 @@ index 47d0cdf6..c4112b91 100644
 +      }
 +    }
 +  }
-+}
-\ No newline at end of file
+ }
 diff --git a/app/lib/l10n/parts/phone_keep_zh.arb b/app/lib/l10n/parts/phone_keep_zh.arb
 index 0f54347f..a3a3b188 100644
 --- a/app/lib/l10n/parts/phone_keep_zh.arb
@@ -112818,7 +113000,7 @@ index 40aa7258..9d400d53 100644
 +  "phoneSkillSaveFailed": "保存失败，请重试"
  }
 diff --git a/app/lib/l10n/parts/phone_zh.arb b/app/lib/l10n/parts/phone_zh.arb
-index 4d61a2d3..6408a4fc 100644
+index 4d61a2d3..2beeaf43 100644
 --- a/app/lib/l10n/parts/phone_zh.arb
 +++ b/app/lib/l10n/parts/phone_zh.arb
 @@ -131,7 +131,7 @@
@@ -112975,7 +113157,6 @@ index 4d61a2d3..6408a4fc 100644
    "phoneIosSetupHint": "保持 LocalDevVPN 已连接，首次使用时允许 30 分钟操控。",
    "phoneIosReturnHint": "任务完成后回到当前对话，并停止手机操控服务。",
 -  "phoneIosNeedsSetup": "运行器尚未就绪，请确认本机引擎和开发者环境已配置。"
--}
 +  "phoneIosNeedsSetup": "运行器尚未就绪，请确认本机引擎和开发者环境已配置。",
 +  "phoneVirtualWindowTitle": "悬浮屏",
 +  "phoneVirtualWindowDescription": "把后台那块屏放进一个可拖动的小窗，收成边条也不影响你继续用手机",
@@ -113116,8 +113297,7 @@ index 4d61a2d3..6408a4fc 100644
 +      }
 +    }
 +  }
-+}
-\ No newline at end of file
+ }
 diff --git a/app/lib/l10n/parts/phoneauto_zh.arb b/app/lib/l10n/parts/phoneauto_zh.arb
 index 4987312b..4003c678 100644
 --- a/app/lib/l10n/parts/phoneauto_zh.arb
@@ -113613,30 +113793,38 @@ index 7190dae5..91d2bbfa 100644
      "placeholders": {
        "version": {
 diff --git a/app/lib/links/launcher_entries.dart b/app/lib/links/launcher_entries.dart
-index d0e32a53..35e2b3ea 100644
+index d0e32a53..15b533f8 100644
 --- a/app/lib/links/launcher_entries.dart
 +++ b/app/lib/links/launcher_entries.dart
-@@ -31,6 +31,9 @@ sealed class LauncherEntry {
+@@ -31,6 +31,11 @@ sealed class LauncherEntry {
      return switch (raw['kind']) {
        'new' => NewChatEntry(text: text),
        'voice' => NewChatEntry(voice: true, text: text),
 +      // 语音通话 from the AI key: a conversation opened straight into the call.
-+      // text 是开场招呼（主动陪伴的语音来电会把规则文案带进来）。
-+      'call' => NewChatEntry(call: true, text: text),
++      // text 是开场招呼（主动陪伴的语音来电会把规则文案带进来）；
++      // silence 是机主沉默几秒后继续说话的间隔（0=没带，取默认）。
++      'call' => NewChatEntry(call: true, text: text,
++          silenceSeconds: (raw['silence'] as num?)?.toInt() ?? 0),
        'screenshot' when path is String && path.startsWith('/') && !path.contains('\u0000') => ScreenshotEntry(path),
        'chat' when sessionId is String && sessionId.isNotEmpty => OpenChatEntry(
          HostRef.decode(host is String ? host : null),
-@@ -43,7 +46,10 @@ sealed class LauncherEntry {
+@@ -43,10 +48,16 @@ sealed class LauncherEntry {
  
  /// A new conversation; [voice] starts dictation in its composer.
  class NewChatEntry extends LauncherEntry {
 -  const NewChatEntry({this.voice = false, this.text = ''});
-+  const NewChatEntry({this.voice = false, this.call = false, this.text = ''});
++  const NewChatEntry({this.voice = false, this.call = false, this.text = '', this.silenceSeconds = 0});
 +
 +  /// 语音通话: open the call itself, not just the composer (the AI key's shortcut).
 +  final bool call;
  
    final String text;
+ 
++  /// 主动陪伴来电：机主沉默几秒后继续说话（0=默认 8 秒）。
++  final int silenceSeconds;
++
+   final bool voice;
+ }
  
 diff --git a/app/lib/links/page_links.dart b/app/lib/links/page_links.dart
 index 49e128b9..f111beb5 100644
@@ -114870,10 +115058,10 @@ index f7b0da28..2181623c 100644
  
 diff --git a/app/lib/phone/proactive_channel.dart b/app/lib/phone/proactive_channel.dart
 new file mode 100644
-index 00000000..9bf81c16
+index 00000000..d20d2a07
 --- /dev/null
 +++ b/app/lib/phone/proactive_channel.dart
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,134 @@
 +// 主动陪伴的通道封装：规则列表/添加/删除 + 使用情况访问状态。
 +
 +import 'package:flutter/services.dart';
@@ -114982,6 +115170,11 @@ index 00000000..9bf81c16
 +    return false;
 +  }
 +
++  Future<Map<Object?, Object?>> setSilenceSeconds(int seconds) async {
++    final value = await _invoke('proactiveSetSilence', <String, Object?>{'seconds': seconds});
++    return value is Map ? value.cast<Object?, Object?>() : <Object?, Object?>{};
++  }
++
 +  Future<int> intervalMinutes() async {
 +    final status = await this.status();
 +    return (status['intervalMinutes'] as num?)?.toInt() ?? 10;
@@ -115005,7 +115198,7 @@ index 00000000..9bf81c16
 +}
 diff --git a/app/lib/phone/proactive_scheduler.dart b/app/lib/phone/proactive_scheduler.dart
 new file mode 100644
-index 00000000..994495bc
+index 00000000..8ea51524
 --- /dev/null
 +++ b/app/lib/phone/proactive_scheduler.dart
 @@ -0,0 +1,71 @@
@@ -115071,7 +115264,7 @@ index 00000000..994495bc
 +      '你的主动规则清单：',
 +      for (var i = 0; i < rules.length; i++)
 +        '${i + 1}. ${rules[i].text}',
-+      '逐条判断：条件满足的规则，立刻执行它要求的动作（可用的工具：语音来电 voice_call、通知 notify、打开应用 open、发消息、设闹钟 intent 等）；',
++      '逐条判断：条件满足的规则，立刻执行它要求的动作（可用的工具：语音来电 voice_call、通知 notify、打开应用 open、发消息、设闹钟 intent、设定来电沉默续话秒数 set_proactive_silence 等；规则里写了大白话的等待时长，先按它调 set_proactive_silence 再 voice_call）；',
 +      '条件不满足就跳过。全部不满足时只回复「无」。执行了就回复「已执行：第X条」。',
 +    ];
 +    await ref.read(chatProvider(sessionId).notifier).send(
@@ -115553,7 +115746,7 @@ index a361bf55..a7f48c05 100644
    await audio.end(id);
  }
 diff --git a/app/lib/speech/call/voice_call.dart b/app/lib/speech/call/voice_call.dart
-index d97ef1a0..0bc41723 100644
+index d97ef1a0..ccd4058f 100644
 --- a/app/lib/speech/call/voice_call.dart
 +++ b/app/lib/speech/call/voice_call.dart
 @@ -20,7 +20,9 @@ import 'dart:async';
@@ -115623,7 +115816,7 @@ index d97ef1a0..0bc41723 100644
      _turns.add(CallTurn(_heard));
      _reply = '';
      _said = '';
-@@ -432,13 +450,45 @@ class VoiceCallController extends ChangeNotifier {
+@@ -432,13 +450,69 @@ class VoiceCallController extends ChangeNotifier {
      }
    }
  
@@ -115639,6 +115832,30 @@ index d97ef1a0..0bc41723 100644
 +    _replyDone = false;
 +    unawaited(const DiagnosticsChannel().recordVoiceStage('reply_expected'));
 +    diagWake('call: reply expected (wake / shortcut first words)');
++  }
++
++  /// 主动陪伴来电：AI 说完进入等待后，机主沉默 [proactiveSilence] 就递一句「继续说」，
++  /// 让 AI 持续主动说话、观察机主回应；机主一开口或通话结束立即停表。
++  Duration _proactiveSilence = const Duration(seconds: 8);
++  bool _proactive = false;
++  Timer? _silenceTimer;
++
++  /// 机主在设置里调的间隔（3~60 秒，默认 8）；超出范围夹回安全值。
++  void enableProactiveLoop([int seconds = 8]) {
++    _proactive = true;
++    _proactiveSilence = Duration(seconds: seconds.clamp(3, 120));
++  }
++
++  void _armSilence() {
++    if (!_proactive) return;
++    _silenceTimer?.cancel();
++    _silenceTimer = Timer(_proactiveSilence, () {
++      if (_disposed || _phase != CallPhase.listening) return;
++      // 机主一直没说话：给模型递话，让它继续主动陪伴（换内容、不重复）。
++      expectReply();
++      unawaited(conversation.send('（机主一直没有说话。继续你的主动陪伴：不要挂断，'
++          '换一句自然的关心或提问，不要重复刚说过的话，每次只说一两句。）'));
++    });
 +  }
 +
    void _onReply(CallReply reply) {
@@ -115672,7 +115889,7 @@ index d97ef1a0..0bc41723 100644
        _spoken = text.length;
        _reply = text;
        if (_turns.isNotEmpty) _turns.last = CallTurn(_turns.last.you, her: text);
-@@ -496,8 +546,11 @@ class VoiceCallController extends ChangeNotifier {
+@@ -496,8 +570,11 @@ class VoiceCallController extends ChangeNotifier {
      unawaited(thinkingCue?.call());
    }
  
@@ -115684,7 +115901,7 @@ index d97ef1a0..0bc41723 100644
      final turn = _turn;
      _outSub = out.events.listen((event) {
        if (!identical(_out, out) || _phase == CallPhase.ended) return;
-@@ -505,6 +558,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -505,6 +582,7 @@ class VoiceCallController extends ChangeNotifier {
          case SpeechOutStarted():
            _voiced = true;
            _cueTimer?.cancel();
@@ -115692,7 +115909,7 @@ index d97ef1a0..0bc41723 100644
            if (_phase == CallPhase.thinking || _phase == CallPhase.listening) _set(CallPhase.speaking);
          case SpeechOutLevel(:final value):
            _voiceLevel = value;
-@@ -587,6 +641,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -587,6 +665,7 @@ class VoiceCallController extends ChangeNotifier {
        if (ready != null) {
          _initialSpeaker = null;
          _set(CallPhase.listening);
@@ -115700,7 +115917,7 @@ index d97ef1a0..0bc41723 100644
          ready.complete();
          return;
        }
-@@ -628,6 +683,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -628,6 +707,7 @@ class VoiceCallController extends ChangeNotifier {
    }
  
    void _end(CallEnd why) {
@@ -115708,6 +115925,19 @@ index d97ef1a0..0bc41723 100644
      if (_phase == CallPhase.ended) return;
      if (audio.requiresSpeakerAck) _speakerRequest++;
      unawaited(const DiagnosticsChannel().recordVoiceStage('call_ended', code: why.index));
+@@ -649,6 +729,12 @@ class VoiceCallController extends ChangeNotifier {
+       unawaited(const DiagnosticsChannel().recordVoiceStage('listening'));
+     }
+     _phase = phase;
++    if (phase == CallPhase.listening) {
++      _armSilence();
++    } else if (_silenceTimer != null) {
++      _silenceTimer!.cancel();
++      _silenceTimer = null;
++    }
+     if (!_disposed) notifyListeners();
+   }
+ 
 diff --git a/app/lib/speech/wake_reply.dart b/app/lib/speech/wake_reply.dart
 new file mode 100644
 index 00000000..4f137961
@@ -122203,7 +122433,7 @@ index 216e55cc..5a8ae0d1 100644
                        ),
                        // 模式 and 网页模式, quietly: the one solid element stays 新对话.
 diff --git a/app/lib/ui/shell/system_entry_host.dart b/app/lib/ui/shell/system_entry_host.dart
-index 172e773b..2b5302db 100644
+index 172e773b..fbfe84e2 100644
 --- a/app/lib/ui/shell/system_entry_host.dart
 +++ b/app/lib/ui/shell/system_entry_host.dart
 @@ -37,9 +37,15 @@ import '../../state/compose_inbox.dart';
@@ -122222,20 +122452,22 @@ index 172e773b..2b5302db 100644
  
  /// Draws nothing. Put it once in the home shell's stack, next to [LinkHost].
  class SystemEntryHost extends ConsumerStatefulWidget {
-@@ -138,8 +144,53 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
+@@ -138,8 +144,57 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
      return totalAttachmentBytes(draft?.attachments ?? const []);
    }
  
-+  /// 主动陪伴的语音来电：把规则文案包装成「多段独白」脚本。
-+  /// 机主不说话时 AI 也要继续：提醒 → 没回应再关心一句 → 还没回应再收尾，然后等机主开口。
++  /// 主动陪伴的语音来电：把规则文案包装成持续对话的指令。
++  /// 不是固定念几句就完：机主不说话时通话侧会持续递话，AI 一直主动说、观察回应。
 +  String _proactiveCallScript(String text) =>
-+      '这是你主动打给机主的一通语音。请按脚本说完，每句之间停一下：'
-+      '先提醒「$text」；如果机主没有回应，再补一句关心的话；'
-+      '如果机主还没有回应，就说「需要我的时候叫我一声」，然后停下等机主说话。';
++      '这是你主动打给机主的一通语音陪伴，通话会一直进行，不要主动挂断、不要结束。'
++      '开场先提「$text」。'
++      '每次只说一两句，说完停 2~3 秒听机主回应；机主开口就顺着聊，自然关心机主。'
++      '机主沉默时，通话会再给你机会继续说：换一种方式关心或提问（近况、吃饭、休息、心情），'
++      '不要重复刚说过的话，像真的来电一样自然，不要列表式说话。';
 +
    Future<void> _onEntry(LauncherEntry entry) async {
      switch (entry) {
-+      case NewChatEntry(call: true, :final text):
++      case NewChatEntry(call: true, :final text, :final silenceSeconds):
 +        // 语音通话 from the AI key: the call page is the first thing shown — no chat page
 +        // underneath, no flash of one. The session is resolved here (current one, or a fresh
 +        // one when 开新对话 is set) and the phrase is said once the page is up.
@@ -122271,13 +122503,15 @@ index 172e773b..2b5302db 100644
 +          context,
 +          title: title.isEmpty ? appL10n.commonNewChat : title,
 +          firstWords: (text.isEmpty ? wakeGreetingInstruction : _proactiveCallScript(text)),
++          // 沉默几秒继续说话：机主在设置里调的间隔（0=默认 8 秒）。
++          proactiveSilenceSeconds: silenceSeconds,
 +          session: () async => sessionId,
 +        );
        case NewChatEntry(:final voice, :final text):
          // The microphone opens only for an app on screen; the shortcut's
          // intent can arrive a beat before Flutter hears it is resumed.
 diff --git a/app/lib/ui/speech/voice_call_page.dart b/app/lib/ui/speech/voice_call_page.dart
-index 2f99689f..9cbe3f92 100644
+index 2f99689f..9f775aad 100644
 --- a/app/lib/ui/speech/voice_call_page.dart
 +++ b/app/lib/ui/speech/voice_call_page.dart
 @@ -17,6 +17,10 @@ import 'package:flutter/services.dart';
@@ -122313,11 +122547,12 @@ index 2f99689f..9cbe3f92 100644
  import 'speech_ui.dart';
  
  /// Opens a call with the main chat's conversation. [session] gives its id,
-@@ -59,16 +67,49 @@ Future<void> openChatCall(
+@@ -59,16 +67,55 @@ Future<void> openChatCall(
    BuildContext context, {
    required String title,
    required Future<String?> Function() session,
 +  String? firstWords,
++  int? proactiveSilenceSeconds,
  }) async {
    final container = ProviderScope.containerOf(context, listen: false);
    container.read(readAloudProvider.notifier).stop();
@@ -122339,7 +122574,8 @@ index 2f99689f..9cbe3f92 100644
 +    unawaited(const MethodChannel('dsh/call-overlay').invokeMethod<void>('keepAlive', {'active': false}));
 +    container.read(wakeWordProvider.notifier).resume();
 +  };
-+  await _pushCallRoute(container, conversation, title, firstWords: firstWords);
++  await _pushCallRoute(container, conversation, title,
++      firstWords: firstWords, proactiveSilenceSeconds: proactiveSilenceSeconds);
 +  // 「正在通话的会话」标记改在通话结束时清（见 _changed）：
 +  // 收起只是页面离开，通话还活着，标记必须保留。
 +}
@@ -122350,6 +122586,7 @@ index 2f99689f..9cbe3f92 100644
 +  CallConversation conversation,
 +  String title, {
 +  String? firstWords,
++  int? proactiveSilenceSeconds,
 +}) async {
 +  final context = appNavigatorKey.currentContext;
 +  if (context == null) return;
@@ -122361,11 +122598,14 @@ index 2f99689f..9cbe3f92 100644
        reverseTransitionDuration: AppMotion.of(context, AppMotion.collapse),
 -      pageBuilder: (_, _, _) => VoiceCallPage(title: title, conversation: ChatCallConversation(container, session)),
 +      pageBuilder: (_, _, _) => VoiceCallPage(
-+          title: title, conversation: conversation, firstWords: firstWords),
++          title: title,
++          conversation: conversation,
++          firstWords: firstWords,
++          proactiveSilenceSeconds: proactiveSilenceSeconds),
        transitionsBuilder: (_, animation, _, child) {
          final curve = CurvedAnimation(parent: animation, curve: AppMotion.enter, reverseCurve: AppMotion.exit);
          // Opening: the page rises out of the dark.
-@@ -79,16 +120,18 @@ Future<void> openChatCall(
+@@ -79,16 +126,22 @@ Future<void> openChatCall(
        },
      ),
    );
@@ -122375,7 +122615,8 @@ index 2f99689f..9cbe3f92 100644
  
  class VoiceCallPage extends ConsumerStatefulWidget {
 -  const VoiceCallPage({super.key, required this.title, required this.conversation});
-+  const VoiceCallPage({super.key, required this.title, required this.conversation, this.firstWords});
++  const VoiceCallPage({super.key, required this.title, required this.conversation,
++      this.firstWords, this.proactiveSilenceSeconds});
  
    final String title;
    final CallConversation conversation;
@@ -122384,10 +122625,13 @@ index 2f99689f..9cbe3f92 100644
 +  /// 发出去的消息，通话不认为那是自己的回合，只会显示文字。
 +  final String? firstWords;
 +
++  /// 主动陪伴：机主沉默几秒后继续说话（null/0=默认 8 秒）。
++  final int? proactiveSilenceSeconds;
++
    @override
    ConsumerState<VoiceCallPage> createState() => _VoiceCallPageState();
  }
-@@ -118,35 +161,70 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -118,35 +171,70 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
    /// and the page comes in without its staggered rise.
    bool _still = false;
  
@@ -122471,7 +122715,7 @@ index 2f99689f..9cbe3f92 100644
        ),
        // The saved ones, not the defaults shown while they load (a first call after launch).
        choices: () async {
-@@ -165,6 +243,9 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -165,6 +253,9 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
          if ((await callSettings.ready()).cue && _call.cueStill) await playThinkingCue(audio);
        },
      )..addListener(_changed);
@@ -122481,7 +122725,7 @@ index 2f99689f..9cbe3f92 100644
      // Changed in 通话设置 (or anywhere) during the call: from the next sentence on.
      ref.listenManual(speechVoiceSettingsProvider, (_, _) => unawaited(_settleVoice()));
      ref.listenManual(voiceSettingsProvider, (_, _) => unawaited(_call.refreshRecognizer()));
-@@ -172,6 +253,31 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -172,6 +263,33 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
      ref.listenManual(callSettingsProvider.select((s) => s.pause), (_, pause) => _call.setPause(pause));
      HapticFeedback.mediumImpact();
      _enter.forward();
@@ -122500,6 +122744,8 @@ index 2f99689f..9cbe3f92 100644
 +      } else {
 +        // 主动陪伴来电：把脚本作为通话自己的第一句发给模型，回复走流式朗读。
 +        // 之前这里只念固定回复、脚本从没送达，模型全程沉默（只响铃不说话）。
++        // 再开启沉默续话循环：机主不说话时 AI 持续主动说、观察回应。
++        _call.enableProactiveLoop(widget.proactiveSilenceSeconds ?? 8);
 +        WidgetsBinding.instance.addPostFrameCallback((_) {
 +          if (!mounted) return;
 +          diagWake('call: proactive script sent');
@@ -122513,7 +122759,7 @@ index 2f99689f..9cbe3f92 100644
      unawaited(_start());
    }
  
-@@ -209,25 +315,59 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -209,25 +327,59 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
  
    int _settling = 0;
  
@@ -122585,7 +122831,7 @@ index 2f99689f..9cbe3f92 100644
      } on Object {
        // Without live captions the call goes on as before.
        _live = null;
-@@ -265,6 +405,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -265,6 +417,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
      switch (phase) {
        case CallPhase.listening when _since == null:
          _since = DateTime.now();
@@ -122593,7 +122839,7 @@ index 2f99689f..9cbe3f92 100644
          HapticFeedback.lightImpact();
          // Anonymous usage statistics: a call got through (the microphone is on).
          ref.read(usageStatsProvider.notifier).count(UsageCount.call);
-@@ -313,22 +454,117 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -313,22 +466,117 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
  
    @override
    void didChangeAppLifecycleState(AppLifecycleState state) {
@@ -122716,7 +122962,7 @@ index 2f99689f..9cbe3f92 100644
    void _hangUp() {
      HapticFeedback.heavyImpact();
      _call.hangUp();
-@@ -645,6 +881,17 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -645,6 +893,17 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
                          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                          crossAxisAlignment: CrossAxisAlignment.end,
                          children: [
@@ -122734,7 +122980,7 @@ index 2f99689f..9cbe3f92 100644
                            _rise(
                              0.4,
                              CallKey(
-@@ -658,7 +905,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -658,7 +917,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
                              distance: 28,
                            ),
                            _rise(
