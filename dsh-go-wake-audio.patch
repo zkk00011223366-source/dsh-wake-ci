@@ -1,10 +1,9 @@
 From: dsh <dsh@local>
-Date: Sun, 29 Nov 2026 12:45:42 +0800
-Subject: [PATCH] AI电话+锁屏+教空空闭环+设置页修复+任务开始自动解锁+坐标步骤记录
+Date: Sun, 29 Nov 2026 15:06:00 +0800
+Subject: [PATCH] AI电话+锁屏+教空空+设置页+任务开始自动解锁+解锁原因上报
 
- dsh-go-wake.patch                                  | 2065 +++++++++++++
  tooling/build-wake-apk.sh                          |   68 +
- 445 files changed, 30631 insertions(+), 1428 deletions(-)
+ 445 files changed, 30657 insertions(+), 1428 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -1629,10 +1628,10 @@ index 27a2f854..140734ba 100644
  
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/DeviceUnlock.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/DeviceUnlock.kt
 new file mode 100644
-index 00000000..ee71df25
+index 00000000..611e7be3
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/DeviceUnlock.kt
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,92 @@
 +package io.github.ccch1mneyyy.dsh_app.phone
 +
 +import io.github.ccch1mneyyy.dsh_app.phone.shell.AndroidShellController
@@ -1676,7 +1675,7 @@ index 00000000..ee71df25
 +        return shell.unlock(mapOf("op" to "unlockWake"))
 +    }
 +
-+    /** 尽力解锁一遍，返回结束后的锁屏状态；不抛异常。 */
++    /** 尽力解锁一遍，返回结束后的锁屏状态；不抛异常。失败时 reason 指明断在哪一步（不含凭据）。 */
 +    fun autoUnlock(): Map<String, Any?> {
 +        val now = System.currentTimeMillis()
 +        val previous = lastAttemptAt.get()
@@ -1686,27 +1685,39 @@ index 00000000..ee71df25
 +        lastAttemptAt.set(now)
 +        var state = status()
 +        if (state["interactive"] != true) {
-+            shell.unlock(mapOf("op" to "unlockWake"))
++            val wakeRes = shell.unlock(mapOf("op" to "unlockWake"))
 +            state = status()
++            if (state["interactive"] != true) {
++                return mapOf("ok" to false, "unlocked" to false, "reason" to "wakeFailed",
++                    "wakeOk" to wakeRes["ok"])
++            }
 +        }
 +        if (state["keyguardLocked"] != true) return mapOf("ok" to true, "unlocked" to true)
-+        shell.unlock(mapOf("op" to "unlockDismiss"))
++        val dismissRes = shell.unlock(mapOf("op" to "unlockDismiss"))
 +        state = status()
 +        if (state["keyguardLocked"] != true) return mapOf("ok" to true, "unlocked" to true)
-+        shell.unlock(mapOf("op" to "unlockReveal"))
++        val revealRes = shell.unlock(mapOf("op" to "unlockReveal"))
 +        state = status()
 +        if (state["deviceLocked"] == true) {
 +            val bytes = credential
 +            if (bytes != null && enabled) {
-+                shell.unlock(mapOf("op" to "unlockEnter", "kind" to kind, "credential" to bytes))
++                val enterRes = shell.unlock(mapOf("op" to "unlockEnter", "kind" to kind, "credential" to bytes))
++                if (enterRes["ok"] != true) {
++                    return mapOf("ok" to false, "unlocked" to false,
++                        "reason" to "enterFailed:${enterRes["reason"]}",
++                        "dismissOk" to dismissRes["ok"], "revealOk" to revealRes["ok"])
++                }
 +                shell.unlock(mapOf("op" to "unlockConfirm"))
 +                state = status()
 +            } else {
-+                return mapOf("ok" to false, "unlocked" to false, "reason" to "noCredential")
++                return mapOf("ok" to false, "unlocked" to false, "reason" to "noCredential",
++                    "dismissOk" to dismissRes["ok"], "revealOk" to revealRes["ok"])
 +            }
 +        }
 +        val unlocked = state["keyguardLocked"] != true && state["deviceLocked"] != true
-+        return mapOf("ok" to unlocked, "unlocked" to unlocked, "reason" to if (unlocked) null else "stillLocked")
++        return mapOf("ok" to unlocked, "unlocked" to unlocked,
++            "reason" to if (unlocked) null else "stillLocked",
++            "dismissOk" to dismissRes["ok"], "revealOk" to revealRes["ok"])
 +    }
 +
 +    private companion object {
@@ -2377,7 +2388,7 @@ index 612f94d1..c965e71e 100644
  }
  
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
-index 2fc7cd59..76c2261f 100644
+index 2fc7cd59..f7435e78 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
 @@ -159,7 +159,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
@@ -2529,7 +2540,7 @@ index 2fc7cd59..76c2261f 100644
              "a11yKeeper" to keeperStatus(),
              "task" to tasks.snapshot().toMap(),
              "taskInterruption" to taskJournal.status(),
-@@ -943,16 +972,297 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -943,16 +972,304 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
      override fun shownControls(): TaskControls? =
          displaySelection.controls { task, owner, reason -> stopOwner(task, owner, reason) }
  
@@ -2552,7 +2563,14 @@ index 2fc7cd59..76c2261f 100644
 +        // 不亮回来后台屏动不了），配了锁屏凭据就接着自动解锁，主屏操作也能直接进行。
 +        // 同步做完再返回：第一步屏幕读取前屏已经亮起来，避免首步读到冻结的旧帧。
 +        runCatching { deviceUnlock.wakeScreen() }
-+        runCatching { deviceUnlock.autoUnlock() }
++        val unlockResult = runCatching { deviceUnlock.autoUnlock() }.getOrElse {
++            mapOf("ok" to false, "reason" to "exception:${it.javaClass.simpleName}")
++        }
++        // 结果落到「最近操作」，锁屏下没解锁也能看到断在哪一步（不含凭据）。
++        val state = runCatching { deviceUnlock.status() }.getOrElse { emptyMap() }
++        val summary = "任务开始唤醒+解锁 · 交互=${state["interactive"]} 锁屏=${state["keyguardLocked"]} 设备锁=${state["deviceLocked"]}"
++        log.add("自动解锁", null, summary,
++            if (unlockResult["unlocked"] == true) "已解锁" else "未解锁:${unlockResult["reason"]}")
 +    }
  
      override fun enabled(): Boolean = isEnabled()
@@ -2829,7 +2847,7 @@ index 2fc7cd59..76c2261f 100644
      override fun isLocked(): Boolean {
          val km = app.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
          val power = app.getSystemService(Context.POWER_SERVICE) as PowerManager
-@@ -990,7 +1300,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -990,7 +1307,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
          if (screen != PhoneScreen.BACKGROUND) return null
          background.endTask(owner.taskId)
          // l10n:keep agent stop reason
@@ -2838,7 +2856,7 @@ index 2fc7cd59..76c2261f 100644
      }
  
      override fun a11yState(): A11yState = when {
-@@ -999,18 +1309,121 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -999,18 +1316,121 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
          else -> A11yState.DISABLED
      }
  
@@ -2894,13 +2912,13 @@ index 2fc7cd59..76c2261f 100644
          // l10n:keep agent stop reason
 -        return "不打扰模式（后台屏）用不了$reason。只能在主屏操作；要用后台屏请用户到 设置 → 手机操控 → 不打扰模式 开通。"
 +        return "虚拟屏用不了$reason。这轮请在主屏操作（background:false），或请用户到 设置 → 手机操控 → 不打扰模式 授权 Shizuku / ADB 后再用虚拟屏。"
-+    }
-+
+     }
+ 
 +    /** 【4ou】通用自愈：open 失败后的全量重置（新身份+清账+断旧通道）。 */
 +    override fun resetVscreenForReopen() {
 +        runCatching { background.resetForReopen() }
-     }
- 
++    }
++
 +    /** 【4oy】上一任务"停止"的中断收尾是否还在进行：进行中新任务 open 应等它走完，不硬拒。 */
 +    override fun vscreenInterruptInProgress(): Boolean = background.interruptInProgress()
 +
@@ -12353,10 +12371,10 @@ index 12c0a259..0b2dec50 100644
          command.isBlank() -> "invalidCommand"
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/shell/ShellUnlockInput.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/shell/ShellUnlockInput.kt
 new file mode 100644
-index 00000000..7cf28eed
+index 00000000..14af4987
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/shell/ShellUnlockInput.kt
-@@ -0,0 +1,194 @@
+@@ -0,0 +1,201 @@
 +package io.github.ccch1mneyyy.dsh_app.phone.shell
 +
 +import android.app.KeyguardManager
@@ -12483,8 +12501,15 @@ index 00000000..7cf28eed
 +            return mapOf("ok" to false, "reason" to "notLocked")
 +        }
 +        if (kind !in 0..1) return mapOf("ok" to false, "reason" to "invalidKind")
-+        if (bytes.isEmpty() || bytes.any { it.toInt() !in 32..126 }) {
-+            return mapOf("ok" to false, "reason" to "invalidCredential")
++        // PIN 只允许数字；密码允许任意 UTF-8 可打印字符（含中文密码），拒绝控制字符与空白。
++        if (kind == 0) {
++            if (bytes.isEmpty() || bytes.any { it.toInt() !in '0'.code..'9'.code }) {
++                return mapOf("ok" to false, "reason" to "invalidCredential")
++            }
++        } else {
++            if (bytes.isEmpty() || bytes.any { it.toInt() < 33 }) {
++                return mapOf("ok" to false, "reason" to "invalidCredential")
++            }
 +        }
 +        val chars = CharArray(bytes.size) { bytes[it].toInt().toChar() }
 +        return try {
