@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Sun, 29 Nov 2026 19:38:18 +0800
-Subject: [PATCH] 空空: 破甲+码点通道+教空空轨迹+相机+记忆修复
+Date: Sun, 29 Nov 2026 20:09:24 +0800
+Subject: [PATCH] 空空: 破甲+码点通道+通话默认细条+轨迹+相机+记忆
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 454 files changed, 32913 insertions(+), 1460 deletions(-)
+ 455 files changed, 33006 insertions(+), 1462 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -400,7 +400,7 @@ index 1473ba24..1147294f 100644
      <!-- Required to query activities that can process text, see:
           https://developer.android.com/training/package-visibility and
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt
-index f7f94904..d0ea0a04 100644
+index f7f94904..08335aa4 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt
 @@ -8,6 +8,7 @@ import android.content.res.Configuration
@@ -520,7 +520,7 @@ index f7f94904..d0ea0a04 100644
                      )
                      result.success(null)
                  }
-@@ -213,7 +282,39 @@ class MainActivity : FlutterActivity() {
+@@ -213,7 +282,42 @@ class MainActivity : FlutterActivity() {
      /** Flutter produced a frame recently (see RefreshRateService): auto mode follows it. */
      private var framesActive = true
  
@@ -547,6 +547,9 @@ index f7f94904..d0ea0a04 100644
 +            incoming.putExtra(io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_TEXT, text)
 +        }
 +        // 机主沉默几秒后继续说话的间隔（设置里 3~60 秒），跟着一起透传。
++        if (incoming.getBooleanExtra(io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_FROM_RULE, false)) {
++            incoming.putExtra(io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_FROM_RULE, true)
++        }
 +        val silence = incoming.getIntExtra(io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_SILENCE, 0)
 +        if (silence > 0) {
 +            incoming.putExtra(io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_SILENCE, silence)
@@ -662,10 +665,10 @@ index 00000000..90a77cf0
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/CallOverlay.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/CallOverlay.kt
 new file mode 100644
-index 00000000..f899a709
+index 00000000..3d5fd62c
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/CallOverlay.kt
-@@ -0,0 +1,369 @@
+@@ -0,0 +1,375 @@
 +package io.github.ccch1mneyyy.dsh_app.call
 +
 +import android.annotation.SuppressLint
@@ -728,7 +731,7 @@ index 00000000..f899a709
 +
 +    val shown: Boolean get() = card != null
 +
-+    fun show(context: Context, startedAtElapsed: Long): Boolean {
++    fun show(context: Context, startedAtElapsed: Long, startCollapsed: Boolean = false): Boolean {
 +        hide()
 +        val app = context.applicationContext
 +        val manager = app.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return false
@@ -739,11 +742,17 @@ index 00000000..f899a709
 +        )
 +        val area = safeArea(app, manager)
 +        val px = app.resources.displayMetrics.density
-+        val w = (CARD_W * px).roundToInt()
-+        val h = (CARD_H * px).roundToInt()
++        // 规则来电直接以细条出现：宽高与位置先按细条算，避免先闪一下卡片。
++        val w = ((if (startCollapsed) SLIVER_W else CARD_W) * px).roundToInt()
++        val h = ((if (startCollapsed) SLIVER_H else CARD_H) * px).roundToInt()
 +        val at = EdgeSnap.position(dock, w, h, area, (10 * px).roundToInt())
 +
 +        val view = buildCard(app, startedAtElapsed, px)
++        if (startCollapsed) {
++            // 细条的背景由窗口画，卡片内容藏起来。
++            (view as? FrameLayout)?.getChildAt(0)?.visibility = View.INVISIBLE
++            view.background = sliverBackground(px)
++        }
 +        val lp = WindowManager.LayoutParams(
 +            w,
 +            h,
@@ -764,7 +773,7 @@ index 00000000..f899a709
 +            wm = manager
 +            card = view
 +            params = lp
-+            collapsed = false
++            collapsed = startCollapsed
 +            true
 +        } catch (_: Exception) {
 +            card = null
@@ -1037,10 +1046,10 @@ index 00000000..f899a709
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/CallOverlayPlugin.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/CallOverlayPlugin.kt
 new file mode 100644
-index 00000000..0a7a277b
+index 00000000..09a0fb50
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/CallOverlayPlugin.kt
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,71 @@
 +package io.github.ccch1mneyyy.dsh_app.call
 +
 +import android.content.Context
@@ -1085,7 +1094,8 @@ index 00000000..0a7a277b
 +                }
 +                val startedAt = (call.argument<Number>("startedAtElapsedMs"))?.toLong()
 +                    ?: SystemClock.elapsedRealtime()
-+                result.success(CallOverlay.show(app, startedAt))
++                val collapsed = call.argument<Boolean>("collapsed") == true
++                result.success(CallOverlay.show(app, startedAt, collapsed))
 +            }
 +            "hide" -> {
 +                CallOverlay.hide()
@@ -1113,10 +1123,10 @@ index 00000000..0a7a277b
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt
 new file mode 100644
-index 00000000..991463a5
+index 00000000..0c8f19ec
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt
-@@ -0,0 +1,341 @@
+@@ -0,0 +1,343 @@
 +package io.github.ccch1mneyyy.dsh_app.companion
 +
 +import android.app.AppOpsManager
@@ -1383,6 +1393,8 @@ index 00000000..991463a5
 +                .setAction("io.github.ccch1mneyyy.kongkong.action.VOICE_CALL")
 +                .putExtra(io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_TEXT, rule.text)
 +                .putExtra(io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_SILENCE, silenceSeconds().toInt())
++                // 规则来电：默认以细条（隐藏条）出现，不铺满全屏。
++                .putExtra(io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_FROM_RULE, true)
 +                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 +            val pending = PendingIntent.getActivity(
 +                context, Random.nextInt(1000, 2000), intent,
@@ -19391,7 +19403,7 @@ index d2e531f3..550773c2 100644
              ACTION_SCREENSHOT -> ShortcutsPlugin.KIND_SCREENSHOT
              else -> null
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/shortcuts/ShortcutsPlugin.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/shortcuts/ShortcutsPlugin.kt
-index cbcc8f18..7ca58a79 100644
+index cbcc8f18..d1eddb3a 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/shortcuts/ShortcutsPlugin.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/shortcuts/ShortcutsPlugin.kt
 @@ -139,6 +139,11 @@ class ShortcutsPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHa
@@ -19406,7 +19418,7 @@ index cbcc8f18..7ca58a79 100644
          if (kind == KIND_SCREENSHOT) {
              val event = ScreenshotEntry.event(context.cacheDir, token,
                  intent.getStringExtra(EXTRA_TOKEN), intent.getStringExtra(EXTRA_PATH)) ?: return true
-@@ -146,13 +151,18 @@ class ShortcutsPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHa
+@@ -146,13 +151,19 @@ class ShortcutsPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHa
              return true
          }
          // Consumed either way: an entry without our token goes nowhere.
@@ -19424,10 +19436,11 @@ index cbcc8f18..7ca58a79 100644
              "text" to intent.getStringExtra(EXTRA_TEXT),
 +            // 主动陪伴来电：机主沉默几秒后继续说话的间隔（0=没带，取默认）。
 +            "silence" to intent.getIntExtra(EXTRA_SILENCE, 0),
++            "fromRule" to intent.getBooleanExtra(EXTRA_FROM_RULE, false),
          )
          if (ready) methods.invokeMethod("entry", event) else pending += event
          return true
-@@ -160,17 +170,19 @@ class ShortcutsPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHa
+@@ -160,17 +171,20 @@ class ShortcutsPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHa
  
      companion object {
          const val CHANNEL = "dsh/shortcuts"
@@ -19445,6 +19458,7 @@ index cbcc8f18..7ca58a79 100644
 +        const val EXTRA_HOST = "io.github.ccch1mneyyy.kongkong.entry.HOST"
 +        const val EXTRA_TEXT = "io.github.ccch1mneyyy.kongkong.entry.TEXT"
 +        const val EXTRA_SILENCE = "io.github.ccch1mneyyy.kongkong.entry.SILENCE"
++        const val EXTRA_FROM_RULE = "io.github.ccch1mneyyy.kongkong.entry.FROM_RULE"
 +        const val EXTRA_PATH = "io.github.ccch1mneyyy.kongkong.entry.PATH"
 +        const val EXTRA_TOKEN = "io.github.ccch1mneyyy.kongkong.entry.TOKEN"
 +        private const val EXTRA_TAKEN = "io.github.ccch1mneyyy.kongkong.entry.TAKEN"
@@ -107548,7 +107562,7 @@ index 00000000..8e1a253a
 +/// 全局导航键：通话悬浮球等"不挂在某个页面下"的入口用它在任何界面 push/pop。
 +final GlobalKey<NavigatorState> appNavigatorKey = GlobalKey<NavigatorState>();
 diff --git a/app/lib/l10n/app_en.arb b/app/lib/l10n/app_en.arb
-index e1de7125..526bb0d7 100644
+index e1de7125..1ec05803 100644
 --- a/app/lib/l10n/app_en.arb
 +++ b/app/lib/l10n/app_en.arb
 @@ -498,6 +498,105 @@
@@ -107813,7 +107827,7 @@ index e1de7125..526bb0d7 100644
    "speechCallPause": "Pause before she answers",
    "speechCallPauseQuick": "Short",
    "speechCallPauseNormal": "Medium",
-@@ -5756,7 +5969,25 @@
+@@ -5756,7 +5969,27 @@
    "speechCallVisualRing": "Ring",
    "speechCallVisualMono": "Line",
    "speechCallVisualGlass": "Orb",
@@ -107836,10 +107850,12 @@ index e1de7125..526bb0d7 100644
    "speechInsecure": "That service's address isn't https; the key can't be sent that way",
 +  "speechWakeFreshChat": "Start a new chat on wake",
 +  "speechWakeFreshChatHint": "Off: continue the last one; on: a fresh conversation every time (wake word and AI key alike)",
++  "speechCallHidden": "Start calls hidden (sliver only)",
++  "speechCallHiddenHint": "When on, a call starts as a thin sliver at the screen edge and keeps talking; tap it to open the full page. Proactive calls always start as a sliver.",
    "starPromptTitle": "{hours, plural, =0{I’ve kept you company in DSH Go for half an hour now~} =1{I’ve kept you company in DSH Go for an hour now~} other{I’ve kept you company in DSH Go for {hours} hours now~}}",
    "starPromptBody": "DSH Go is free and open source. If it’s made your phone a little nicer to use, please give it a Star — it means so much to this little whale!",
    "starPromptPlea": "Pretty please~ It really matters!!",
-@@ -7932,6 +8163,7 @@
+@@ -7932,6 +8165,7 @@
    "wallpaperBlur": "Blur",
    "wallpaperLighten": "Lighten",
    "wallpaperDim": "Dim",
@@ -107848,7 +107864,7 @@ index e1de7125..526bb0d7 100644
    "wallpaperPreview": "Preview",
    "wallpaperFooter": "Shown on home, in chats and in the drawer. Lighten applies in light mode, Dim in dark mode; text always stays clear. PNG, JPEG or WebP, up to 15 MB.",
 diff --git a/app/lib/l10n/app_zh.arb b/app/lib/l10n/app_zh.arb
-index ec1a316d..52c073da 100644
+index ec1a316d..86359387 100644
 --- a/app/lib/l10n/app_zh.arb
 +++ b/app/lib/l10n/app_zh.arb
 @@ -3,8 +3,8 @@
@@ -108802,7 +108818,7 @@ index ec1a316d..52c073da 100644
    "speechCallPause": "停顿多久算说完",
    "speechCallPauseQuick": "快",
    "speechCallPauseNormal": "适中",
-@@ -11221,8 +11616,26 @@
+@@ -11221,8 +11616,28 @@
    "speechCallVisualRing": "光环",
    "speechCallVisualMono": "细线",
    "speechCallVisualGlass": "光球",
@@ -108826,11 +108842,13 @@ index ec1a316d..52c073da 100644
 -  "starPromptTitle": "{hours, plural, =0{本鱼已经在 DSH Go 里陪你半个小时啦⁠~} =1{本鱼已经在 DSH Go 里陪你一个小时啦⁠~} other{本鱼已经在 DSH Go 里陪你 {hours} 个小时啦⁠~}}",
 +  "speechWakeFreshChat": "唤醒后开新对话",
 +  "speechWakeFreshChatHint": "关：接着上次那个对话；开：每次都新建一个（唤醒词和 AI 键共用）",
++  "speechCallHidden": "语音通话默认隐藏（只留细条）",
++  "speechCallHiddenHint": "打开后，接起电话直接收成屏幕边上的细条，声音照常；点细条展开全屏。主动来电不受此开关影响，一律细条出现。",
 +  "starPromptTitle": "{hours, plural, =0{本鱼已经在 空空 里陪你半个小时啦⁠~} =1{本鱼已经在 空空 里陪你一个小时啦⁠~} other{本鱼已经在 空空 里陪你 {hours} 个小时啦⁠~}}",
    "@starPromptTitle": {
      "description": "The star prompt's first line. hours is the whole hours of use so far, rounded down; 0 is half an hour (the first ask comes after 30 minutes). The word joiner keeps the ~ on the line of the word before it.",
      "placeholders": {
-@@ -11236,7 +11649,7 @@
+@@ -11236,7 +11651,7 @@
    "starPromptStar": "去 GitHub 点 Star",
    "starPromptDone": "已经点过啦",
    "starPromptLater": "下次再说",
@@ -108839,7 +108857,7 @@ index ec1a316d..52c073da 100644
    "hubStartPage": "起始页",
    "hubChatSuggestions": "聊天建议",
    "hubChatSuggestionsHint": "显示起始页的聊天建议",
-@@ -11252,7 +11665,7 @@
+@@ -11252,7 +11667,7 @@
    },
    "phoneStartupTokenTimeout": "启动等待已超时（180 秒内未收到启动标记），请查看日志",
    "phoneStartupPortNotReady": "已收到启动标记，但本机服务端口尚未就绪，请查看日志",
@@ -108848,7 +108866,7 @@ index ec1a316d..52c073da 100644
    "stateStoragePermission": "没有存储权限，存不进「下载」",
    "stateDiagnosticsStorageFull": "存储空间不足，没能生成诊断包",
    "stateDiagnosticsExportFailed": "没能导出诊断包",
-@@ -12047,15 +12460,15 @@
+@@ -12047,15 +12462,15 @@
    "systemActionsSubtitle": "让 AI 帮你打开应用和系统页面，随时可以关",
    "systemActionsReady": "已开启",
    "systemActionsWaitingEngine": "已开启，等本机引擎启动",
@@ -108867,7 +108885,7 @@ index ec1a316d..52c073da 100644
    "systemActionsCanTitle": "能做的",
    "systemActionsCanOpen": "打开应用或链接",
    "systemActionsCanOpenHint": "应用要写包名，不能按名字找",
-@@ -12089,7 +12502,7 @@
+@@ -12089,7 +12504,7 @@
    "systemActionsDisclosureWhatTitle": "能做什么",
    "systemActionsDisclosureWhatBody": "打开应用或链接，打开日历、拨号、分享、导航界面，发通知，写剪贴板，把步骤交还给你。这个版本开通了系统提醒时，还能设闹钟和计时器。",
    "systemActionsDisclosureWhenTitle": "什么时候做",
@@ -108876,7 +108894,7 @@ index ec1a316d..52c073da 100644
    "systemActionsDisclosureWhoTitle": "发给谁",
    "systemActionsDisclosureWhoBody": "动作的结果会回到对话，发给你选的模型。",
    "systemActionsDisclosureNeverTitle": "不会做什么",
-@@ -12097,7 +12510,7 @@
+@@ -12097,7 +12512,7 @@
    "systemActionsDisclosureStopTitle": "怎么停",
    "systemActionsDisclosureStopBody": "随时在这里关掉。交还提示可以点停止。",
    "systemActionsHandoffTitle": "轮到你来操作",
@@ -108885,7 +108903,7 @@ index ec1a316d..52c073da 100644
    "systemActionsHandoffFailed": "这次没算上，提示如果还在可以再点一次",
    "systemActionsResultOpened": "已打开界面，还没确认里面的事办完。",
    "systemActionsResultContinued": "你点了继续。这只说明你确认了，不代表其他应用里的操作完成了。",
-@@ -12106,7 +12519,7 @@
+@@ -12106,7 +12521,7 @@
    "systemActionsResultClipboard": "文字已写入剪贴板。",
    "systemActionsResultUnknownDetail": "系统调用可能已经发出，结果未知。不会自动重试，请自己看一下实际状态。",
    "systemActionsResultUnsupported": "鸿蒙版不支持这个动作，没有执行。",
@@ -108894,7 +108912,7 @@ index ec1a316d..52c073da 100644
    "systemActionsResultUnavailable": "系统操作没开或暂时连不上，没有执行。到「设置 → 系统操作」看看。",
    "systemActionsResultStopped": "已停止。",
    "systemActionsResultTimeout": "等待超时，没有结果。",
-@@ -12789,7 +13202,7 @@
+@@ -12789,7 +13204,7 @@
        }
      }
    },
@@ -108903,7 +108921,7 @@ index ec1a316d..52c073da 100644
    "tavernStorybookContents": "目录",
    "tavernStorybookChapter": "第 {n} 章",
    "@tavernStorybookChapter": {
-@@ -14579,13 +14992,13 @@
+@@ -14579,13 +14994,13 @@
      }
    },
    "updateSettingsOpenFailed": "没能打开系统设置",
@@ -108919,7 +108937,7 @@ index ec1a316d..52c073da 100644
    "updateWrongPackage": "不是 DSH 的安装包",
    "updateWrongPackageMessage": "下载到的文件不对，已删除，请稍后重试。",
    "updateDowngradeBlocked": "不能降级安装",
-@@ -14628,7 +15041,7 @@
+@@ -14628,7 +15043,7 @@
    "updateNewVersionFound": "发现新版本",
    "updateReleaseNotes": "更新内容",
    "updateNoReleaseNotes": "这个版本没有写更新说明。",
@@ -108928,7 +108946,7 @@ index ec1a316d..52c073da 100644
    "updateNoCompatiblePackage": "没有适合本机的安装包",
    "updateDownloading": "正在下载",
    "updateDownloadSource": "经由 {source}",
-@@ -14646,7 +15059,7 @@
+@@ -14646,7 +15061,7 @@
    "updateConfirmInstallNote": "在系统弹窗里确认安装",
    "updatePackageDownloaded": "安装包已下载",
    "updateReadyToInstall": "校验通过，可以安装了。",
@@ -108937,7 +108955,7 @@ index ec1a316d..52c073da 100644
    "updateAllowInstallMessage": "在系统设置里打开「安装未知应用」，回来后自动继续。",
    "updateOpenReleasePage": "打开发布页",
    "updateUpdateNow": "立即更新",
-@@ -14689,10 +15102,10 @@
+@@ -14689,10 +15104,10 @@
      }
    },
    "usageStatsTitle": "发送匿名使用统计",
@@ -108950,7 +108968,7 @@ index ec1a316d..52c073da 100644
    "usageUpgradeLearn": "了解",
    "usageUpgradeOff": "关闭",
    "viewArtifactSaved": "已存到 {value}",
-@@ -15401,7 +15814,7 @@
+@@ -15401,7 +15816,7 @@
    "viewTipImageZoom": "看图时双击放大、双指缩放，长按可以保存",
    "viewTipQueuedRecall": "排队中的消息可以撤回到输入框再改",
    "viewTipKeyboard": "接了键盘：Ctrl+Enter 发送，连按两次 Esc 停止",
@@ -108959,7 +108977,7 @@ index ec1a316d..52c073da 100644
    "viewTipShareSelect": "分享对话时长按再滑动，可以一次选中多条消息",
    "viewTipChartDrag": "回复里的图表可以左右拖动，看每个点的数值",
    "viewTipCopyPath": "改动卡里长按某个文件，可以复制它的路径",
-@@ -15571,7 +15984,7 @@
+@@ -15571,7 +15986,7 @@
        }
      }
    },
@@ -108968,7 +108986,7 @@ index ec1a316d..52c073da 100644
    "@viewContinueHeader": {
      "placeholders": {
        "value": {
-@@ -15608,7 +16021,7 @@
+@@ -15608,7 +16023,7 @@
    "viewShareNoPermission": "没有存储权限，没能保存",
    "viewShareOpenFailed": "没能打开分享",
    "viewShareLinkFailed": "没能生成链接，稍后再试",
@@ -108977,7 +108995,7 @@ index ec1a316d..52c073da 100644
    "@viewShareLinkText": {
      "placeholders": {
        "first": {
-@@ -15636,7 +16049,7 @@
+@@ -15636,7 +16051,7 @@
        }
      }
    },
@@ -108986,7 +109004,7 @@ index ec1a316d..52c073da 100644
    "viewShareWebHint": "任何浏览器都能打开，不用联网",
    "viewShareMarkdownHint": "纯文本，随处可读",
    "viewShareLinkHint": "端到端加密，服务器看不到内容",
-@@ -16257,6 +16670,7 @@
+@@ -16257,6 +16672,7 @@
    "wallpaperBlur": "模糊",
    "wallpaperLighten": "提亮",
    "wallpaperDim": "压暗",
@@ -108994,7 +109012,7 @@ index ec1a316d..52c073da 100644
    "wallpaperReplace": "更换图片",
    "wallpaperPreview": "预览",
    "wallpaperFooter": "用于首页、对话和抽屉。提亮在浅色模式、压暗在深色模式下各自生效，文字始终清晰。PNG、JPEG、WebP，15 MB 以内",
-@@ -16364,7 +16778,7 @@
+@@ -16364,7 +16780,7 @@
    "workshopAbout": "简介",
    "workshopNoDescription": "作者没有写简介。",
    "workshopSource": "来源",
@@ -109004,7 +109022,7 @@ index ec1a316d..52c073da 100644
      "placeholders": {
        "version": {
 diff --git a/app/lib/l10n/gen/app_localizations.dart b/app/lib/l10n/gen/app_localizations.dart
-index 05ad2de7..11ccd28a 100644
+index 05ad2de7..5cfa40cc 100644
 --- a/app/lib/l10n/gen/app_localizations.dart
 +++ b/app/lib/l10n/gen/app_localizations.dart
 @@ -113,13 +113,13 @@ abstract class L10n {
@@ -110978,7 +110996,7 @@ index 05ad2de7..11ccd28a 100644
    /// No description provided for @speechCallPause.
    ///
    /// In zh, this message translates to:
-@@ -34628,16 +35906,124 @@ abstract class L10n {
+@@ -34628,16 +35906,136 @@ abstract class L10n {
    /// **'光球'**
    String get speechCallVisualGlass;
  
@@ -111096,6 +111114,18 @@ index 05ad2de7..11ccd28a 100644
 +  /// **'关：接着上次那个对话；开：每次都新建一个（唤醒词和 AI 键共用）'**
 +  String get speechWakeFreshChatHint;
 +
++  /// No description provided for @speechCallHidden.
++  ///
++  /// In zh, this message translates to:
++  /// **'语音通话默认隐藏（只留细条）'**
++  String get speechCallHidden;
++
++  /// No description provided for @speechCallHiddenHint.
++  ///
++  /// In zh, this message translates to:
++  /// **'打开后，接起电话直接收成屏幕边上的细条，声音照常；点细条展开全屏。主动来电不受此开关影响，一律细条出现。'**
++  String get speechCallHiddenHint;
++
    /// The star prompt's first line. hours is the whole hours of use so far, rounded down; 0 is half an hour (the first ask comes after 30 minutes). The word joiner keeps the ~ on the line of the word before it.
    ///
    /// In zh, this message translates to:
@@ -111104,7 +111134,7 @@ index 05ad2de7..11ccd28a 100644
    String starPromptTitle(int hours);
  
    /// No description provided for @starPromptBody.
-@@ -34673,7 +36059,7 @@ abstract class L10n {
+@@ -34673,7 +36071,7 @@ abstract class L10n {
    /// No description provided for @starSettingsTitle.
    ///
    /// In zh, this message translates to:
@@ -111113,7 +111143,7 @@ index 05ad2de7..11ccd28a 100644
    String get starSettingsTitle;
  
    /// No description provided for @hubStartPage.
-@@ -34727,7 +36113,7 @@ abstract class L10n {
+@@ -34727,7 +36125,7 @@ abstract class L10n {
    /// No description provided for @stateDiagnosticsSubject.
    ///
    /// In zh, this message translates to:
@@ -111122,7 +111152,7 @@ index 05ad2de7..11ccd28a 100644
    String get stateDiagnosticsSubject;
  
    /// No description provided for @stateStoragePermission.
-@@ -37037,7 +38423,7 @@ abstract class L10n {
+@@ -37037,7 +38435,7 @@ abstract class L10n {
    /// No description provided for @systemActionsOffScreen.
    ///
    /// In zh, this message translates to:
@@ -111131,7 +111161,7 @@ index 05ad2de7..11ccd28a 100644
    String get systemActionsOffScreen;
  
    /// No description provided for @systemActionsConnecting.
-@@ -37079,13 +38465,13 @@ abstract class L10n {
+@@ -37079,13 +38477,13 @@ abstract class L10n {
    /// No description provided for @systemActionsOnScreenTitle.
    ///
    /// In zh, this message translates to:
@@ -111147,7 +111177,7 @@ index 05ad2de7..11ccd28a 100644
    String get systemActionsOnScreenBody;
  
    /// No description provided for @systemActionsCanTitle.
-@@ -37289,7 +38675,7 @@ abstract class L10n {
+@@ -37289,7 +38687,7 @@ abstract class L10n {
    /// No description provided for @systemActionsDisclosureWhenBody.
    ///
    /// In zh, this message translates to:
@@ -111156,7 +111186,7 @@ index 05ad2de7..11ccd28a 100644
    String get systemActionsDisclosureWhenBody;
  
    /// No description provided for @systemActionsDisclosureWhoTitle.
-@@ -37337,7 +38723,7 @@ abstract class L10n {
+@@ -37337,7 +38735,7 @@ abstract class L10n {
    /// No description provided for @systemActionsHandoffNote.
    ///
    /// In zh, this message translates to:
@@ -111165,7 +111195,7 @@ index 05ad2de7..11ccd28a 100644
    String get systemActionsHandoffNote;
  
    /// No description provided for @systemActionsHandoffFailed.
-@@ -37391,7 +38777,7 @@ abstract class L10n {
+@@ -37391,7 +38789,7 @@ abstract class L10n {
    /// No description provided for @systemActionsResultOffScreen.
    ///
    /// In zh, this message translates to:
@@ -111174,7 +111204,7 @@ index 05ad2de7..11ccd28a 100644
    String get systemActionsResultOffScreen;
  
    /// No description provided for @systemActionsResultUnavailable.
-@@ -39413,7 +40799,7 @@ abstract class L10n {
+@@ -39413,7 +40811,7 @@ abstract class L10n {
    /// No description provided for @tavernStorybookMadeWith.
    ///
    /// In zh, this message translates to:
@@ -111183,7 +111213,7 @@ index 05ad2de7..11ccd28a 100644
    String get tavernStorybookMadeWith;
  
    /// No description provided for @tavernStorybookContents.
-@@ -44387,7 +45773,7 @@ abstract class L10n {
+@@ -44387,7 +45785,7 @@ abstract class L10n {
    /// No description provided for @updateSettingsOpenFailedMessage.
    ///
    /// In zh, this message translates to:
@@ -111192,7 +111222,7 @@ index 05ad2de7..11ccd28a 100644
    String get updateSettingsOpenFailedMessage;
  
    /// No description provided for @updateInstallCancelled.
-@@ -44423,7 +45809,7 @@ abstract class L10n {
+@@ -44423,7 +45821,7 @@ abstract class L10n {
    /// No description provided for @updateSignatureMismatchMessage.
    ///
    /// In zh, this message translates to:
@@ -111201,7 +111231,7 @@ index 05ad2de7..11ccd28a 100644
    String get updateSignatureMismatchMessage;
  
    /// No description provided for @updateWrongPackage.
-@@ -44537,7 +45923,7 @@ abstract class L10n {
+@@ -44537,7 +45935,7 @@ abstract class L10n {
    /// No description provided for @updateInstallKeepsData.
    ///
    /// In zh, this message translates to:
@@ -111210,7 +111240,7 @@ index 05ad2de7..11ccd28a 100644
    String get updateInstallKeepsData;
  
    /// No description provided for @updateNoCompatiblePackage.
-@@ -44603,7 +45989,7 @@ abstract class L10n {
+@@ -44603,7 +46001,7 @@ abstract class L10n {
    /// No description provided for @updateAllowInstall.
    ///
    /// In zh, this message translates to:
@@ -111219,7 +111249,7 @@ index 05ad2de7..11ccd28a 100644
    String get updateAllowInstall;
  
    /// No description provided for @updateAllowInstallMessage.
-@@ -44735,7 +46121,7 @@ abstract class L10n {
+@@ -44735,7 +46133,7 @@ abstract class L10n {
    /// No description provided for @usageStatsSection.
    ///
    /// In zh, this message translates to:
@@ -111228,7 +111258,7 @@ index 05ad2de7..11ccd28a 100644
    String get usageStatsSection;
  
    /// No description provided for @usageStatsFooter.
-@@ -44753,7 +46139,7 @@ abstract class L10n {
+@@ -44753,7 +46151,7 @@ abstract class L10n {
    /// No description provided for @usageUpgradeNotice.
    ///
    /// In zh, this message translates to:
@@ -111237,7 +111267,7 @@ index 05ad2de7..11ccd28a 100644
    String get usageUpgradeNotice;
  
    /// No description provided for @usageUpgradeLearn.
-@@ -45845,7 +47231,7 @@ abstract class L10n {
+@@ -45845,7 +47243,7 @@ abstract class L10n {
    /// No description provided for @viewTipShareIn.
    ///
    /// In zh, this message translates to:
@@ -111246,7 +111276,7 @@ index 05ad2de7..11ccd28a 100644
    String get viewTipShareIn;
  
    /// No description provided for @viewTipShareSelect.
-@@ -46265,7 +47651,7 @@ abstract class L10n {
+@@ -46265,7 +47663,7 @@ abstract class L10n {
    /// No description provided for @viewContinueHeader.
    ///
    /// In zh, this message translates to:
@@ -111255,7 +111285,7 @@ index 05ad2de7..11ccd28a 100644
    String viewContinueHeader(String value);
  
    /// No description provided for @viewContinueUser.
-@@ -46361,7 +47747,7 @@ abstract class L10n {
+@@ -46361,7 +47759,7 @@ abstract class L10n {
    /// No description provided for @viewShareLinkText.
    ///
    /// In zh, this message translates to:
@@ -111264,7 +111294,7 @@ index 05ad2de7..11ccd28a 100644
    String viewShareLinkText(String first, String second);
  
    /// No description provided for @viewShareEmpty.
-@@ -46385,7 +47771,7 @@ abstract class L10n {
+@@ -46385,7 +47783,7 @@ abstract class L10n {
    /// No description provided for @viewShareFileHint.
    ///
    /// In zh, this message translates to:
@@ -111273,7 +111303,7 @@ index 05ad2de7..11ccd28a 100644
    String get viewShareFileHint;
  
    /// No description provided for @viewShareWebHint.
-@@ -47684,6 +49070,12 @@ abstract class L10n {
+@@ -47684,6 +49082,12 @@ abstract class L10n {
    /// **'压暗'**
    String get wallpaperDim;
  
@@ -111286,7 +111316,7 @@ index 05ad2de7..11ccd28a 100644
    /// No description provided for @wallpaperReplace.
    ///
    /// In zh, this message translates to:
-@@ -48203,7 +49595,7 @@ abstract class L10n {
+@@ -48203,7 +49607,7 @@ abstract class L10n {
    /// No description provided for @workshopMinApp.
    ///
    /// In zh, this message translates to:
@@ -111296,7 +111326,7 @@ index 05ad2de7..11ccd28a 100644
  
    /// No description provided for @workshopInstalledVersion.
 diff --git a/app/lib/l10n/gen/app_localizations_en.dart b/app/lib/l10n/gen/app_localizations_en.dart
-index 546fef86..39ba5bed 100644
+index 546fef86..76fef443 100644
 --- a/app/lib/l10n/gen/app_localizations_en.dart
 +++ b/app/lib/l10n/gen/app_localizations_en.dart
 @@ -1707,6 +1707,321 @@ class L10nEn extends L10n {
@@ -112053,7 +112083,7 @@ index 546fef86..39ba5bed 100644
    @override
    String get speechCallPause => 'Pause before she answers';
  
-@@ -19883,9 +20588,65 @@ class L10nEn extends L10n {
+@@ -19883,9 +20588,72 @@ class L10nEn extends L10n {
    @override
    String get speechCallVisualGlass => 'Orb';
  
@@ -112116,10 +112146,17 @@ index 546fef86..39ba5bed 100644
 +  String get speechWakeFreshChatHint =>
 +      'Off: continue the last one; on: a fresh conversation every time (wake word and AI key alike)';
 +
++  @override
++  String get speechCallHidden => 'Start calls hidden (sliver only)';
++
++  @override
++  String get speechCallHiddenHint =>
++      'When on, a call starts as a thin sliver at the screen edge and keeps talking; tap it to open the full page. Proactive calls always start as a sliver.';
++
    @override
    String starPromptTitle(int hours) {
      String _temp0 = intl.Intl.pluralLogic(
-@@ -27559,6 +28320,9 @@ class L10nEn extends L10n {
+@@ -27559,6 +28327,9 @@ class L10nEn extends L10n {
    @override
    String get wallpaperDim => 'Dim';
  
@@ -112130,7 +112167,7 @@ index 546fef86..39ba5bed 100644
    String get wallpaperReplace => 'Replace picture';
  
 diff --git a/app/lib/l10n/gen/app_localizations_zh.dart b/app/lib/l10n/gen/app_localizations_zh.dart
-index c66b20de..f27faf65 100644
+index c66b20de..2724a9a3 100644
 --- a/app/lib/l10n/gen/app_localizations_zh.dart
 +++ b/app/lib/l10n/gen/app_localizations_zh.dart
 @@ -19,10 +19,10 @@ class L10nZh extends L10n {
@@ -113452,7 +113489,7 @@ index c66b20de..f27faf65 100644
    @override
    String get speechCallPause => '停顿多久算说完';
  
-@@ -18838,17 +19523,71 @@ class L10nZh extends L10n {
+@@ -18838,17 +19523,77 @@ class L10nZh extends L10n {
    @override
    String get speechCallVisualGlass => '光球';
  
@@ -113513,6 +113550,12 @@ index c66b20de..f27faf65 100644
 +  @override
 +  String get speechWakeFreshChatHint => '关：接着上次那个对话；开：每次都新建一个（唤醒词和 AI 键共用）';
 +
++  @override
++  String get speechCallHidden => '语音通话默认隐藏（只留细条）';
++
++  @override
++  String get speechCallHiddenHint => '打开后，接起电话直接收成屏幕边上的细条，声音照常；点细条展开全屏。主动来电不受此开关影响，一律细条出现。';
++
    @override
    String starPromptTitle(int hours) {
      String _temp0 = intl.Intl.pluralLogic(
@@ -113527,7 +113570,7 @@ index c66b20de..f27faf65 100644
      );
      return '$_temp0';
    }
-@@ -18869,7 +19608,7 @@ class L10nZh extends L10n {
+@@ -18869,7 +19614,7 @@ class L10nZh extends L10n {
    String get starPromptLater => '下次再说';
  
    @override
@@ -113536,7 +113579,7 @@ index c66b20de..f27faf65 100644
  
    @override
    String get hubStartPage => '起始页';
-@@ -18898,7 +19637,7 @@ class L10nZh extends L10n {
+@@ -18898,7 +19643,7 @@ class L10nZh extends L10n {
    String get phoneStartupPortNotReady => '已收到启动标记，但本机服务端口尚未就绪，请查看日志';
  
    @override
@@ -113545,7 +113588,7 @@ index c66b20de..f27faf65 100644
  
    @override
    String get stateStoragePermission => '没有存储权限，存不进「下载」';
-@@ -20159,7 +20898,7 @@ class L10nZh extends L10n {
+@@ -20159,7 +20904,7 @@ class L10nZh extends L10n {
    String get systemActionsWaitingEngine => '已开启，等本机引擎启动';
  
    @override
@@ -113554,7 +113597,7 @@ index c66b20de..f27faf65 100644
  
    @override
    String get systemActionsConnecting => '正在连接';
-@@ -20180,10 +20919,10 @@ class L10nZh extends L10n {
+@@ -20180,10 +20925,10 @@ class L10nZh extends L10n {
    String get systemActionsRemoteHint => '系统操作只在本机引擎的对话里有效';
  
    @override
@@ -113567,7 +113610,7 @@ index c66b20de..f27faf65 100644
  
    @override
    String get systemActionsCanTitle => '能做的';
-@@ -20285,7 +21024,7 @@ class L10nZh extends L10n {
+@@ -20285,7 +21030,7 @@ class L10nZh extends L10n {
    String get systemActionsDisclosureWhenTitle => '什么时候做';
  
    @override
@@ -113576,7 +113619,7 @@ index c66b20de..f27faf65 100644
  
    @override
    String get systemActionsDisclosureWhoTitle => '发给谁';
-@@ -20309,7 +21048,7 @@ class L10nZh extends L10n {
+@@ -20309,7 +21054,7 @@ class L10nZh extends L10n {
    String get systemActionsHandoffTitle => '轮到你来操作';
  
    @override
@@ -113585,7 +113628,7 @@ index c66b20de..f27faf65 100644
  
    @override
    String get systemActionsHandoffFailed => '这次没算上，提示如果还在可以再点一次';
-@@ -20336,7 +21075,7 @@ class L10nZh extends L10n {
+@@ -20336,7 +21081,7 @@ class L10nZh extends L10n {
    String get systemActionsResultUnsupported => '鸿蒙版不支持这个动作，没有执行。';
  
    @override
@@ -113594,7 +113637,7 @@ index c66b20de..f27faf65 100644
  
    @override
    String get systemActionsResultUnavailable => '系统操作没开或暂时连不上，没有执行。到「设置 → 系统操作」看看。';
-@@ -21440,7 +22179,7 @@ class L10nZh extends L10n {
+@@ -21440,7 +22185,7 @@ class L10nZh extends L10n {
    }
  
    @override
@@ -113603,7 +113646,7 @@ index c66b20de..f27faf65 100644
  
    @override
    String get tavernStorybookContents => '目录';
-@@ -24200,7 +24939,7 @@ class L10nZh extends L10n {
+@@ -24200,7 +24945,7 @@ class L10nZh extends L10n {
    String get updateSettingsOpenFailed => '没能打开系统设置';
  
    @override
@@ -113612,7 +113655,7 @@ index c66b20de..f27faf65 100644
  
    @override
    String get updateInstallCancelled => '已取消安装';
-@@ -24218,7 +24957,7 @@ class L10nZh extends L10n {
+@@ -24218,7 +24963,7 @@ class L10nZh extends L10n {
    String get updateSignatureMismatch => '签名不一致，不能直接覆盖';
  
    @override
@@ -113621,7 +113664,7 @@ index c66b20de..f27faf65 100644
  
    @override
    String get updateWrongPackage => '不是 DSH 的安装包';
-@@ -24281,7 +25020,7 @@ class L10nZh extends L10n {
+@@ -24281,7 +25026,7 @@ class L10nZh extends L10n {
    String get updateNoReleaseNotes => '这个版本没有写更新说明。';
  
    @override
@@ -113630,7 +113673,7 @@ index c66b20de..f27faf65 100644
  
    @override
    String get updateNoCompatiblePackage => '没有适合本机的安装包';
-@@ -24316,7 +25055,7 @@ class L10nZh extends L10n {
+@@ -24316,7 +25061,7 @@ class L10nZh extends L10n {
    String get updateReadyToInstall => '校验通过，可以安装了。';
  
    @override
@@ -113639,7 +113682,7 @@ index c66b20de..f27faf65 100644
  
    @override
    String get updateAllowInstallMessage => '在系统设置里打开「安装未知应用」，回来后自动继续。';
-@@ -24389,7 +25128,7 @@ class L10nZh extends L10n {
+@@ -24389,7 +25134,7 @@ class L10nZh extends L10n {
    String get usageStatsTitle => '发送匿名使用统计';
  
    @override
@@ -113648,7 +113691,7 @@ index c66b20de..f27faf65 100644
  
    @override
    String get usageStatsFooter =>
-@@ -24399,7 +25138,7 @@ class L10nZh extends L10n {
+@@ -24399,7 +25144,7 @@ class L10nZh extends L10n {
    String get usageNoticeBody => '不含对话和个人信息，可随时关闭';
  
    @override
@@ -113657,7 +113700,7 @@ index c66b20de..f27faf65 100644
  
    @override
    String get usageUpgradeLearn => '了解';
-@@ -25081,7 +25820,7 @@ class L10nZh extends L10n {
+@@ -25081,7 +25826,7 @@ class L10nZh extends L10n {
    String get viewTipKeyboard => '接了键盘：Ctrl+Enter 发送，连按两次 Esc 停止';
  
    @override
@@ -113666,7 +113709,7 @@ index c66b20de..f27faf65 100644
  
    @override
    String get viewTipShareSelect => '分享对话时长按再滑动，可以一次选中多条消息';
-@@ -25318,7 +26057,7 @@ class L10nZh extends L10n {
+@@ -25318,7 +26063,7 @@ class L10nZh extends L10n {
  
    @override
    String viewContinueHeader(String value) {
@@ -113675,7 +113718,7 @@ index c66b20de..f27faf65 100644
    }
  
    @override
-@@ -25372,7 +26111,7 @@ class L10nZh extends L10n {
+@@ -25372,7 +26117,7 @@ class L10nZh extends L10n {
  
    @override
    String viewShareLinkText(String first, String second) {
@@ -113684,7 +113727,7 @@ index c66b20de..f27faf65 100644
    }
  
    @override
-@@ -25389,7 +26128,7 @@ class L10nZh extends L10n {
+@@ -25389,7 +26134,7 @@ class L10nZh extends L10n {
    }
  
    @override
@@ -113693,7 +113736,7 @@ index c66b20de..f27faf65 100644
  
    @override
    String get viewShareWebHint => '任何浏览器都能打开，不用联网';
-@@ -26148,6 +26887,9 @@ class L10nZh extends L10n {
+@@ -26148,6 +26893,9 @@ class L10nZh extends L10n {
    @override
    String get wallpaperDim => '压暗';
  
@@ -113703,7 +113746,7 @@ index c66b20de..f27faf65 100644
    @override
    String get wallpaperReplace => '更换图片';
  
-@@ -26414,7 +27156,7 @@ class L10nZh extends L10n {
+@@ -26414,7 +27162,7 @@ class L10nZh extends L10n {
  
    @override
    String workshopMinApp(String version) {
@@ -115192,7 +115235,7 @@ index 8c086cd3..db8d7c95 100644
      "placeholders": {
        "skill": {
 diff --git a/app/lib/l10n/parts/speech_en.arb b/app/lib/l10n/parts/speech_en.arb
-index 1b20cf24..d883082f 100644
+index 1b20cf24..f07db251 100644
 --- a/app/lib/l10n/parts/speech_en.arb
 +++ b/app/lib/l10n/parts/speech_en.arb
 @@ -113,6 +113,7 @@
@@ -115203,7 +115246,7 @@ index 1b20cf24..d883082f 100644
    "speechCallPause": "Pause before she answers",
    "speechCallPauseQuick": "Short",
    "speechCallPauseNormal": "Medium",
-@@ -134,5 +135,23 @@
+@@ -134,5 +135,25 @@
    "speechCallVisualRing": "Ring",
    "speechCallVisualMono": "Line",
    "speechCallVisualGlass": "Orb",
@@ -115226,10 +115269,12 @@ index 1b20cf24..d883082f 100644
 +  "speechWakeStateOff": "Off",
 +  "speechInsecure": "That service's address isn't https; the key can't be sent that way",
 +  "speechWakeFreshChat": "Start a new chat on wake",
-+  "speechWakeFreshChatHint": "Off: continue the last one; on: a fresh conversation every time (wake word and AI key alike)"
++  "speechWakeFreshChatHint": "Off: continue the last one; on: a fresh conversation every time (wake word and AI key alike)",
++  "speechCallHidden": "Start calls hidden (sliver only)",
++  "speechCallHiddenHint": "When on, a call starts as a thin sliver at the screen edge and keeps talking; tap it to open the full page. Proactive calls always start as a sliver."
  }
 diff --git a/app/lib/l10n/parts/speech_zh.arb b/app/lib/l10n/parts/speech_zh.arb
-index 3822fa20..fd7b2101 100644
+index 3822fa20..ea81be23 100644
 --- a/app/lib/l10n/parts/speech_zh.arb
 +++ b/app/lib/l10n/parts/speech_zh.arb
 @@ -113,6 +113,7 @@
@@ -115240,7 +115285,7 @@ index 3822fa20..fd7b2101 100644
    "speechCallPause": "停顿多久算说完",
    "speechCallPauseQuick": "快",
    "speechCallPauseNormal": "适中",
-@@ -134,5 +135,23 @@
+@@ -134,5 +135,25 @@
    "speechCallVisualRing": "光环",
    "speechCallVisualMono": "细线",
    "speechCallVisualGlass": "光球",
@@ -115263,7 +115308,9 @@ index 3822fa20..fd7b2101 100644
 +  "speechWakeStateOff": "已关闭",
 +  "speechInsecure": "这个云端服务的地址不是 https，Key 不能这样发出去",
 +  "speechWakeFreshChat": "唤醒后开新对话",
-+  "speechWakeFreshChatHint": "关：接着上次那个对话；开：每次都新建一个（唤醒词和 AI 键共用）"
++  "speechWakeFreshChatHint": "关：接着上次那个对话；开：每次都新建一个（唤醒词和 AI 键共用）",
++  "speechCallHidden": "语音通话默认隐藏（只留细条）",
++  "speechCallHiddenHint": "打开后，接起电话直接收成屏幕边上的细条，声音照常；点细条展开全屏。主动来电不受此开关影响，一律细条出现。"
  }
 diff --git a/app/lib/l10n/parts/star_zh.arb b/app/lib/l10n/parts/star_zh.arb
 index e6232459..42c5ef9d 100644
@@ -115489,10 +115536,10 @@ index 7190dae5..91d2bbfa 100644
      "placeholders": {
        "version": {
 diff --git a/app/lib/links/launcher_entries.dart b/app/lib/links/launcher_entries.dart
-index d0e32a53..15b533f8 100644
+index d0e32a53..3b3f420c 100644
 --- a/app/lib/links/launcher_entries.dart
 +++ b/app/lib/links/launcher_entries.dart
-@@ -31,6 +31,11 @@ sealed class LauncherEntry {
+@@ -31,6 +31,12 @@ sealed class LauncherEntry {
      return switch (raw['kind']) {
        'new' => NewChatEntry(text: text),
        'voice' => NewChatEntry(voice: true, text: text),
@@ -115500,16 +115547,17 @@ index d0e32a53..15b533f8 100644
 +      // text 是开场招呼（主动陪伴的语音来电会把规则文案带进来）；
 +      // silence 是机主沉默几秒后继续说话的间隔（0=没带，取默认）。
 +      'call' => NewChatEntry(call: true, text: text,
-+          silenceSeconds: (raw['silence'] as num?)?.toInt() ?? 0),
++          silenceSeconds: (raw['silence'] as num?)?.toInt() ?? 0,
++          fromRule: raw['fromRule'] == true),
        'screenshot' when path is String && path.startsWith('/') && !path.contains('\u0000') => ScreenshotEntry(path),
        'chat' when sessionId is String && sessionId.isNotEmpty => OpenChatEntry(
          HostRef.decode(host is String ? host : null),
-@@ -43,10 +48,16 @@ sealed class LauncherEntry {
+@@ -43,10 +49,19 @@ sealed class LauncherEntry {
  
  /// A new conversation; [voice] starts dictation in its composer.
  class NewChatEntry extends LauncherEntry {
 -  const NewChatEntry({this.voice = false, this.text = ''});
-+  const NewChatEntry({this.voice = false, this.call = false, this.text = '', this.silenceSeconds = 0});
++  const NewChatEntry({this.voice = false, this.call = false, this.text = '', this.silenceSeconds = 0, this.fromRule = false});
 +
 +  /// 语音通话: open the call itself, not just the composer (the AI key's shortcut).
 +  final bool call;
@@ -115518,6 +115566,9 @@ index d0e32a53..15b533f8 100644
  
 +  /// 主动陪伴来电：机主沉默几秒后继续说话（0=默认 8 秒）。
 +  final int silenceSeconds;
++
++  /// 主动规则打来的电话：默认以细条出现，且走规则专用会话。
++  final bool fromRule;
 +
    final bool voice;
  }
@@ -117756,6 +117807,61 @@ index d97ef1a0..ccd4058f 100644
      if (!_disposed) notifyListeners();
    }
  
+diff --git a/app/lib/speech/speech_settings.dart b/app/lib/speech/speech_settings.dart
+index 7dfbb157..a7582b07 100644
+--- a/app/lib/speech/speech_settings.dart
++++ b/app/lib/speech/speech_settings.dart
+@@ -143,6 +143,7 @@ class CallSettings {
+     this.cue = true,
+     this.visual = CallVisual.glass,
+     this.pause = CallPause.normal,
++    this.hidden = false,
+   });
+ 
+   /// Speaking over her stops her (else what is said while she talks is ignored).
+@@ -167,6 +168,10 @@ class CallSettings {
+   /// How long a pause ends what the person says.
+   final CallPause pause;
+ 
++  /// 语音通话默认隐藏：开着的通话直接收成边上的细条（悬浮条），点条才展开全屏。
++  /// 和虚拟屏的「默认隐藏（只留黄条）」同一个思路。
++  final bool hidden;
++
+   CallSettings copyWith({
+     bool? bargeIn,
+     bool? spoken,
+@@ -176,6 +181,7 @@ class CallSettings {
+     bool? cue,
+     CallVisual? visual,
+     CallPause? pause,
++    bool? hidden,
+   }) => CallSettings(
+     bargeIn: bargeIn ?? this.bargeIn,
+     spoken: spoken ?? this.spoken,
+@@ -185,6 +191,7 @@ class CallSettings {
+     cue: cue ?? this.cue,
+     visual: visual ?? this.visual,
+     pause: pause ?? this.pause,
++    hidden: hidden ?? this.hidden,
+   );
+ }
+ 
+@@ -213,6 +220,7 @@ class CallSettingsController extends Notifier<CallSettings> {
+         cue: json['cue'] != false,
+         visual: CallVisual.values.asNameMap()[json['visual']] ?? CallVisual.glass,
+         pause: CallPause.values.asNameMap()[json['pause']] ?? CallPause.normal,
++        hidden: json['hidden'] == true,
+       );
+     } on Object {
+       // Defaults for this run.
+@@ -253,6 +261,7 @@ class CallSettingsController extends Notifier<CallSettings> {
+         'cue': next.cue,
+         'visual': next.visual.name,
+         'pause': next.pause.name,
++        'hidden': next.hidden,
+       }),
+     );
+   }
 diff --git a/app/lib/speech/wake_reply.dart b/app/lib/speech/wake_reply.dart
 new file mode 100644
 index 00000000..4f137961
@@ -124176,7 +124282,7 @@ index 205afab5..d9d8302f 100644
      return anchorSpot(
        spot,
 diff --git a/app/lib/ui/settings/voice_settings_page.dart b/app/lib/ui/settings/voice_settings_page.dart
-index 38418e6a..997bcccd 100644
+index 38418e6a..f2cbde14 100644
 --- a/app/lib/ui/settings/voice_settings_page.dart
 +++ b/app/lib/ui/settings/voice_settings_page.dart
 @@ -13,6 +13,9 @@ import '../../state/streaming_asr_state.dart' show SystemAsrReadiness, ohosStrea
@@ -124277,7 +124383,21 @@ index 38418e6a..997bcccd 100644
      return AppPage.list(
        title: l10n.voiceSettingsTitle,
        children: [
-@@ -254,6 +331,80 @@ class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
+@@ -245,6 +322,13 @@ class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
+               value: call.speaker,
+               onChanged: (on) => unawaited(calls.edit((saved) => saved.copyWith(speaker: on))),
+             ),
++            SettingsSwitchTile(
++              key: const ValueKey('speech-call-hidden'),
++              title: l10n.speechCallHidden,
++              subtitle: l10n.speechCallHiddenHint,
++              value: call.hidden,
++              onChanged: (on) => unawaited(calls.edit((saved) => saved.copyWith(hidden: on))),
++            ),
+             SettingsSwitchTile(
+               key: const ValueKey('speech-call-cue'),
+               title: l10n.speechCallCue,
+@@ -254,6 +338,80 @@ class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
              ),
            ],
          ),
@@ -124662,10 +124782,10 @@ index 216e55cc..5a8ae0d1 100644
                        ),
                        // 模式 and 网页模式, quietly: the one solid element stays 新对话.
 diff --git a/app/lib/ui/shell/system_entry_host.dart b/app/lib/ui/shell/system_entry_host.dart
-index 172e773b..fbfe84e2 100644
+index 172e773b..83587b38 100644
 --- a/app/lib/ui/shell/system_entry_host.dart
 +++ b/app/lib/ui/shell/system_entry_host.dart
-@@ -37,9 +37,15 @@ import '../../state/compose_inbox.dart';
+@@ -37,9 +37,16 @@ import '../../state/compose_inbox.dart';
  import '../../state/draft_store.dart';
  import '../../state/hosts_state.dart';
  import '../../state/sessions_state.dart';
@@ -124678,10 +124798,11 @@ index 172e773b..fbfe84e2 100644
  import '../tavern/tavern_intake.dart';
 +import '../speech/voice_call_page.dart';
 +import '../chat/media/media_format.dart';
++import '../../speech/speech_settings.dart';
  
  /// Draws nothing. Put it once in the home shell's stack, next to [LinkHost].
  class SystemEntryHost extends ConsumerStatefulWidget {
-@@ -138,8 +144,57 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
+@@ -138,8 +145,60 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
      return totalAttachmentBytes(draft?.attachments ?? const []);
    }
  
@@ -124710,6 +124831,8 @@ index 172e773b..fbfe84e2 100644
 +          if (!activeCall.viewOpen) activeCall.toggleView();
 +          return;
 +        }
++        // 规则来电和手动语音通话都只看设置里的「语音通话默认隐藏」。
++        final startHidden = (await ref.read(callSettingsProvider.notifier).ready()).hidden;
 +        final freshCall = ref.read(wakeSettingsProvider).freshChat;
 +        String? id = ref.read(currentSessionProvider);
 +        if (freshCall || id == null) {
@@ -124734,13 +124857,14 @@ index 172e773b..fbfe84e2 100644
 +          firstWords: (text.isEmpty ? wakeGreetingInstruction : _proactiveCallScript(text)),
 +          // 沉默几秒继续说话：机主在设置里调的间隔（0=默认 8 秒）。
 +          proactiveSilenceSeconds: silenceSeconds,
++          startMinimized: startHidden,
 +          session: () async => sessionId,
 +        );
        case NewChatEntry(:final voice, :final text):
          // The microphone opens only for an app on screen; the shortcut's
          // intent can arrive a beat before Flutter hears it is resumed.
 diff --git a/app/lib/ui/speech/voice_call_page.dart b/app/lib/ui/speech/voice_call_page.dart
-index 2f99689f..9f775aad 100644
+index 2f99689f..8840ac7a 100644
 --- a/app/lib/ui/speech/voice_call_page.dart
 +++ b/app/lib/ui/speech/voice_call_page.dart
 @@ -17,6 +17,10 @@ import 'package:flutter/services.dart';
@@ -124776,12 +124900,13 @@ index 2f99689f..9f775aad 100644
  import 'speech_ui.dart';
  
  /// Opens a call with the main chat's conversation. [session] gives its id,
-@@ -59,16 +67,55 @@ Future<void> openChatCall(
+@@ -59,16 +67,60 @@ Future<void> openChatCall(
    BuildContext context, {
    required String title,
    required Future<String?> Function() session,
 +  String? firstWords,
 +  int? proactiveSilenceSeconds,
++  bool startMinimized = false,
  }) async {
    final container = ProviderScope.containerOf(context, listen: false);
    container.read(readAloudProvider.notifier).stop();
@@ -124804,7 +124929,8 @@ index 2f99689f..9f775aad 100644
 +    container.read(wakeWordProvider.notifier).resume();
 +  };
 +  await _pushCallRoute(container, conversation, title,
-+      firstWords: firstWords, proactiveSilenceSeconds: proactiveSilenceSeconds);
++      firstWords: firstWords, proactiveSilenceSeconds: proactiveSilenceSeconds,
++      startMinimized: startMinimized);
 +  // 「正在通话的会话」标记改在通话结束时清（见 _changed）：
 +  // 收起只是页面离开，通话还活着，标记必须保留。
 +}
@@ -124816,13 +124942,17 @@ index 2f99689f..9f775aad 100644
 +  String title, {
 +  String? firstWords,
 +  int? proactiveSilenceSeconds,
++  bool startMinimized = false,
 +}) async {
 +  final context = appNavigatorKey.currentContext;
 +  if (context == null) return;
 +  await appNavigatorKey.currentState!.push(
      PageRouteBuilder<void>(
-       opaque: true,
-       fullscreenDialog: true,
+-      opaque: true,
+-      fullscreenDialog: true,
++      // 以细条起步时页面本身不可见（透明），只留悬浮条，避免整屏闪一下。
++      opaque: !startMinimized,
++      fullscreenDialog: !startMinimized,
        transitionDuration: AppMotion.of(context, const Duration(milliseconds: 520)),
        reverseTransitionDuration: AppMotion.of(context, AppMotion.collapse),
 -      pageBuilder: (_, _, _) => VoiceCallPage(title: title, conversation: ChatCallConversation(container, session)),
@@ -124830,11 +124960,12 @@ index 2f99689f..9f775aad 100644
 +          title: title,
 +          conversation: conversation,
 +          firstWords: firstWords,
-+          proactiveSilenceSeconds: proactiveSilenceSeconds),
++          proactiveSilenceSeconds: proactiveSilenceSeconds,
++          startMinimized: startMinimized),
        transitionsBuilder: (_, animation, _, child) {
          final curve = CurvedAnimation(parent: animation, curve: AppMotion.enter, reverseCurve: AppMotion.exit);
          // Opening: the page rises out of the dark.
-@@ -79,16 +126,22 @@ Future<void> openChatCall(
+@@ -79,16 +131,25 @@ Future<void> openChatCall(
        },
      ),
    );
@@ -124845,7 +124976,7 @@ index 2f99689f..9f775aad 100644
  class VoiceCallPage extends ConsumerStatefulWidget {
 -  const VoiceCallPage({super.key, required this.title, required this.conversation});
 +  const VoiceCallPage({super.key, required this.title, required this.conversation,
-+      this.firstWords, this.proactiveSilenceSeconds});
++      this.firstWords, this.proactiveSilenceSeconds, this.startMinimized = false});
  
    final String title;
    final CallConversation conversation;
@@ -124854,13 +124985,16 @@ index 2f99689f..9f775aad 100644
 +  /// 发出去的消息，通话不认为那是自己的回合，只会显示文字。
 +  final String? firstWords;
 +
++  /// 直接以细条（隐藏条）起步：页面不画，只显示原生悬浮条。
++  final bool startMinimized;
++
 +  /// 主动陪伴：机主沉默几秒后继续说话（null/0=默认 8 秒）。
 +  final int? proactiveSilenceSeconds;
 +
    @override
    ConsumerState<VoiceCallPage> createState() => _VoiceCallPageState();
  }
-@@ -118,35 +171,70 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -118,35 +179,70 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
    /// and the page comes in without its staggered rise.
    bool _still = false;
  
@@ -124944,7 +125078,7 @@ index 2f99689f..9f775aad 100644
        ),
        // The saved ones, not the defaults shown while they load (a first call after launch).
        choices: () async {
-@@ -165,6 +253,9 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -165,6 +261,9 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
          if ((await callSettings.ready()).cue && _call.cueStill) await playThinkingCue(audio);
        },
      )..addListener(_changed);
@@ -124954,7 +125088,7 @@ index 2f99689f..9f775aad 100644
      // Changed in 通话设置 (or anywhere) during the call: from the next sentence on.
      ref.listenManual(speechVoiceSettingsProvider, (_, _) => unawaited(_settleVoice()));
      ref.listenManual(voiceSettingsProvider, (_, _) => unawaited(_call.refreshRecognizer()));
-@@ -172,6 +263,33 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -172,7 +271,41 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
      ref.listenManual(callSettingsProvider.select((s) => s.pause), (_, pause) => _call.setPause(pause));
      HapticFeedback.mediumImpact();
      _enter.forward();
@@ -124986,9 +125120,17 @@ index 2f99689f..9f775aad 100644
 +    // 唤醒招呼已经在 chat_screen._startCall 里最先说出去了（那里不需要等会话/页面），
 +    // 页面这里不再重复。
      unawaited(_start());
++    if (widget.startMinimized) {
++      // 主动来电/默认隐藏：页面不出现，等开场白出去后直接落成边上的细条。
++      unawaited(Future<void>.delayed(const Duration(milliseconds: 800), () async {
++        if (!mounted) return;
++        await _float(collapsed: true);
++      }));
++    }
    }
  
-@@ -209,25 +327,59 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+   /// Live captions, once the call listens, when the streaming model is on the phone.
+@@ -209,25 +342,59 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
  
    int _settling = 0;
  
@@ -125060,7 +125202,7 @@ index 2f99689f..9f775aad 100644
      } on Object {
        // Without live captions the call goes on as before.
        _live = null;
-@@ -265,6 +417,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -265,6 +432,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
      switch (phase) {
        case CallPhase.listening when _since == null:
          _since = DateTime.now();
@@ -125068,7 +125210,7 @@ index 2f99689f..9f775aad 100644
          HapticFeedback.lightImpact();
          // Anonymous usage statistics: a call got through (the microphone is on).
          ref.read(usageStatsProvider.notifier).count(UsageCount.call);
-@@ -313,22 +466,117 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -313,22 +481,120 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
  
    @override
    void didChangeAppLifecycleState(AppLifecycleState state) {
@@ -125160,13 +125302,16 @@ index 2f99689f..9f775aad 100644
 +
 +  /// 悬浮窗: a card of the call's own — draggable, docks to an edge, and the only second
 +  /// window: picture-in-picture (a shrunken copy of the app) is gone.
-+  Future<void> _float() async {
++  Future<void> _float({bool collapsed = false}) async {
 +    final startedAt = _since;
 +    var shown = false;
 +    try {
 +      shown = await const MethodChannel('dsh/call-overlay').invokeMethod<bool>(
 +            'show',
-+            {'startedAtElapsedMs': startedAt == null ? 0 : DateTime.now().difference(startedAt).inMilliseconds},
++            {
++              'startedAtElapsedMs': startedAt == null ? 0 : DateTime.now().difference(startedAt).inMilliseconds,
++              'collapsed': collapsed,
++            },
 +          ) ??
 +          false;
 +    } on Object {
@@ -125191,7 +125336,16 @@ index 2f99689f..9f775aad 100644
    void _hangUp() {
      HapticFeedback.heavyImpact();
      _call.hangUp();
-@@ -645,6 +893,17 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -459,6 +725,8 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+ 
+   @override
+   Widget build(BuildContext context) {
++    // 细条起步：悬浮条出现前不画整页（路由是透明的，用户看到的是原来的界面）。
++    if (widget.startMinimized && !_overlay) return const SizedBox.shrink();
+     final l10n = context.l10n;
+     final theme = Theme.of(context);
+     _still = AppMotion.reduced(context);
+@@ -645,6 +913,17 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
                          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                          crossAxisAlignment: CrossAxisAlignment.end,
                          children: [
@@ -125209,7 +125363,7 @@ index 2f99689f..9f775aad 100644
                            _rise(
                              0.4,
                              CallKey(
-@@ -658,7 +917,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -658,7 +937,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
                              distance: 28,
                            ),
                            _rise(
