@@ -1,9 +1,9 @@
 From: dsh <dsh@local>
-Date: Mon, 30 Nov 2026 01:30:46 +0800
-Subject: [PATCH] 空空: 唤醒隐藏原生细条+AI键主动开页+开发者模式兜底+任务开始链+来电隐藏统一+静默细条+proactive_rules+轨迹语义+助手指令+前置
+Date: Mon, 30 Nov 2026 01:39:35 +0800
+Subject: [PATCH] 空空: 轨迹编码开头跳过+唤醒隐藏原生细条+AI键主动开页+开发者模式兜底+任务开始链细化+来电隐藏统一+静默细条+proactive_rules+助手指令+前置
 
  tooling/build-wake-apk.sh                          |   68 +
- 461 files changed, 34470 insertions(+), 1635 deletions(-)
+ 461 files changed, 34482 insertions(+), 1635 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -2650,7 +2650,7 @@ index 612f94d1..bb4c6402 100644
  }
  
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
-index 2fc7cd59..e53b37f4 100644
+index 2fc7cd59..eb8defbc 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
 @@ -52,6 +52,8 @@ import java.util.concurrent.TimeUnit
@@ -2872,7 +2872,7 @@ index 2fc7cd59..e53b37f4 100644
 +            // 结果落到「最近操作」，锁屏下没解锁也能看到断在哪一步（不含凭据）。
 +            val state = runCatching { deviceUnlock.status() }.getOrElse { emptyMap() }
 +            val summary = "任务开始唤醒+解锁 · 交互=${state["interactive"]} 锁屏=${state["keyguardLocked"]} 设备锁=${state["deviceLocked"]}" +
-+                " · 主屏通道=${if (mainOk) "在" else "断"} 虚拟屏会话=${if (bgAlive) "活" else "死"}"
++                " · 主屏通道=${if (mainOk) "在" else "断"} 虚拟屏会话=${when (bgAlive) { true -> "活"; false -> "死"; null -> "无" }}"
 +            val unlocked = unlockResult["unlocked"] == true
 +            val reason = unlockResult["reason"]?.toString() ?: "unknown"
 +            log.add("自动解锁", null, summary, if (unlocked) "已解锁" else "未解锁:$reason")
@@ -7831,7 +7831,7 @@ index 36962ffa..c97f6727 100644
      fun show(context: Context) {
          val manager = context.getSystemService(NotificationManager::class.java)
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/BackgroundControl.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/BackgroundControl.kt
-index 79cae468..ebc62fce 100644
+index 79cae468..e97352c6 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/BackgroundControl.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/BackgroundControl.kt
 @@ -13,6 +13,8 @@ import android.net.Network
@@ -7874,7 +7874,7 @@ index 79cae468..ebc62fce 100644
      private val parallelPrefs = app.getSharedPreferences("phone-background-parallelism", Context.MODE_PRIVATE)
      @Volatile private var parallelLimit = parallelPrefs.getInt("limit", 1)
      @Volatile private var selectionChange: Any? = null
-@@ -149,6 +170,126 @@ class BackgroundControl private constructor(context: Context) {
+@@ -149,6 +170,128 @@ class BackgroundControl private constructor(context: Context) {
  
      fun previewTarget(taskId: Long): BackgroundPreviewTarget? = previewTargets[taskId]
  
@@ -7932,8 +7932,10 @@ index 79cae468..ebc62fce 100644
 +     * window — the window keeps its preview frames.
 +     */
 +    /** 旋转跟随：把虚拟屏 resize 到新尺寸（宿主 resize，Mika 同路）。 */
-+    /** 虚拟屏会话是否活着（任务开始前查一次：死了读屏会卡，先知道为好）。 */
-+    fun sessionAlive(): Boolean = taskResource.boundDriver?.sessionAlive() == true
++    /** 虚拟屏会话是否活着：true=活 false=死 null=没在用虚拟屏（任务开始前查一次）。 */
++    fun sessionAlive(): Boolean? = taskResource.boundDriver?.let {
++        runCatching { it.sessionAlive() }.getOrDefault(false)
++    }
 +
 +    fun resizeDisplay(width: Int, height: Int, dpi: Int): Boolean {
 +        val target = anyPreviewTarget() ?: return false
@@ -8001,7 +8003,7 @@ index 79cae468..ebc62fce 100644
      /** Memory publication only; callers notify after releasing controller locks. */
      private fun replaceChannel(value: PrivilegedChannel?): Boolean = synchronized(previewGuard) {
          if (channel === value) false else {
-@@ -237,7 +378,7 @@ class BackgroundControl private constructor(context: Context) {
+@@ -237,7 +380,7 @@ class BackgroundControl private constructor(context: Context) {
                  mode, reason, AppStrings.get(app, R.string.background_root_legacy_client),
              ),
              "androidOk" to androidOk(),
@@ -8010,7 +8012,7 @@ index 79cae468..ebc62fce 100644
              "shizuku" to shizukuStatus.map(),
              "adb" to adbStatus.map(),
              "root" to rootStatus.map(),
-@@ -699,10 +840,91 @@ class BackgroundControl private constructor(context: Context) {
+@@ -699,10 +842,91 @@ class BackgroundControl private constructor(context: Context) {
                        admitOwner: ((() -> Unit) -> Boolean)): BackgroundDisplay? {
          fun current() = currentOwner() && !Thread.currentThread().isInterrupted
          if (mode == "off" || !androidOk()) return null
@@ -8102,7 +8104,7 @@ index 79cae468..ebc62fce 100644
                  if (selectingResource || restoring?.isDone == false || selectionChange != null) return null
                  keep.selectionTicket()
              }
-@@ -720,9 +942,14 @@ class BackgroundControl private constructor(context: Context) {
+@@ -720,9 +944,14 @@ class BackgroundControl private constructor(context: Context) {
                  record = taskResource.acquire(owner, peer, peer.backgroundLimit, ::allowed) {
                      BackgroundDisplay(
                          channelProvider = { peer },
@@ -8120,7 +8122,7 @@ index 79cae468..ebc62fce 100644
                          localOcr = ocr,
                          localOcrAllowed = { target -> localOcrAllowed(target) },
                          onResourceReady = { publishPreviewTarget(record, it) },
-@@ -732,11 +959,52 @@ class BackgroundControl private constructor(context: Context) {
+@@ -732,11 +961,52 @@ class BackgroundControl private constructor(context: Context) {
              }
          }
          notifyChanged()
@@ -8173,7 +8175,7 @@ index 79cae468..ebc62fce 100644
          var changed = false
          synchronized(this) {
              for (record in taskResource.seal(expectedTaskId)) {
-@@ -753,6 +1021,18 @@ class BackgroundControl private constructor(context: Context) {
+@@ -753,6 +1023,18 @@ class BackgroundControl private constructor(context: Context) {
       * and every later task) waiting on a receipt that may never come.
       */
      fun endTask(expectedTaskId: Long? = null) {
@@ -8192,7 +8194,7 @@ index 79cae468..ebc62fce 100644
          var previewChanged = false
          val captured = synchronized(this) {
              taskResource.seal(expectedTaskId).onEach {
-@@ -762,6 +1042,19 @@ class BackgroundControl private constructor(context: Context) {
+@@ -762,6 +1044,19 @@ class BackgroundControl private constructor(context: Context) {
          }
          if (previewChanged) onPreviewChanged()
          for (record in captured) {
@@ -8212,7 +8214,7 @@ index 79cae468..ebc62fce 100644
              if (!record.driver.release()) discardPeer(record.peer)
              taskResource.complete(record)
          }
-@@ -775,8 +1068,12 @@ class BackgroundControl private constructor(context: Context) {
+@@ -775,8 +1070,12 @@ class BackgroundControl private constructor(context: Context) {
          synchronized(this) {
              interruptStopping = true
              interruptRequested = true
@@ -8227,7 +8229,7 @@ index 79cae468..ebc62fce 100644
                  changed = withdrawPreviewTarget(record.driver) || changed
              }
          }
-@@ -812,6 +1109,36 @@ class BackgroundControl private constructor(context: Context) {
+@@ -812,6 +1111,36 @@ class BackgroundControl private constructor(context: Context) {
          }
      }
  
@@ -8264,7 +8266,7 @@ index 79cae468..ebc62fce 100644
      // ---- channel plumbing --------------------------------------------------
  
      private fun activeChannel(mayStart: () -> Boolean = { true }, explicit: Boolean = false,
-@@ -942,6 +1269,31 @@ class BackgroundControl private constructor(context: Context) {
+@@ -942,6 +1271,31 @@ class BackgroundControl private constructor(context: Context) {
      } catch (_: InterruptedException) { Thread.currentThread().interrupt(); false }
      catch (_: Exception) { false }
  
@@ -14032,10 +14034,10 @@ index 6be40b5d..b65b59ab 100644
          val key = key(owner)
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/SkillReplayTrace.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/SkillReplayTrace.kt
 new file mode 100644
-index 00000000..01c702c5
+index 00000000..1d5c8904
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/SkillReplayTrace.kt
-@@ -0,0 +1,191 @@
+@@ -0,0 +1,201 @@
 +package io.github.ccch1mneyyy.dsh_app.phone.skills
 +
 +import io.github.ccch1mneyyy.dsh_app.phone.PhoneScreen
@@ -14077,6 +14079,7 @@ index 00000000..01c702c5
 +     */
 +    fun encodeTeach(steps: List<TeachStep>): String {
 +        val items = ArrayList<String>()
++        var any = false
 +        for (step in steps) {
 +            when (step.kind) {
 +                TeachKind.Window -> continue
@@ -14086,7 +14089,11 @@ index 00000000..01c702c5
 +                    // 坐标没有时用「标签」：回放时按文字找节点。图标按钮的 source 经常是空的，
 +                    // 但 contentDescription 能当标签，所以这条能救回大多数点按。
 +                    val label = step.nodeName?.trim()?.take(60)
-+                    if (x == null && label.isNullOrEmpty()) break // 这步怎么都回放不了，交给模型
++                    if (x == null && label.isNullOrEmpty()) {
++                        // 开头就回放不了的点击（桌面图标无字无坐标）先跳过；中间遇到才断，交给模型。
++                        io.github.ccch1mneyyy.dsh_app.wake.WakeTrace.log("skill-trace: skip unplayable click any=$any")
++                        if (any) break else continue
++                    }
 +                    val a = if (step.kind == TeachKind.Click) "T" else "L"
 +                    val o = org.json.JSONObject().put("a", a).put("s", "M")
 +                    if (x != null && y != null) {
@@ -14095,8 +14102,13 @@ index 00000000..01c702c5
 +                    }
 +                    if (!label.isNullOrEmpty()) o.put("t", label)
 +                    items += o.toString()
++                    any = true
 +                }
-+                TeachKind.Scroll, TeachKind.Type -> break
++                TeachKind.Scroll, TeachKind.Type -> {
++                    // 开头先滚动/输入（找入口）跳过；有可回放步骤之后遇到就停，交回模型。
++                    io.github.ccch1mneyyy.dsh_app.wake.WakeTrace.log("skill-trace: stop at ${step.kind} any=$any")
++                    if (any) break else continue
++                }
 +            }
 +        }
 +        if (items.isEmpty()) return ""
