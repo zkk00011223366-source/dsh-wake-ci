@@ -1,9 +1,9 @@
 From: dsh <dsh@local>
-Date: Sun, 29 Nov 2026 16:21:25 +0800
-Subject: [PATCH] AI电话+锁屏+教空空+解锁提示人话化+主动来电持续说话+技能记忆AI接入
+Date: Sun, 29 Nov 2026 16:44:00 +0800
+Subject: [PATCH] 锁屏解锁提示+主动来电持续说话+技能记忆AI接入+滑动细节+提速
 
  tooling/build-wake-apk.sh                          |   68 +
- 445 files changed, 31010 insertions(+), 1436 deletions(-)
+ 445 files changed, 31040 insertions(+), 1436 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -3037,7 +3037,7 @@ index 2fc7cd59..b15e5bc3 100644
  
      override fun notifyFix(kind: String) = notifyFixFor(tasks, kind)
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt
-index 6c701851..67984d44 100644
+index 6c701851..70dac263 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt
 @@ -1,9 +1,12 @@
@@ -3253,7 +3253,7 @@ index 6c701851..67984d44 100644
                  // l10n:keep agent tool result
                  else -> Out("没有这个手机工具：$name", error = true)
              }
-@@ -391,6 +479,213 @@ class PhoneCore(
+@@ -391,6 +479,219 @@ class PhoneCore(
          }
      }
  
@@ -3269,9 +3269,15 @@ index 6c701851..67984d44 100644
 +        fun done(value: String?) { result.set(value); gate.countDown() }
 +        when (action) {
 +            "list" -> env.listMemories { entries ->
-+                val text = if (entries.isEmpty()) "记忆库是空的。"
++                val memories = if (entries.isEmpty()) "记忆库是空的。"
 +                else entries.joinToString("\n") { "- ${it["id"]}: ${it["title"]}" }
-+                done(text)
++                // 一次调用同时返回技能清单：任务前的预读少一轮往返，更快。
++                env.readSkills(null) { skills ->
++                    val skillText = if (skills.isEmpty()) "本机还没有保存的技能。"
++                    else skills.take(20).joinToString("\n") { "- $it" } +
++                        (if (skills.size > 20) "\n…还有 ${skills.size - 20} 个（用 skill read 查）" else "")
++                    done("记忆：\n$memories\n\n技能清单（名字 | 摘要）：\n$skillText")
++                }
 +            }
 +            "add" -> {
 +                val text = a.str("text")?.trim()
@@ -3467,7 +3473,7 @@ index 6c701851..67984d44 100644
      private fun current(owner: PhoneTasks.Owner): Boolean =
          tasks.isCurrent(owner) && !Thread.currentThread().isInterrupted
  
-@@ -400,7 +695,7 @@ class PhoneCore(
+@@ -400,7 +701,7 @@ class PhoneCore(
          // Arbitrary system effects cannot become an implicitly verified UI replay route.
          skillTrace.markIncomplete(owner, PhoneTaskTrace.Gap.UNCERTAIN_RESULT)
          val result = PhoneAndroidShell.run(request, owner, tasks, scope, env.androidShell(),
@@ -3476,7 +3482,7 @@ index 6c701851..67984d44 100644
          val successfulExit = when (val code = result["exitCode"]) {
              is Int -> code == 0
              is Long -> code == 0L
-@@ -457,18 +752,15 @@ class PhoneCore(
+@@ -457,18 +758,15 @@ class PhoneCore(
              PhoneToolCatalog.ANDROID_SHELL -> {
                  if (PhoneAndroidShell.parse(a) == null) return Either.Left(Out(
                      Json.write(PhoneAndroidShell.failure("invalidArguments")), error = true))
@@ -3496,7 +3502,7 @@ index 6c701851..67984d44 100644
                      UrlPolicy.check(url)?.let {
                          return Either.Left(Out(it, error = true, summary = ui.get("phone_log_open_url", "打开链接"), decision = "refused:url")) // l10n:keep test default
                      }
-@@ -496,7 +788,6 @@ class PhoneCore(
+@@ -496,7 +794,6 @@ class PhoneCore(
                      is Either.Right -> parsed.value
                  }
                  val kind = a.str("kind") ?: ""
@@ -3504,7 +3510,7 @@ index 6c701851..67984d44 100644
                  val appQuery = when (spec) {
                      is IntentSpec.Share -> spec.app
                      is IntentSpec.Settings -> spec.app
-@@ -516,15 +807,23 @@ class PhoneCore(
+@@ -516,15 +813,23 @@ class PhoneCore(
              }
          }
          if (!current(owner)) return Either.Left(stoppedOut(name))
@@ -3531,7 +3537,7 @@ index 6c701851..67984d44 100644
          val plan = checkNotNull(call.launch)
          if (url != null) {
              val summary = ui.get("phone_log_open_url_scheme", "打开链接 %1\$s:", url.substringBefore(':')) // l10n:keep test default
-@@ -543,63 +842,340 @@ class PhoneCore(
+@@ -543,63 +848,340 @@ class PhoneCore(
          // An explicit package is still subject to app rules even when its handler UID is unknown.
          val app = (plan.target as? SystemTarget.Known)?.app
              ?: checkNotNull(call.requestedApp)
@@ -3885,7 +3891,7 @@ index 6c701851..67984d44 100644
      }
  
      /** The handler is a dispatch fact. Only the following read describes the actual foreground UI. */
-@@ -690,7 +1266,6 @@ class PhoneCore(
+@@ -690,7 +1272,6 @@ class PhoneCore(
      private fun intent(call: PreparedCall, scope: SerialWorker.Scope, owner: PhoneTasks.Owner): Out {
          if (!current(owner)) return stoppedOut("intent")
          val kind = call.args.str("kind") ?: ""
@@ -3893,7 +3899,7 @@ index 6c701851..67984d44 100644
          val subject = call.requestedApp.takeIf { kind == "share" }
          subject?.let { subject ->
              safety.checkOpen(subject.packageName, subject.label)?.let {
-@@ -728,7 +1303,7 @@ class PhoneCore(
+@@ -728,7 +1309,7 @@ class PhoneCore(
              is SafetyGate.Result.Go -> Unit
          }
          if (!current(owner)) return stoppedOut(summary)
@@ -3902,7 +3908,7 @@ index 6c701851..67984d44 100644
      }
  
      /** Consent may wait; recheck the fixed request's app rules at start admission. */
-@@ -803,6 +1378,10 @@ class PhoneCore(
+@@ -803,6 +1384,10 @@ class PhoneCore(
  
      /** The driver for [screen], or the sentence explaining why there is none. */
      private fun driverFor(screen: PhoneScreen, owner: PhoneTasks.Owner): Either<String, PhoneDriver> {
@@ -3913,7 +3919,7 @@ index 6c701851..67984d44 100644
          val d = env.driver(screen, owner) ?: return Either.Left(unavailable(screen))
          val av = try {
              d.availability()
-@@ -816,8 +1395,210 @@ class PhoneCore(
+@@ -816,8 +1401,210 @@ class PhoneCore(
          return Either.Right(d)
      }
  
@@ -4124,7 +4130,7 @@ index 6c701851..67984d44 100644
      /** Admission uses the same argument coercion and routing as the actual tool body. */
      fun requiredScreens(name: String, args: Map<String, Any?>): Either<String, List<PhoneScreen>> {
          return requiredScreens(name, Args(args))
-@@ -825,10 +1606,11 @@ class PhoneCore(
+@@ -825,10 +1612,11 @@ class PhoneCore(
  
      private fun requiredScreens(name: String, a: Args): Either<String, List<PhoneScreen>> {
          return when (name) {
@@ -4139,7 +4145,7 @@ index 6c701851..67984d44 100644
              // Arbitrary system commands take the main/global unknown-app lease, without reading a screen.
              PhoneToolCatalog.INTENT, PhoneToolCatalog.ANDROID_SHELL -> Either.Right(listOf(PhoneScreen.MAIN))
              PhoneToolCatalog.HANDOFF -> Either.Right(if (lastScreen == PhoneScreen.BACKGROUND)
-@@ -852,13 +1634,9 @@ class PhoneCore(
+@@ -852,13 +1640,9 @@ class PhoneCore(
          if (id == null) return Either.Left("缺少 $parameterName（屏幕号，如 s7）。先调用 screen 拿到屏幕号。")
          return PhoneScreen.ofScreenId(id)?.let { Either.Right(it) }
              // l10n:keep agent tool result
@@ -4154,7 +4160,7 @@ index 6c701851..67984d44 100644
      /** Every returned observation passes the final read policy before a driver candidate is
       * committed. This also covers post-action and stale-refresh frames, not just screen(). */
      private fun returnedScreen(driver: PhoneDriver, snapshot: ScreenSnapshot, owner: PhoneTasks.Owner,
-@@ -871,21 +1649,60 @@ class PhoneCore(
+@@ -871,21 +1655,60 @@ class PhoneCore(
  
      private fun screen(a: Args, owner: PhoneTasks.Owner): Out {
          if (!current(owner)) return stoppedOut("screen")
@@ -4224,7 +4230,7 @@ index 6c701851..67984d44 100644
          return Out(
              // l10n:keep agent tool result
              if (refused) "没有读取这个屏幕的内容。" else "",
-@@ -897,6 +1714,40 @@ class PhoneCore(
+@@ -897,6 +1720,40 @@ class PhoneCore(
          )
      }
  
@@ -4265,7 +4271,7 @@ index 6c701851..67984d44 100644
      private fun collect(a: Args, owner: PhoneTasks.Owner): Out {
          if (!current(owner)) return stoppedOut("collect")
          val sid = a.str("screen")
-@@ -912,7 +1763,6 @@ class PhoneCore(
+@@ -912,7 +1769,6 @@ class PhoneCore(
              is Either.Left -> return Out(d.value, error = true, summary = summary, decision = "unavailable")
              is Either.Right -> d.value
          }
@@ -4273,7 +4279,7 @@ index 6c701851..67984d44 100644
          lastScreen = which
          val pkg = driver.foregroundPackage()
          safety.checkRead(pkg, null)?.let { return Out(it.message, error = true, app = pkg, summary = summary, decision = "refused:${it.rule}") }
-@@ -993,7 +1843,6 @@ class PhoneCore(
+@@ -993,7 +1849,6 @@ class PhoneCore(
              is Either.Right -> route.value
          }
          if (!current(owner)) return stoppedOut(summary)
@@ -4281,7 +4287,7 @@ index 6c701851..67984d44 100644
          val driver = when (val d = driverFor(which, owner)) {
              is Either.Left -> return Out(d.value, error = true, summary = summary, decision = "unavailable")
              is Either.Right -> d.value
-@@ -1027,7 +1876,7 @@ class PhoneCore(
+@@ -1027,7 +1882,7 @@ class PhoneCore(
              }
              val failure = AtomicReference<SafetyGate.Verdict.Refuse?>(null)
              fun allowed(): Boolean {
@@ -4290,7 +4296,7 @@ index 6c701851..67984d44 100644
                  if (failure.get() != null) return false
                  (verdict() as? SafetyGate.Verdict.Refuse)?.let { failure.compareAndSet(null, it) }
                  return failure.get() == null
-@@ -1129,7 +1978,6 @@ class PhoneCore(
+@@ -1129,7 +1984,6 @@ class PhoneCore(
              is Either.Left -> return Out(d.value, error = true, summary = summary, decision = "unavailable")
              is Either.Right -> d.value
          }
@@ -4298,7 +4304,7 @@ index 6c701851..67984d44 100644
          lastScreen = which
          val visual = (action as? PhoneAction.TapXY)?.let { driver.coordinateTarget(it) }
          val target: TargetInfo? = if (id != null && kind != WriteKind.TAP_XY) {
-@@ -1235,14 +2083,14 @@ class PhoneCore(
+@@ -1235,14 +2089,14 @@ class PhoneCore(
      /** The element no longer matches its snapshot: refuse and show the screen as it is now. */
      private fun stale(driver: PhoneDriver, sid: String, summary: String, owner: PhoneTasks.Owner, refusal: String? = null): Out {
          val now = try {
@@ -4316,7 +4322,7 @@ index 6c701851..67984d44 100644
                      else returnedScreen(driver, observed, owner)
                  }
              }
-@@ -1270,8 +2118,13 @@ class PhoneCore(
+@@ -1270,8 +2124,13 @@ class PhoneCore(
              "home" -> PhoneAction.GlobalKey.HOME
              "recents" -> PhoneAction.GlobalKey.RECENTS
              "notifications" -> PhoneAction.GlobalKey.NOTIFICATIONS
@@ -4331,7 +4337,7 @@ index 6c701851..67984d44 100644
          }
          val sid = a.str("screen")
          val which = if (sid == null) {
-@@ -1287,13 +2140,22 @@ class PhoneCore(
+@@ -1287,13 +2146,22 @@ class PhoneCore(
              is Either.Left -> return Out(d.value, error = true, summary = summary, decision = "unavailable")
              is Either.Right -> d.value
          }
@@ -4355,7 +4361,7 @@ index 6c701851..67984d44 100644
          }))
          if (!current(owner)) return stoppedOut(summary)
          val action = PhoneAction.Key(sid ?: "${which.prefix}0", key)
-@@ -1314,6 +2176,22 @@ class PhoneCore(
+@@ -1314,6 +2182,22 @@ class PhoneCore(
          } catch (e: Throwable) { skillTrace.fail(ticket); throw e }
      }
  
@@ -4378,7 +4384,7 @@ index 6c701851..67984d44 100644
      private fun handoff(a: Args, scope: SerialWorker.Scope, owner: PhoneTasks.Owner): Out {
          if (!current(owner)) return stoppedOut("handoff")
          // l10n:keep agent tool result
-@@ -1362,6 +2240,7 @@ class PhoneCore(
+@@ -1362,6 +2246,7 @@ class PhoneCore(
          summary = summary, decision = "stopped")
  
      companion object {
@@ -4386,7 +4392,7 @@ index 6c701851..67984d44 100644
          internal const val REPLAY = "replay"
          internal const val FOCUS_TEXT = "focus_text"
  
-@@ -1370,6 +2249,9 @@ class PhoneCore(
+@@ -1370,6 +2255,9 @@ class PhoneCore(
          const val PAUSE_WAIT_MS = 600_000L
          const val HANDOFF_MS = 600_000L
  
@@ -5749,7 +5755,7 @@ index a09015e7..f099f843 100644
          /** No confirmation surface is reachable, so this one action did not run. */
          // l10n:keep agent no-gate protocol
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
-index cbfb0de3..1aac014d 100644
+index cbfb0de3..9774c82c 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
 @@ -22,8 +22,21 @@ object PhoneToolCatalog {
@@ -6018,9 +6024,9 @@ index cbfb0de3..1aac014d 100644
 +        Tool(
 +            MEMORY,
 +            // l10n:keep agent tool catalog
-+            "读写本机记忆库。每次回答用户问题或开始任务前，先用 action=list 读一遍记忆，相关的再 read 全文；这些记忆可能包含用户偏好和办过的事，先读再答。用户交代的偏好、事实、办过的事，判断以后用得上就主动 add 存一条；任务完成后，把这次学到的操作要点、用户新交代的偏好或约定，值得长期记住的就主动 add 总结一条（只写要点和关键词，不写长段原文）。用户明确说「别记」就不存。密码、验证码、银行卡号、完整身份信息绝不写入。",
++            "读写本机记忆库。每次回答或开始任务前先 action=list：一次同时拿到记忆库和技能清单（省一轮往返，快）；相关的记忆再 read 全文，相似技能用 skill 工具 read 全文套用。任务完成或用户交代新偏好后，把值得长期记住的要点主动 add 总结一条（只写要点和关键词，不写长段原文）。用户明确说「别记」就不存；密码、验证码、银行卡号、完整身份信息绝不写入。",
 +            mapOf(
-+                "action" to enum(listOf("list", "add", "remove", "read"), "list 列出全部记忆；add 存一条新记忆；remove 删除一条；read 读一条的全文"),
++                "action" to enum(listOf("list", "add", "remove", "read"), "list 一次返回记忆库+技能清单；add 存一条新记忆；remove 删除一条；read 读一条记忆的全文"),
 +                "id" to str("记忆编号，remove/read 用，来自 list 结果"),
 +                "text" to str("add 时要记住的内容，一句话到几行；写明可检索的关键词"),
 +            ),
@@ -12712,7 +12718,7 @@ index eba22a37..dc680a1d 100644
                  if (v.bundleRevision != null) it["bundleRevision"] = v.bundleRevision
              }) }
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneSkillDraft.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneSkillDraft.kt
-index 2857ceef..aba413cc 100644
+index 2857ceef..3f6c050b 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneSkillDraft.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneSkillDraft.kt
 @@ -16,28 +16,29 @@ object PhoneSkillDraft {
@@ -12751,9 +12757,9 @@ index 2857ceef..aba413cc 100644
 -                append("   核对 {{check_").append(n).append("}}，不能只凭工具返回正常判断业务完成。历史记录仅表明请求已交给驱动/系统并返回接受；")
 -                append(if (step.postObservationAvailable) "曾取得允许读取的后置观察，未验证预期变化。\n" else "没有可用的安全后置观察证据。\n")
 +                val screen = if (step.screen == PhoneScreen.BACKGROUND) "虚拟屏" else "主屏"
-+                append(n).append(". 在").append(screen).append("：").append(instruction(step)).append("。\n")
-+                append("   每步重新读取页面确认目标，不能只凭工具返回正常判断业务完成；")
-+                append(if (step.postObservationAvailable) "曾有后置观察，未验证预期变化。\n" else "没有可用的安全后置观察证据。\n")
++                // 每步只留一行：长技能省下大量 token，模型读得快、答得快。
++                append(n).append(". 在").append(screen).append("：").append(instruction(step))
++                append(if (step.postObservationAvailable) "（该步后有观察，未验证）\n" else "（无可核对证据）\n")
              }
              append("\n## 必须停下的情况\n\n")
              append("每步都重新读取页面，不复用旧屏幕号、元素号或坐标。目标不唯一、页面/应用不符、权限改变或没有可核对结果时停下，请用户或模型重新判断。\n")
@@ -12799,7 +12805,7 @@ index 2857ceef..aba413cc 100644
              append("# 公共路线预览\n\n").append(summary)
              append("\n\n保存确认不授予执行权限。任一步前置、唯一目标、许可或后置不符就停止交回模型；失败或未知不自动重复。\n")
              append("不可逆操作仍须本次独立确认。编辑步骤会移除此数据路线。\n")
-@@ -64,22 +92,33 @@ object PhoneSkillDraft {
+@@ -64,23 +92,54 @@ object PhoneSkillDraft {
          return Document(document.owner, document.skillName, markdown)
      }
  
@@ -12839,10 +12845,31 @@ index 2857ceef..aba413cc 100644
              PhoneTaskTrace.Action.KEY_NOTIFICATIONS -> "打开通知栏"
 +            PhoneTaskTrace.Action.TAP_XY -> "点按坐标$target（按当前分辨率换算，先读屏核对目标）"
 +            PhoneTaskTrace.Action.LONG_TAP_XY -> "长按坐标$target（按当前分辨率换算，先读屏核对目标）"
-+            PhoneTaskTrace.Action.SWIPE_XY -> "从坐标$target 滑动（按当前分辨率换算，先读屏核对目标）"
++            PhoneTaskTrace.Action.SWIPE_XY -> "从坐标$target 滑动${swipeDetail(step)}（按当前分辨率换算，先读屏核对目标）"
++        }
++    }
++
++    /** 滑动步骤的方向、距离和用时：复现时快慢和长度都影响结果。 */
++    private fun swipeDetail(step: PhoneTaskTrace.Step): String {
++        val label = step.label ?: return ""
++        val parts = label.split('→')
++        if (parts.size != 2) return ""
++        val from = parts[0].split(',').mapNotNull { it.trim().toIntOrNull() }
++        val to = parts[1].split(',').mapNotNull { it.trim().toIntOrNull() }
++        if (from.size != 2 || to.size != 2) return ""
++        val dx = to[0] - from[0]
++        val dy = to[1] - from[1]
++        val direction = if (kotlin.math.abs(dy) >= kotlin.math.abs(dx)) {
++            if (dy < 0) "上滑" else "下滑"
++        } else {
++            if (dx < 0) "左滑" else "右滑"
          }
++        val distance = if (kotlin.math.abs(dy) >= kotlin.math.abs(dx)) kotlin.math.abs(dy) else kotlin.math.abs(dx)
++        val duration = step.durationMs?.let { "，用时 ${it}ms" } ?: ""
++        return "（$direction 约 ${distance} 像素$duration）"
      }
  
+     private fun anchor(value: PhoneTaskTrace.Anchor): String = when (value) {
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneSkillDrafts.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneSkillDrafts.kt
 index 0a4ba4a2..606289f9 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneSkillDrafts.kt
@@ -12898,7 +12925,7 @@ index 0a4ba4a2..606289f9 100644
          val id = newId()
          return id.takeIf { HEX.matches(it) && it != editor?.id && it !in receipts }
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneTaskTrace.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneTaskTrace.kt
-index 6be40b5d..fbd87cca 100644
+index 6be40b5d..b65b59ab 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneTaskTrace.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneTaskTrace.kt
 @@ -4,13 +4,14 @@ import io.github.ccch1mneyyy.dsh_app.phone.PhoneAction
@@ -12917,11 +12944,13 @@ index 6be40b5d..fbd87cca 100644
      enum class Role { BUTTON, INPUT, TAB, LIST, SWITCH, UNKNOWN }
      enum class Anchor { SEARCH, NEXT, BACK, CANCEL, CONFIRM, SAVE, SEND, SUBMIT, DELETE }
      /** CALLED means crossing Core's driver/system boundary, not proof input reached the app. */
-@@ -18,14 +19,16 @@ class PhoneTaskTrace {
+@@ -18,14 +19,18 @@ class PhoneTaskTrace {
      enum class Gap { UNSUPPORTED_EFFECT, SECRET_TARGET, LIMIT, UNCERTAIN_RESULT }
      data class Step internal constructor(
          val action: Action, val screen: PhoneScreen, val role: Role, val anchor: Anchor?,
 +        val label: String? = null,
++        /** 坐标手势的时长（毫秒）；滑动快慢对复现有用，其他动作不记。 */
++        val durationMs: Long? = null,
          val receipt: Receipt = Receipt.CALLED, val postObservationAvailable: Boolean = false,
          internal val navigation: PhoneSkillNavigationWitness? = null,
      )
@@ -12936,17 +12965,18 @@ index 6be40b5d..fbd87cca 100644
      }
      class Ticket internal constructor(internal val owner: OwnerKey, internal val serial: Long, internal val index: Int)
      private class Entry(val serial: Long) {
-@@ -59,6 +62,9 @@ class PhoneTaskTrace {
+@@ -59,6 +64,10 @@ class PhoneTaskTrace {
              markIncomplete(owner, Gap.SECRET_TARGET)
              return null
          }
 +        // 坐标手势只存几何（点/长按的坐标、滑动的起止点），不带任何屏幕文字；
 +        // 之前整类当成「不可支持」直接丢弃，导致用坐标操作的任务草稿只剩「打开应用」一步。
 +        var xyLabel: String? = null
++        var xyDuration: Long? = null
          val kind = when (action) {
              is PhoneAction.Tap -> if (action.long) Action.LONG_TAP else Action.TAP
              is PhoneAction.Type -> if (action.submit) Action.TYPE_SUBMIT else Action.TYPE // Never read action.text.
-@@ -73,8 +79,21 @@ class PhoneTaskTrace {
+@@ -73,8 +82,22 @@ class PhoneTaskTrace {
                  PhoneAction.GlobalKey.HOME -> Action.KEY_HOME
                  PhoneAction.GlobalKey.RECENTS -> Action.KEY_RECENTS
                  PhoneAction.GlobalKey.NOTIFICATIONS -> Action.KEY_NOTIFICATIONS
@@ -12959,6 +12989,7 @@ index 6be40b5d..fbd87cca 100644
 +                    action.gesture == PhoneAction.CoordinateGesture.SWIPE && end != null -> "${action.x},${action.y}→$end"
 +                    else -> "${action.x},${action.y}"
 +                }
++                xyDuration = action.durationMs.takeIf { action.gesture == PhoneAction.CoordinateGesture.SWIPE }
 +                when (action.gesture) {
 +                    PhoneAction.CoordinateGesture.TAP -> Action.TAP_XY
 +                    PhoneAction.CoordinateGesture.LONG -> Action.LONG_TAP_XY
@@ -12969,7 +13000,7 @@ index 6be40b5d..fbd87cca 100644
          }
          val screen = PhoneScreen.ofScreenId(action.screenId) ?: run {
              markIncomplete(owner, Gap.UNSUPPORTED_EFFECT); return null
-@@ -102,12 +121,25 @@ class PhoneTaskTrace {
+@@ -102,12 +125,25 @@ class PhoneTaskTrace {
                  else -> null
              }
          } else null
@@ -12982,7 +13013,7 @@ index 6be40b5d..fbd87cca 100644
 +                SensitiveWords.secretHit(it, null, null) == null &&
 +                !Regex("\\d{6,}").containsMatchIn(it) &&
 +                !it.contains('@') && !it.contains("http", ignoreCase = true) }
-+        return append(owner, Step(kind, screen, role, anchor, label))
++        return append(owner, Step(kind, screen, role, anchor, label, durationMs = xyDuration))
      }
  
 -    /** App/package/version are intentionally parameters in this first slice. */
