@@ -1,9 +1,9 @@
 From: dsh <dsh@local>
-Date: Sun, 29 Nov 2026 17:49:16 +0800
-Subject: [PATCH] 规则新对话执行+跨屏保护+预览复位+主动规则可靠化+轨迹复现
+Date: Sun, 29 Nov 2026 17:53:55 +0800
+Subject: [PATCH] 规则专用对话+跨屏保护+预览复位+主动规则可靠化+轨迹复现
 
  tooling/build-wake-apk.sh                          |   68 +
- 450 files changed, 32647 insertions(+), 1453 deletions(-)
+ 450 files changed, 32658 insertions(+), 1453 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -116814,10 +116814,10 @@ index 00000000..d20d2a07
 +}
 diff --git a/app/lib/phone/proactive_scheduler.dart b/app/lib/phone/proactive_scheduler.dart
 new file mode 100644
-index 00000000..ea75f346
+index 00000000..652ff170
 --- /dev/null
 +++ b/app/lib/phone/proactive_scheduler.dart
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,111 @@
 +// 主动规则的定时评估循环：每隔一段时间把「规则清单 + 当前状况」发给空空（模型），
 +// 由它自己逐条判断该不该行动、并调用工具执行。判断与动作完全交给模型，
 +// 原生只提供事实数据（时间、屏幕使用、最后互动）与工具。
@@ -116826,6 +116826,7 @@ index 00000000..ea75f346
 +import 'dart:async';
 +
 +import 'package:flutter_riverpod/flutter_riverpod.dart';
++import 'package:shared_preferences/shared_preferences.dart';
 +
 +import '../state/chat_state.dart';
 +import '../state/sessions_state.dart';
@@ -116865,15 +116866,10 @@ index 00000000..ea75f346
 +  Future<void> _evaluate() async {
 +    final rules = await _channel.rules();
 +    if (rules.isEmpty) return;
-+    // 每次巡检都开一条新对话：规则的动作在自己的对话里执行，
-+    // 既不复用你正在聊的会话，也不会把巡检消息塞进去。
-+    final String sessionId;
-+    try {
-+      sessionId = await ref.read(sessionsProvider.notifier).create(autoApprove: true);
-+    } catch (_) {
-+      return; // 主机没连上，下轮再说。
-+    }
-+    if (!ref.mounted) return;
++    // 规则巡检和规则动作都在同一条专用对话里执行：不复用你正在聊的会话，
++    // 也不会每十分钟建一条新的。
++    var sessionId = await _ruleSession();
++    if (sessionId == null) return; // 主机没连上，下轮再说。
 +    final status = await _channel.status();
 +    final now = DateTime.now();
 +    final lines = [
@@ -116890,32 +116886,47 @@ index 00000000..ea75f346
 +      '逐条判断：条件满足的规则，立刻执行它要求的动作（可用的工具：语音来电 voice_call、通知 notify、打开应用 open、发消息、设闹钟 intent、设定来电沉默续话秒数 set_proactive_silence 等；规则里写了大白话的等待时长，先按它调 set_proactive_silence 再 voice_call）；',
 +      '条件不满足就跳过。全部不满足时只回复「无」。执行了就回复「已执行：第X条」。',
 +    ];
-+    final sent = await ref.read(chatProvider(sessionId).notifier).send(
++    var sent = await ref.read(chatProvider(sessionId).notifier).send(
 +          lines.join('\n'),
 +          mode: SendMode.queue,
 +        );
-+    if (sent) unawaited(_retireIfQuiet(sessionId));
++    if (!sent) {
++      // 那条专用对话被删了/失效了：清掉记录，重建一条再发一次。
++      await _forgetRuleSession();
++      final fresh = await _newRuleSession();
++      if (fresh == null) return;
++      sessionId = fresh;
++      sent = await ref.read(chatProvider(sessionId).notifier).send(
++            lines.join('\n'),
++            mode: SendMode.queue,
++          );
++    }
 +  }
 +
-+  /// 巡检没有要做的事（模型只回「无」）就把这条临时对话归档，
-+  /// 别让「规则巡检」把对话列表堆满；真执行了的对话留着供你回看。
-+  Future<void> _retireIfQuiet(String sessionId) async {
-+    final deadline = DateTime.now().add(const Duration(minutes: 5));
-+    while (DateTime.now().isBefore(deadline)) {
-+      await Future<void>.delayed(const Duration(seconds: 4));
-+      if (!ref.mounted) return;
-+      final state = ref.read(chatProvider(sessionId));
-+      if (state.loading || state.running) continue;
-+      // 只有「巡检消息 + 一句回复」时才算没事可做；带工具调用的对话保留。
-+      if (state.items.length <= 2) {
-+        try {
-+          await ref.read(sessionsProvider.notifier).archive(sessionId);
-+        } catch (_) {
-+          // 归档失败就留着，不影响规则。
-+        }
-+      }
-+      return;
++  static const _sessionKey = 'proactiveRuleSession';
++
++  /// 规则专用的那一条对话；没有就建一条并记下。
++  Future<String?> _ruleSession() async {
++    final prefs = await SharedPreferences.getInstance();
++    final stored = prefs.getString(_sessionKey);
++    if (stored != null && stored.isNotEmpty) return stored;
++    return _newRuleSession();
++  }
++
++  Future<String?> _newRuleSession() async {
++    try {
++      final sid = await ref.read(sessionsProvider.notifier).create(autoApprove: true);
++      final prefs = await SharedPreferences.getInstance();
++      await prefs.setString(_sessionKey, sid);
++      return sid;
++    } catch (_) {
++      return null;
 +    }
++  }
++
++  Future<void> _forgetRuleSession() async {
++    final prefs = await SharedPreferences.getInstance();
++    await prefs.remove(_sessionKey);
 +  }
 +}
 diff --git a/app/lib/phone/teach_channel.dart b/app/lib/phone/teach_channel.dart
