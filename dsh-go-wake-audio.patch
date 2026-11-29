@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Sun, 29 Nov 2026 12:39:25 +0800
-Subject: [PATCH] AI电话+锁屏+教空空闭环+设置页修复+任务开始自动解锁
+Date: Sun, 29 Nov 2026 12:45:42 +0800
+Subject: [PATCH] AI电话+锁屏+教空空闭环+设置页修复+任务开始自动解锁+坐标步骤记录
 
  dsh-go-wake.patch                                  | 2065 +++++++++++++
  tooling/build-wake-apk.sh                          |   68 +
- 445 files changed, 30612 insertions(+), 1426 deletions(-)
+ 445 files changed, 30631 insertions(+), 1428 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -12578,7 +12578,7 @@ index eba22a37..dc680a1d 100644
                  if (v.bundleRevision != null) it["bundleRevision"] = v.bundleRevision
              }) }
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneSkillDraft.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneSkillDraft.kt
-index 2857ceef..1c7e471d 100644
+index 2857ceef..e0dbe639 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneSkillDraft.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneSkillDraft.kt
 @@ -24,20 +24,18 @@ object PhoneSkillDraft {
@@ -12618,7 +12618,7 @@ index 2857ceef..1c7e471d 100644
              append("# 公共路线预览\n\n").append(summary)
              append("\n\n保存确认不授予执行权限。任一步前置、唯一目标、许可或后置不符就停止交回模型；失败或未知不自动重复。\n")
              append("不可逆操作仍须本次独立确认。编辑步骤会移除此数据路线。\n")
-@@ -64,18 +62,25 @@ object PhoneSkillDraft {
+@@ -64,22 +62,32 @@ object PhoneSkillDraft {
          return Document(document.owner, document.skillName, markdown)
      }
  
@@ -12653,6 +12653,13 @@ index 2857ceef..1c7e471d 100644
              PhoneTaskTrace.Action.KEY_BACK -> "按返回键"
              PhoneTaskTrace.Action.KEY_HOME -> "回到桌面"
              PhoneTaskTrace.Action.KEY_RECENTS -> "打开最近任务"
+             PhoneTaskTrace.Action.KEY_NOTIFICATIONS -> "打开通知栏"
++            PhoneTaskTrace.Action.TAP_XY -> "点按坐标$target（按当前分辨率换算，先读屏核对目标）"
++            PhoneTaskTrace.Action.LONG_TAP_XY -> "长按坐标$target（按当前分辨率换算，先读屏核对目标）"
++            PhoneTaskTrace.Action.SWIPE_XY -> "从坐标$target 滑动（按当前分辨率换算，先读屏核对目标）"
+         }
+     }
+ 
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneSkillDrafts.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneSkillDrafts.kt
 index 0a4ba4a2..ae530dd1 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneSkillDrafts.kt
@@ -12697,10 +12704,10 @@ index 0a4ba4a2..ae530dd1 100644
          val id = newId()
          return id.takeIf { HEX.matches(it) && it != editor?.id && it !in receipts }
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneTaskTrace.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneTaskTrace.kt
-index 6be40b5d..58b6c32a 100644
+index 6be40b5d..0cf99ba3 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneTaskTrace.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/PhoneTaskTrace.kt
-@@ -4,6 +4,7 @@ import io.github.ccch1mneyyy.dsh_app.phone.PhoneAction
+@@ -4,13 +4,14 @@ import io.github.ccch1mneyyy.dsh_app.phone.PhoneAction
  import io.github.ccch1mneyyy.dsh_app.phone.PhoneScreen
  import io.github.ccch1mneyyy.dsh_app.phone.PhoneTasks
  import io.github.ccch1mneyyy.dsh_app.phone.SafetyRules
@@ -12708,6 +12715,14 @@ index 6be40b5d..58b6c32a 100644
  import io.github.ccch1mneyyy.dsh_app.phone.TargetInfo
  
  /** Bounded, process-local facts. No action arguments, screen text, images or Throwable are retained. */
+ class PhoneTaskTrace {
+     data class OwnerKey(val taskId: Long, val lifecycle: Long)
+     enum class Action { OPEN_APP, TAP, LONG_TAP, TYPE, TYPE_SUBMIT, SCROLL_UP, SCROLL_DOWN, SCROLL_LEFT, SCROLL_RIGHT,
+-        KEY_BACK, KEY_HOME, KEY_RECENTS, KEY_NOTIFICATIONS }
++        KEY_BACK, KEY_HOME, KEY_RECENTS, KEY_NOTIFICATIONS, TAP_XY, LONG_TAP_XY, SWIPE_XY }
+     enum class Role { BUTTON, INPUT, TAB, LIST, SWITCH, UNKNOWN }
+     enum class Anchor { SEARCH, NEXT, BACK, CANCEL, CONFIRM, SAVE, SEND, SUBMIT, DELETE }
+     /** CALLED means crossing Core's driver/system boundary, not proof input reached the app. */
 @@ -18,14 +19,16 @@ class PhoneTaskTrace {
      enum class Gap { UNSUPPORTED_EFFECT, SECRET_TARGET, LIMIT, UNCERTAIN_RESULT }
      data class Step internal constructor(
@@ -12727,23 +12742,47 @@ index 6be40b5d..58b6c32a 100644
      }
      class Ticket internal constructor(internal val owner: OwnerKey, internal val serial: Long, internal val index: Int)
      private class Entry(val serial: Long) {
-@@ -73,6 +76,8 @@ class PhoneTaskTrace {
+@@ -59,6 +62,9 @@ class PhoneTaskTrace {
+             markIncomplete(owner, Gap.SECRET_TARGET)
+             return null
+         }
++        // 坐标手势只存几何（点/长按的坐标、滑动的起止点），不带任何屏幕文字；
++        // 之前整类当成「不可支持」直接丢弃，导致用坐标操作的任务草稿只剩「打开应用」一步。
++        var xyLabel: String? = null
+         val kind = when (action) {
+             is PhoneAction.Tap -> if (action.long) Action.LONG_TAP else Action.TAP
+             is PhoneAction.Type -> if (action.submit) Action.TYPE_SUBMIT else Action.TYPE // Never read action.text.
+@@ -73,8 +79,21 @@ class PhoneTaskTrace {
                  PhoneAction.GlobalKey.HOME -> Action.KEY_HOME
                  PhoneAction.GlobalKey.RECENTS -> Action.KEY_RECENTS
                  PhoneAction.GlobalKey.NOTIFICATIONS -> Action.KEY_NOTIFICATIONS
 +                // 【4oz-paste】虚拟屏专用键：记通用按键类，不细分。
 +                PhoneAction.GlobalKey.PASTE, PhoneAction.GlobalKey.ENTER, PhoneAction.GlobalKey.SELECT_ALL, PhoneAction.GlobalKey.DELETE -> Action.KEY_BACK
++            }
++            is PhoneAction.TapXY -> {
++                val end = action.x2?.let { x2 -> action.y2?.let { y2 -> "$x2,$y2" } }
++                xyLabel = when {
++                    action.gesture == PhoneAction.CoordinateGesture.SWIPE && end != null -> "${action.x},${action.y}→$end"
++                    else -> "${action.x},${action.y}"
++                }
++                when (action.gesture) {
++                    PhoneAction.CoordinateGesture.TAP -> Action.TAP_XY
++                    PhoneAction.CoordinateGesture.LONG -> Action.LONG_TAP_XY
++                    PhoneAction.CoordinateGesture.SWIPE -> Action.SWIPE_XY
++                }
              }
-             is PhoneAction.TapXY -> { markIncomplete(owner, Gap.UNSUPPORTED_EFFECT); return null }
+-            is PhoneAction.TapXY -> { markIncomplete(owner, Gap.UNSUPPORTED_EFFECT); return null }
          }
-@@ -102,7 +107,15 @@ class PhoneTaskTrace {
+         val screen = PhoneScreen.ofScreenId(action.screenId) ?: run {
+             markIncomplete(owner, Gap.UNSUPPORTED_EFFECT); return null
+@@ -102,7 +121,15 @@ class PhoneTaskTrace {
                  else -> null
              }
          } else null
 -        return append(owner, Step(kind, screen, role, anchor))
 +        // 目标文字让技能渲染真实步骤；只存「界面词形态」的标签：
 +        // 秘密词、长数字串（手机号/卡号）、邮箱、网址、换行一律不存。
-+        val label = target?.label?.trim()?.take(40)
++        val label = xyLabel ?: target?.label?.trim()?.take(40)
 +            ?.takeIf { it.isNotEmpty() && it.length <= 40 &&
 +                !it.contains('\n') && !it.contains('\r') &&
 +                SensitiveWords.secretHit(it, null, null) == null &&
