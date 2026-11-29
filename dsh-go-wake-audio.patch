@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Sun, 29 Nov 2026 18:55:14 +0800
-Subject: [PATCH] 拍照释放+轨迹复现+录制误报
+Date: Sun, 29 Nov 2026 19:07:11 +0800
+Subject: [PATCH] 拍照释放+教空空轨迹与步数
 
  dsh-go-wake.patch                                  | 2065 +++++++++++++
  tooling/build-wake-apk.sh                          |   68 +
- 450 files changed, 32751 insertions(+), 1453 deletions(-)
+ 450 files changed, 32820 insertions(+), 1453 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -4778,7 +4778,7 @@ index 6c701851..68301d37 100644
          private val WRITES = setOf(FOCUS_TEXT, PhoneToolCatalog.TAP, PhoneToolCatalog.TYPE, PhoneToolCatalog.TAP_XY, PhoneToolCatalog.OPEN)
          /** An uncertain effect call tightens draft eligibility; it does not prove input was dispatched. */
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
-index 4a76535f..3e3adf11 100644
+index 4a76535f..bde439a2 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 @@ -2,7 +2,17 @@ package io.github.ccch1mneyyy.dsh_app.phone
@@ -5363,7 +5363,7 @@ index 4a76535f..3e3adf11 100644
      /** Both async control work and the status capture lane finish on the original main handler. */
      private fun complete(result: MethodChannel.Result, value: Result<Any?>) {
          main.post {
-@@ -219,6 +727,130 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -219,6 +727,140 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  else async(result) { control.shell.connect(port) }
              }
              "androidShellStop" -> { control.shell.cancelAll(); result.success(true) }
@@ -5451,6 +5451,16 @@ index 4a76535f..3e3adf11 100644
 +                result.success(mapOf("error" to (if (teach == null) "unavailable" else teach.resume())))
 +            }
 +            "teachEnd" -> { result.success(teachSnapshot().also { PhoneRegistry.teach?.end() }) }
++            "teachPlanTrace" -> {
++                val plan = PhoneRegistry.teach?.tracePlan()
++                val origin = RuntimeController.get(appContext).capturePhoneSkillOrigin()
++                if (plan == null || origin == null) {
++                    result.success(mapOf("ok" to false, "reason" to if (plan == null) "no-replay-steps" else "origin-unavailable"))
++                } else {
++                    RuntimeController.get(appContext).writePhoneSkillTrace(origin, plan.first, plan.second)
++                    result.success(mapOf("ok" to true, "name" to plan.first, "steps" to plan.third))
++                }
++            }
 +            "teachDiscard" -> { PhoneRegistry.teach?.discard(); result.success(true) }
 +            "teachRemoveStep" -> {
 +                val id = (call.arguments as? Map<*, *>)?.get("id") as? Number
@@ -5494,7 +5504,7 @@ index 4a76535f..3e3adf11 100644
              "acknowledgeTaskInterruption" -> async(result) {
                  (call.argument<Any?>("batchToken") as? String)?.let(control::acknowledgeTaskInterruption) == true
              }
-@@ -237,9 +869,55 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -237,9 +879,55 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  if (enabled == null) result.success(false)
                  else async(result, shortControl = true) { control.setSkillSavePrompt(enabled) }
              }
@@ -5550,7 +5560,7 @@ index 4a76535f..3e3adf11 100644
              "discardSkillReplay" -> {
                  val args = call.arguments as? Map<*, *>
                  val id = args?.get("invocation") as? String
-@@ -249,6 +927,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -249,6 +937,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  result.success(if (removed) mapOf("kind" to "discarded") else replayRejected("stale"))
              }
              "setBackgroundPreview" -> result.success(control.preview.setEnabled(call.argument<Boolean>("enabled") == true))
@@ -5654,7 +5664,7 @@ index 4a76535f..3e3adf11 100644
              "setBackgroundKeep" -> {
                  val selected = call.argument<String>("mode").orEmpty()
                  val enabled = call.argument<Boolean>("enabled") == true
-@@ -388,6 +1163,163 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -388,6 +1173,165 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          control.skillDrafts.clientCurrent(value.client) && control.skillDrafts.currentEpoch() == value.epoch &&
          value.origin.runtime.phoneSkillOriginCurrent(value.origin)
  
@@ -5711,7 +5721,9 @@ index 4a76535f..3e3adf11 100644
 +            WakeTrace.log("skill-manual: origin unavailable phase=${runtime.phase}")
 +            result.success(mapOf("ok" to false, "reason" to "origin-unavailable")); return
 +        }
-+        val traceJson = PhoneRegistry.teach?.snapshot()?.steps?.let { SkillReplayTrace.encodeTeach(it) }.orEmpty()
++        val teachSteps = PhoneRegistry.teach?.snapshot()?.steps
++        val traceJson = teachSteps?.let { SkillReplayTrace.encodeTeach(it) }.orEmpty()
++        WakeTrace.log("skill-manual: teach steps=${teachSteps?.size ?: -1} traceChars=${traceJson.length}")
 +        runtime.savePhoneSkillManual(origin, name, markdown) { outcome ->
 +            // R8 会把 data object 的类名混淆(用户看到过 jf1),这里必须手写固定码。
 +            val reason = when (outcome) {
@@ -14132,16 +14144,17 @@ index 00000000..7a3383f5
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/teach/TeachRuntime.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/teach/TeachRuntime.kt
 new file mode 100644
-index 00000000..fd695771
+index 00000000..a3293cdb
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/teach/TeachRuntime.kt
-@@ -0,0 +1,242 @@
+@@ -0,0 +1,255 @@
 +package io.github.ccch1mneyyy.dsh_app.phone.teach
 +
 +import android.content.Context
 +import android.view.accessibility.AccessibilityEvent
 +import java.util.UUID
 +import java.util.concurrent.Executors
++import io.github.ccch1mneyyy.dsh_app.phone.skills.SkillReplayTrace
 +
 +/**
 + * 「教空空」录制会话的状态机。只有 [TeachPhase.Recording] 收事件；
@@ -14164,6 +14177,18 @@ index 00000000..fd695771
 +    }
 +
 +    fun snapshot(): TeachSession? = session
++
++    /**
++     * AI 整理保存前先把轨迹按「确定性技能名」写好：name = phone-task-<会话 id>。
++     * 返回 null 表示没有可盲放的坐标步骤。
++     */
++    fun tracePlan(): Triple<String, String, Int>? {
++        val cur = session ?: return null
++        val json = SkillReplayTrace.encodeTeach(cur.steps)
++        if (json.isEmpty()) return null
++        val count = json.split("\"a\":").size - 1
++        return Triple("phone-task-${cur.id}", json, count)
++    }
 +
 +    fun addListener(l: () -> Unit) = listeners.add(l)
 +
@@ -19076,10 +19101,10 @@ index e1d313bf..2684a7f4 100644
      private var phase = Phase.STAGING
      private var outcome: PhoneSkillInstallResult? = null
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
-index 57e1916e..8d257f6f 100644
+index 57e1916e..5dd5c122 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
-@@ -387,6 +387,193 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+@@ -387,6 +387,194 @@ class RuntimeController private constructor(private val app: Context) : DshProce
          }
      }
  
@@ -19176,7 +19201,8 @@ index 57e1916e..8d257f6f 100644
 +        try {
 +            worker.execute {
 +                if (phoneSkillOriginCurrent(origin)) {
-+                    io.github.ccch1mneyyy.dsh_app.phone.skills.SkillReplayTrace.writeTo(origin.root, name, json)
++                    val ok = io.github.ccch1mneyyy.dsh_app.phone.skills.SkillReplayTrace.writeTo(origin.root, name, json)
++                    io.github.ccch1mneyyy.dsh_app.wake.WakeTrace.log("skill-trace: write name=$name bytes=${json.length} ok=$ok")
 +                }
 +            }
 +        } catch (_: java.util.concurrent.RejectedExecutionException) {
@@ -19273,7 +19299,7 @@ index 57e1916e..8d257f6f 100644
      /** User-selected phone draft only. Lock order: Controller -> write; no IO under either. */
      internal fun savePhoneSkill(write: PhoneSkillWrite, onDone: (PhoneSkillInstallResult) -> Unit) {
          val origin = capturePhoneSkillOrigin()?.let(write::bindSaveOrigin)
-@@ -416,6 +603,19 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+@@ -416,6 +604,19 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                      PhoneSkillBundleInstaller.Result.Refused.CONFLICT -> PhoneSkillInstallResult.Refused.CONFLICT
                      PhoneSkillBundleInstaller.Result.Refused.IO, PhoneSkillBundleInstaller.Result.Refused.INVALID -> PhoneSkillInstallResult.Refused.IO
                  }
@@ -117034,10 +117060,10 @@ index 00000000..652ff170
 +}
 diff --git a/app/lib/phone/teach_channel.dart b/app/lib/phone/teach_channel.dart
 new file mode 100644
-index 00000000..0b521015
+index 00000000..03e01040
 --- /dev/null
 +++ b/app/lib/phone/teach_channel.dart
-@@ -0,0 +1,150 @@
+@@ -0,0 +1,162 @@
 +// 「教空空」录制教学的通道封装：会话控制 + 保存技能。
 +// 技能经 savePhoneSkillManual 直存引擎技能目录（与技能管理同一条保存路）。
 +
@@ -117140,6 +117166,18 @@ index 00000000..0b521015
 +      TeachSnapshot.from(await _invoke('teachEnd'));
 +
 +  Future<void> discard() => _invoke('teachDiscard');
++
++  /// AI 整理保存前先把轨迹按确定性技能名写好：返回 (name, steps)；没有可盲放步骤时 ok=false。
++  Future<({bool ok, String name, int steps, String reason})> planTrace() async {
++    final value = await _invoke('teachPlanTrace');
++    final map = value is Map ? value.cast<Object?, Object?>() : const <Object?, Object?>{};
++    return (
++      ok: map['ok'] == true,
++      name: map['name'] as String? ?? '',
++      steps: (map['steps'] as num?)?.toInt() ?? 0,
++      reason: map['reason'] as String? ?? '',
++    );
++  }
 +
 +  Future<TeachSnapshot> removeStep(int id) async =>
 +      TeachSnapshot.from(await _invoke('teachRemoveStep', <String, Object?>{'id': id}));
@@ -122707,10 +122745,10 @@ index 00000000..3284bc25
 +}
 diff --git a/app/lib/ui/phone/teach_page.dart b/app/lib/ui/phone/teach_page.dart
 new file mode 100644
-index 00000000..390e01d8
+index 00000000..28f53544
 --- /dev/null
 +++ b/app/lib/ui/phone/teach_page.dart
-@@ -0,0 +1,316 @@
+@@ -0,0 +1,347 @@
 +// 「教空空」页面：目标输入 → 开始示范 → 用户去手机上操作 → 结束 → 审阅步骤 → 保存技能。
 +
 +import 'dart:async';
@@ -122733,22 +122771,48 @@ index 00000000..390e01d8
 +  ConsumerState<TeachPage> createState() => _TeachPageState();
 +}
 +
-+class _TeachPageState extends ConsumerState<TeachPage> {
++class _TeachPageState extends ConsumerState<TeachPage> with WidgetsBindingObserver {
 +  final channel = TeachChannel();
 +  TeachSnapshot? _snapshot;
 +  final goalController = TextEditingController();
 +  bool _busy = false;
++  Timer? _ticker;
 +
 +  @override
 +  void initState() {
 +    super.initState();
++    WidgetsBinding.instance.addObserver(this);
 +    unawaited(_refresh());
++  }
++
++  @override
++  void dispose() {
++    WidgetsBinding.instance.removeObserver(this);
++    _ticker?.cancel();
++    super.dispose();
++  }
++
++  /// 录制/暂停时每秒回读一次，页面上「已记录 N 步」不会再停在旧数字。
++  void _syncTicker() {
++    final live = _snapshot?.recording == true || _snapshot?.paused == true;
++    if (live && _ticker == null) {
++      _ticker = Timer.periodic(const Duration(seconds: 1), (_) => unawaited(_refresh()));
++    } else if (!live && _ticker != null) {
++      _ticker?.cancel();
++      _ticker = null;
++    }
++  }
++
++  @override
++  void didChangeAppLifecycleState(AppLifecycleState state) {
++    if (state == AppLifecycleState.resumed) unawaited(_refresh());
 +  }
 +
 +  Future<void> _refresh() async {
 +    final snap = await channel.snapshot();
 +    if (!mounted) return;
 +    setState(() => _snapshot = snap);
++    _syncTicker();
 +  }
 +
 +  Future<void> _start() async {
@@ -122791,12 +122855,17 @@ index 00000000..390e01d8
 +    final stepsText = [
 +      for (final step in snap.steps) '- ${step.line}',
 +    ].join('\n');
++    // 先把可盲放的轨迹按确定性技能名写好，模型必须用同一个名字，轨迹才不会和技能脱钩。
++    final plan = await channel.planTrace();
++    final nameHint = plan.ok
++        ? '技能名必须用 ${plan.name}（已经按这个名字预存了 ${plan.steps} 步可复现轨迹，换名字轨迹就对不上了），调用 skill 工具 save 保存。'
++        : '生成 phone-task- 加 32 位十六进制的技能名，调用 skill 工具 save 保存（这次没有可直接回放的坐标步骤，不生成轨迹）。';
 +    final prompt = [
 +      '教空空录了一段操作示范，请把它整理成一份技能并用 skill 工具保存。',
 +      '目标：${snap.goal}',
 +      '观察到的步骤：',
 +      stepsText,
-+      '要求：把步骤整理成清晰的分步说明（合并重复、补上顺序与注意事项），生成 phone-task- 加 32 位十六进制的技能名，调用 skill 工具 save 保存。',
++      '要求：把步骤整理成清晰的分步说明（合并重复、补上顺序与注意事项），$nameHint',
 +    ].join('\n');
 +    final sent = await ref.read(chatProvider(sessionId).notifier).send(
 +          prompt,
