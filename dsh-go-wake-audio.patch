@@ -1,9 +1,9 @@
 From: dsh <dsh@local>
-Date: Mon, 30 Nov 2026 00:16:11 +0800
-Subject: [PATCH] 空空: 任务开始完整唤醒链+来电隐藏统一入口+开发者模式+静默细条+proactive_rules+轨迹语义+唤醒细条+助手指令+前置
+Date: Mon, 30 Nov 2026 00:58:04 +0800
+Subject: [PATCH] 空空: 唤醒隐藏原生细条+解冻+任务开始链+来电隐藏统一+开发者模式+静默细条+proactive_rules+轨迹语义+助手指令+前置
 
  tooling/build-wake-apk.sh                          |   68 +
- 461 files changed, 34437 insertions(+), 1635 deletions(-)
+ 461 files changed, 34458 insertions(+), 1635 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -399,7 +399,7 @@ index 1473ba24..1147294f 100644
      <!-- Required to query activities that can process text, see:
           https://developer.android.com/training/package-visibility and
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt
-index f7f94904..6ce03a1e 100644
+index f7f94904..3c427554 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt
 @@ -8,6 +8,7 @@ import android.content.res.Configuration
@@ -423,7 +423,7 @@ index f7f94904..6ce03a1e 100644
              engine.plugins.add(io.github.ccch1mneyyy.dsh_app.companion.CompanionWidgetPlugin())
              engine.dartExecutor.executeDartEntrypoint(DartExecutor.DartEntrypoint.createDefault())
              cache.put(ENGINE_ID, engine)
-@@ -93,6 +100,12 @@ class MainActivity : FlutterActivity() {
+@@ -93,7 +100,17 @@ class MainActivity : FlutterActivity() {
              intent.action = Intent.ACTION_MAIN
              intent.replaceExtras(Bundle())
          }
@@ -432,11 +432,16 @@ index f7f94904..6ce03a1e 100644
 +        // does exactly that — the shortcut showed, and pressing it did nothing. MainActivity is
 +        // exported already, so the intent is rewritten into the entry the plugin already knows.
 +        io.github.ccch1mneyyy.dsh_app.wake.WakeTrace.log("main: onCreate action=${intent.action}")
++        // 唤醒隐藏（细条起步）：拉起后立刻退回后台，屏幕上不闪 App 界面。
++        keepBackOnce = intent.getBooleanExtra(EXTRA_KEEP_BACK, false)
++        intent.removeExtra(EXTRA_KEEP_BACK)
 +        routeVoiceCall(intent, "create")
          super.onCreate(savedInstanceState)
++        maybeKeepBack()
          // Fully transparent system bars, no OEM scrim behind the gesture handle.
          window.statusBarColor = Color.TRANSPARENT
-@@ -108,6 +121,19 @@ class MainActivity : FlutterActivity() {
+         window.navigationBarColor = Color.TRANSPARENT
+@@ -108,6 +125,32 @@ class MainActivity : FlutterActivity() {
          LaunchThemeSync.sync(this)
      }
  
@@ -446,17 +451,30 @@ index f7f94904..6ce03a1e 100644
 +        // whatever chat it was showing. Same rewrite as a cold start, before Flutter's plugins
 +        // see the intent (they are NewIntentListeners on super.onNewIntent).
 +        io.github.ccch1mneyyy.dsh_app.wake.WakeTrace.log("main: onNewIntent action=${intent.action}")
++        keepBackOnce = intent.getBooleanExtra(EXTRA_KEEP_BACK, false)
++        intent.removeExtra(EXTRA_KEEP_BACK)
 +        routeVoiceCall(intent, "new")
++        maybeKeepBack()
 +        super.onNewIntent(intent)
 +        // Recreated later (a config change), the activity re-reads this intent: it must be the
 +        // rewritten entry, and the entry must not be delivered twice.
 +        setIntent(intent)
 +    }
 +
++    /** 细条起步的唤醒：App 本来不在前台就退回，本来在前台（App 内唤醒）就留在原地。 */
++    private fun maybeKeepBack() {
++        if (!keepBackOnce) return
++        keepBackOnce = false
++        if (hasWindowFocus()) return
++        moveTaskToBack(true)
++    }
++
++    @Volatile private var keepBackOnce = false
++
      override fun onConfigurationChanged(newConfig: Configuration) {
          super.onConfigurationChanged(newConfig)
          // Light / dark: a custom launch screen's plain splash colour (the page's) may change with it.
-@@ -116,7 +142,24 @@ class MainActivity : FlutterActivity() {
+@@ -116,7 +159,24 @@ class MainActivity : FlutterActivity() {
  
      override fun onResume() {
          super.onResume()
@@ -481,7 +499,7 @@ index f7f94904..6ce03a1e 100644
          inForeground = true
          // Coming back counts as activity: the first frames may not be scheduled yet.
          framesActive = true
-@@ -188,10 +231,36 @@ class MainActivity : FlutterActivity() {
+@@ -188,10 +248,36 @@ class MainActivity : FlutterActivity() {
                      applyRefreshRate()
                      result.success(null)
                  }
@@ -519,7 +537,7 @@ index f7f94904..6ce03a1e 100644
                      )
                      result.success(null)
                  }
-@@ -213,7 +282,46 @@ class MainActivity : FlutterActivity() {
+@@ -213,7 +299,49 @@ class MainActivity : FlutterActivity() {
      /** Flutter produced a frame recently (see RefreshRateService): auto mode follows it. */
      private var framesActive = true
  
@@ -562,6 +580,9 @@ index f7f94904..6ce03a1e 100644
      companion object {
 +        /** The AI key's shortcut action (res/xml/shortcuts.xml). */
 +        private const val ACTION_VOICE_CALL = "io.github.ccch1mneyyy.kongkong.action.VOICE_CALL"
++
++        /** 唤醒隐藏（细条起步）：MainActivity 被拉起后立刻退回后台，不闪界面。 */
++        const val EXTRA_KEEP_BACK = "dsh.wake.keepBack"
 +
          private const val ENGINE_ID = "dsh-main"
  
@@ -668,10 +689,10 @@ index 00000000..90a77cf0
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/CallOverlay.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/CallOverlay.kt
 new file mode 100644
-index 00000000..3d5fd62c
+index 00000000..f00b0aba
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/CallOverlay.kt
-@@ -0,0 +1,375 @@
+@@ -0,0 +1,377 @@
 +package io.github.ccch1mneyyy.dsh_app.call
 +
 +import android.annotation.SuppressLint
@@ -777,11 +798,13 @@ index 00000000..3d5fd62c
 +            card = view
 +            params = lp
 +            collapsed = startCollapsed
++            io.github.ccch1mneyyy.dsh_app.wake.WakeTrace.log("overlay: show ok collapsed=$startCollapsed")
 +            true
-+        } catch (_: Exception) {
++        } catch (e: Exception) {
 +            card = null
 +            params = null
 +            wm = null
++            io.github.ccch1mneyyy.dsh_app.wake.WakeTrace.log("overlay: show failed collapsed=$startCollapsed err=${e.javaClass.simpleName}")
 +            false
 +        }
 +    }
@@ -20406,10 +20429,10 @@ index 00000000..0cdd0f36
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/wake/WakeWordPlugin.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/wake/WakeWordPlugin.kt
 new file mode 100644
-index 00000000..153f9c05
+index 00000000..72194027
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/wake/WakeWordPlugin.kt
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,148 @@
 +package io.github.ccch1mneyyy.dsh_app.wake
 +
 +import android.content.Context
@@ -20423,6 +20446,7 @@ index 00000000..153f9c05
 +import io.flutter.plugin.common.MethodCall
 +import io.flutter.plugin.common.MethodChannel
 +import io.github.ccch1mneyyy.dsh_app.MainActivity
++import io.github.ccch1mneyyy.dsh_app.call.CallOverlay
 +
 +/**
 + * In-process wiring between the listening service and the Dart side: frames of speech, what the
@@ -20504,11 +20528,21 @@ index 00000000..153f9c05
 +            // 熄屏唤醒: the call page is about to be pushed; the screen has to come on for it.
 +            "present" -> {
 +                WakeBus.turnScreenOn = true
-+                // 隐藏开关打开：用户要的是「屏幕上只出现细条」。
-+                // 这时不把 MainActivity 拉到前台，通话页面在引擎里照常建，
-+                // 悬浮细条由 Dart 侧弹出，用户的界面不被打断。
++                val hide = call.argument<Boolean>("hide") == true
 +                val skip = call.argument<Boolean>("skipActivity") == true
-+                if (!skip) {
++                if (hide) {
++                    // 隐藏开关打开：原生先亮细条（不等 Dart 的 800ms 定时器——荣耀
++                    // 后台会卡住 Dart 侧弹窗），再拉起 Activity 解冻引擎让通话真正
++                    // 开起来；Activity 带 keepBack，起来后立刻退回后台，不闪界面。
++                    runCatching {
++                        CallOverlay.show(context, 0, startCollapsed = true)
++                        io.github.ccch1mneyyy.dsh_app.wake.WakeTrace.log("wake: native sliver shown")
++                    }
++                    val intent = Intent(context, MainActivity::class.java)
++                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
++                        .putExtra(MainActivity.EXTRA_KEEP_BACK, true)
++                    runCatching { context.startActivity(intent) }
++                } else if (!skip) {
 +                    val intent = Intent(context, MainActivity::class.java)
 +                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
 +                    runCatching { context.startActivity(intent) }
@@ -126845,7 +126879,7 @@ index 172e773b..a5bdbbaf 100644
          // The microphone opens only for an app on screen; the shortcut's
          // intent can arrive a beat before Flutter hears it is resumed.
 diff --git a/app/lib/ui/speech/voice_call_page.dart b/app/lib/ui/speech/voice_call_page.dart
-index 2f99689f..ea2fa36a 100644
+index 2f99689f..f6527feb 100644
 --- a/app/lib/ui/speech/voice_call_page.dart
 +++ b/app/lib/ui/speech/voice_call_page.dart
 @@ -13,10 +13,13 @@ import 'dart:math' as math;
@@ -127199,7 +127233,7 @@ index 2f99689f..ea2fa36a 100644
          HapticFeedback.lightImpact();
          // Anonymous usage statistics: a call got through (the microphone is on).
          ref.read(usageStatsProvider.notifier).count(UsageCount.call);
-@@ -313,22 +483,120 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -313,22 +483,108 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
  
    @override
    void didChangeAppLifecycleState(AppLifecycleState state) {
@@ -127230,21 +127264,9 @@ index 2f99689f..ea2fa36a 100644
 +  /// 切到后台: the card, and only the card. Not the picture-in-picture fallback — that one
 +  /// would pull the whole activity into a system window every time the app is left.
 +  Future<void> _floatInBackground() async {
++    // 收起/退后台都落成细条（用户：第一眼应该是细条，不是带时间的悬浮球）。
 +    if (_overlay) return;
-+    final startedAt = _since;
-+    try {
-+      final shown = await const MethodChannel('dsh/call-overlay').invokeMethod<bool>(
-+            'show',
-+            {
-+              'startedAtElapsedMs':
-+                  startedAt == null ? 0 : DateTime.now().difference(startedAt).inMilliseconds,
-+            },
-+          ) ??
-+          false;
-+      if (shown) _overlay = true;
-+    } on Object {
-+      // No overlay permission: the call goes on without a card, and the notification says so.
-+    }
++    await _float(collapsed: true);
    }
  
    @override
@@ -127325,7 +127347,7 @@ index 2f99689f..ea2fa36a 100644
    void _hangUp() {
      HapticFeedback.heavyImpact();
      _call.hangUp();
-@@ -459,6 +727,8 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -459,6 +715,8 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
  
    @override
    Widget build(BuildContext context) {
@@ -127334,7 +127356,7 @@ index 2f99689f..ea2fa36a 100644
      final l10n = context.l10n;
      final theme = Theme.of(context);
      _still = AppMotion.reduced(context);
-@@ -645,6 +915,17 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -645,6 +903,17 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
                          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                          crossAxisAlignment: CrossAxisAlignment.end,
                          children: [
@@ -127352,7 +127374,7 @@ index 2f99689f..ea2fa36a 100644
                            _rise(
                              0.4,
                              CallKey(
-@@ -658,7 +939,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -658,7 +927,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
                              distance: 28,
                            ),
                            _rise(
@@ -128043,7 +128065,7 @@ index 00000000..8710c6ec
 +final wakeSettingsProvider = NotifierProvider<WakeSettingsController, WakeSettings>(WakeSettingsController.new);
 diff --git a/app/lib/voice/wake_word.dart b/app/lib/voice/wake_word.dart
 new file mode 100644
-index 00000000..7ef1f5e8
+index 00000000..f74d0633
 --- /dev/null
 +++ b/app/lib/voice/wake_word.dart
 @@ -0,0 +1,860 @@
@@ -128161,8 +128183,8 @@ index 00000000..7ef1f5e8
 +
 +  /// 熄屏唤醒: the activity comes forward with the screen on (MainActivity.onResume).
 +  /// [skipActivity]：隐藏开关打开时不要把 App 界面拉到前台，只让通话落成细条。
-+  Future<void> present({bool skipActivity = false}) =>
-+      _methods.invokeMethod<void>('present', {'skipActivity': skipActivity});
++  Future<void> present({bool skipActivity = false, bool hide = false}) =>
++      _methods.invokeMethod<void>('present', {'skipActivity': skipActivity, 'hide': hide});
 +
 +  /// RECORD_AUDIO goes through the voice channel, which already owns that request.
 +  Future<bool> requestMicrophone() async {
@@ -128740,7 +128762,7 @@ index 00000000..7ef1f5e8
 +    await _stopService();
 +    try {
 +      final hide = (await ref.read(callSettingsProvider.notifier).ready()).hidden;
-+      await ref.read(wakePlatformProvider).present(skipActivity: hide);
++      await ref.read(wakePlatformProvider).present(hide: hide);
 +      _dbg('fire: presented hidden=$hide');
 +    } on Object {
 +      // The activity could not be brought forward (or there is no such channel): the caller's
