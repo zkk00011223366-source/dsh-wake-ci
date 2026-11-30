@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Mon, 30 Nov 2026 19:57:59 +0800
-Subject: [PATCH] unlock via shell route
+Date: Mon, 30 Nov 2026 19:59:39 +0800
+Subject: [PATCH] unlock single shell route
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 466 files changed, 36795 insertions(+), 1633 deletions(-)
+ 466 files changed, 36685 insertions(+), 1633 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -1946,10 +1946,10 @@ index 27a2f854..140734ba 100644
  
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/DeviceUnlock.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/DeviceUnlock.kt
 new file mode 100644
-index 00000000..9d42b064
+index 00000000..80cb8f58
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/DeviceUnlock.kt
-@@ -0,0 +1,219 @@
+@@ -0,0 +1,109 @@
 +package io.github.ccch1mneyyy.dsh_app.phone
 +
 +import io.github.ccch1mneyyy.dsh_app.wake.WakeTrace
@@ -2017,156 +2017,46 @@ index 00000000..9d42b064
 +        }
 +        lastAttemptAt.set(now)
 +        var s = state()
-+        WakeTrace.log(
-+            "unlock: start enabled=$enabled hasCredential=${credential != null} " +
-+                "interactive=${s["interactive"]} keyguard=${s["keyguardLocked"]}",
-+        )
 +        if (s["keyguardLocked"] != true) return mapOf("ok" to true, "unlocked" to true, "reason" to "alreadyUnlocked")
 +        if (s["interactive"] != true) {
 +            runCatching { wake() }
-+            // 实测结论：点亮后必须等够两秒再上滑，否则键盘还没出来，点哪都没用。
-+            Thread.sleep(1_500)
++            Thread.sleep(500)
 +            s = state()
-+            if (s["interactive"] != true) {
-+                WakeTrace.log("unlock: wake failed")
-+                return mapOf("ok" to false, "unlocked" to false, "reason" to "wakeFailed")
-+            }
 +        }
 +        val bytes = credential
-+        val hasCredential = bytes != null && enabled
-+        if (!hasCredential) {
-+            // 没密码也要把键盘滑出来并留日志：以前在这里直接返回，
-+            // 机主看到的就是"App 根本没动屏幕"。
-+            WakeTrace.log("unlock: no credential, revealing keypad anyway")
-+        }
-+        val pin = if (hasCredential) String(bytes!!).filter { it in '0'..'9' } else ""
-+        if (hasCredential && pin.isEmpty()) {
++        if (bytes == null || !enabled) {
++            WakeTrace.log("unlock: no credential")
 +            return remember(mapOf("ok" to false, "unlocked" to false, "reason" to "noCredential"))
 +        }
-+
-+        val w = (s["width"] as? Int) ?: 0
-+        val h = (s["height"] as? Int) ?: 0
-+        val driver = PhoneRegistry.mainDriver
-+        if (driver == null) return mapOf("ok" to false, "unlocked" to false, "reason" to "noDriver")
-+
-+        // 像人一样往上滑一下，露出凭据键盘。
-+        if (w > 0 && h > 0) {
-+            runCatching {
-+                driver.gestureSwipe((w / 2), (h * 0.85f).toInt(), (w / 2), (h * 0.45f).toInt(), 300L)
-+            }
-+            Thread.sleep(350)
-+        }
-+
-+        if (!hasCredential) {
-+            return remember(mapOf("ok" to false, "unlocked" to false, "reason" to "noCredential", "revealed" to true))
-+        }
-+
-+        // 0) 先按实测那条路整条做完：点亮→等2秒→input swipe→逐位 keyevent→等2秒自己开。
-+        val whole = keyUnlock
-+        if (whole != null) {
-+            val ok = runCatching { whole(pin) }.getOrDefault(false)
-+            if (ok && settled()) {
-+                WakeTrace.log("unlock: shell route ok digits=${pin.length}")
++        val pin = String(bytes).filter { it in '0'..'9' }
++        if (pin.isEmpty()) return remember(mapOf("ok" to false, "unlocked" to false, "reason" to "noCredential"))
++        val run = keyUnlock
++            ?: return remember(mapOf("ok" to false, "unlocked" to false, "reason" to "noShell"))
++        // 就按实测那条路走：连着两次没解开就停手，交给机主。
++        repeat(2) { attempt ->
++            val sent = runCatching { run(pin) }.getOrDefault(false)
++            WakeTrace.log("unlock: attempt=${attempt + 1} sent=$sent")
++            if (sent && settled()) {
++                WakeTrace.log("unlock: ok via shell route")
 +                return remember(mapOf("ok" to true, "unlocked" to true, "reason" to "keyEvent"))
 +            }
-+            WakeTrace.log("unlock: shell route failed ok=$ok")
 +        }
-+
-+        // 1) 先走 keyevent（你实测这条路在荣耀上能过，而且不用猜键盘位置）。
-+        // 1) 读屏坐标最准：一次读屏拿全部数字键，再一次手势点完。
-+        val centers = probeCenters()
-+        if (centers.isNotEmpty()) {
-+            val points = ArrayList<Pair<Int, Int>>(pin.length + 1)
-+            for (ch in pin) centers[ch.toString()]?.let { points += it }
-+            if (points.size == pin.length) {
-+                confirmCenter(centers)?.let { points += it }
-+                tapPoints(points)
-+                if (settled()) {
-+                    WakeTrace.log("unlock: a11y pad ok digits=${pin.length}")
-+                    return remember(mapOf("ok" to true, "unlocked" to true, "reason" to "a11yTap"))
-+                }
-+            }
-+        }
-+        // 2) 锁屏键盘对无障碍常常不暴露（安全窗口）：按几何点，成功就记住这一套。
-+        if (w > 0 && h > 0) {
-+            learnedPad.get()?.let { pad ->
-+                tapPad(pad, pin, w, h)
-+                if (settled()) {
-+                    WakeTrace.log("unlock: learned pad ok")
-+                    return remember(mapOf("ok" to true, "unlocked" to true, "reason" to "learnedPad"))
-+                }
-+            }
-+            for ((index, pad) in PAD_CANDIDATES.withIndex()) {
-+                // 只试前两套：错点太多会被系统判为多次失败，宁可交给机主。
-+                if (index >= 2) break
-+                tapPad(pad, pin, w, h)
-+                if (settled()) {
-+                    learnedPad.set(pad)
-+                    WakeTrace.log("unlock: geometry pad ok index=$index")
-+                    return remember(mapOf("ok" to true, "unlocked" to true, "reason" to "geometryPad"))
-+                }
-+            }
-+        }
-+        WakeTrace.log("unlock: still locked digits=${pin.length} a11yPad=${centers.isNotEmpty()}")
-+        return remember(mapOf("ok" to false, "unlocked" to false, "reason" to "stillLocked", "a11yPad" to centers.isNotEmpty()))
++        WakeTrace.log("unlock: still locked after 2 attempts")
++        return remember(mapOf("ok" to false, "unlocked" to false, "reason" to "stillLocked"))
 +    }
 +
-+    private fun probeCenters(): Map<String, Pair<Int, Int>> {
-+        val digits = "0123456789".map { it.toString() }
-+        val driver = PhoneRegistry.mainDriver
-+        var centers: Map<String, Pair<Int, Int>> = emptyMap()
-+        for (probe in 1..3) {
-+            centers = runCatching { driver?.centersOf(digits + CONFIRMS) ?: emptyMap() }.getOrDefault(emptyMap())
-+            if (digits.all { centers.containsKey(it) }) return centers
++    private fun settled(): Boolean {
++        for (probe in 1..12) {
++            val s = state()
++            if (s["keyguardLocked"] != true && s["deviceLocked"] != true) return true
 +            Thread.sleep(150)
 +        }
-+        return centers
-+    }
-+
-+    private fun confirmCenter(centers: Map<String, Pair<Int, Int>>): Pair<Int, Int>? =
-+        CONFIRMS.firstNotNullOfOrNull { centers[it] }
-+
-+    /** 一次手势点完整串（无障碍 dispatchGesture），不去 shell。 */
-+    private fun tapPoints(points: List<Pair<Int, Int>>) {
-+        if (points.isEmpty()) return
-+        runCatching { PhoneRegistry.mainDriver?.gestureTaps(points) }
-+    }
-+
-+    private fun tapPad(pad: FloatArray, pin: String, w: Int, h: Int) {
-+        val points = ArrayList<Pair<Int, Int>>(pin.length)
-+        for (c in pin) {
-+            val d = c - '0'
-+            val col = if (d == 0) 1 else (d - 1) % 3
-+            val row = if (d == 0) 3 else (d - 1) / 3
-+            points += (pad[col] * w).toInt() to (pad[3 + row] * h).toInt()
-+        }
-+        tapPoints(points)
++        return false
 +    }
 +
 +    private fun remember(result: Map<String, Any?>): Map<String, Any?> {
 +        lastResult = result
 +        return result
-+    }
-+
-+    private fun settled(): Boolean {
-+        for (probe in 1..10) {
-+            val s = state()
-+            if (s["keyguardLocked"] != true && s["deviceLocked"] != true) return true
-+            Thread.sleep(100)
-+        }
-+        return false
-+    }
-+
-+    private companion object {
-+        val CONFIRMS = listOf("确认", "确定", "回车", "完成", "OK", "ok", "Enter", "enter", "✓")
-+
-+        /** 常见锁屏数字键盘布局：列 x 比例 + 行 y 比例（第 1~4 行）。命中哪个就记住哪个。 */
-+        val PAD_CANDIDATES = listOf(
-+            floatArrayOf(0.17f, 0.50f, 0.83f, 0.58f, 0.67f, 0.76f, 0.85f),
-+            floatArrayOf(0.17f, 0.50f, 0.83f, 0.52f, 0.61f, 0.70f, 0.79f),
-+            floatArrayOf(0.21f, 0.50f, 0.79f, 0.62f, 0.71f, 0.80f, 0.89f),
-+            floatArrayOf(0.21f, 0.50f, 0.79f, 0.56f, 0.65f, 0.74f, 0.83f),
-+        )
 +    }
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/McpServer.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/McpServer.kt
