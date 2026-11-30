@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Mon, 30 Nov 2026 16:36:32 +0800
-Subject: [PATCH] vscreen swap key fix
+Date: Mon, 30 Nov 2026 16:47:13 +0800
+Subject: [PATCH] vscreen swap key + call reading order
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 463 files changed, 35780 insertions(+), 1637 deletions(-)
+ 463 files changed, 35815 insertions(+), 1641 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -120275,7 +120275,7 @@ index 00000000..67e204d0
 +  }
 +}
 diff --git a/app/lib/speech/call/chat_call.dart b/app/lib/speech/call/chat_call.dart
-index b9b8ffab..0c4f229c 100644
+index b9b8ffab..92b913c4 100644
 --- a/app/lib/speech/call/chat_call.dart
 +++ b/app/lib/speech/call/chat_call.dart
 @@ -9,6 +9,7 @@ import 'package:dsh_client/dsh_client.dart';
@@ -120286,15 +120286,58 @@ index b9b8ffab..0c4f229c 100644
  import '../../state/hosts_state.dart';
  import '../../state/notify_state.dart';
  import 'voice_call.dart';
-@@ -100,6 +101,7 @@ class ChatCallConversation implements CallConversation {
+@@ -29,6 +30,10 @@ class ChatCallConversation implements CallConversation {
+   bool _tracking = false;
+   bool _sawRunning = false;
+   String _last = '';
++  /// 上一次看到的 assistant 步数：多了一步就说明进入新的一步，朗读要换新（不接着念旧的）。
++  int _lastSteps = 0;
++  /// 上一次看到的机主消息条数：通话中机主自己打字发新话/新指令时，正在念的立刻作废。
++  int _userCount = 0;
+   Timer? _idle;
+ 
+   @override
+@@ -73,6 +78,8 @@ class ChatCallConversation implements CallConversation {
+     _tracking = true;
+     _sawRunning = state.running;
+     _last = '';
++    _lastSteps = 0;
++    _userCount = state.items.whereType<UserChatItem>().length;
+     final bool ok;
+     if (state.singleQuestion case final request? when state.openApproval == null) {
+       ok = await chat.answer(request, [QuestionAnswer(request.questions.single.id, custom: text)]);
+@@ -95,20 +102,35 @@ class ChatCallConversation implements CallConversation {
+   void _changed(ChatState state) {
+     if (!_tracking) return;
+     if (state.running) _sawRunning = true;
++    // 通话中机主自己打字发了新话/新指令：正在念的立刻作废，按新的来。
++    final users = state.items.whereType<UserChatItem>().length;
++    if (users > _userCount) {
++      _userCount = users;
++      diagWake('call-chat: user spoke in chat -> drop what is being read');
++      if (!_replies.isClosed) _replies.add(const CallReply('', done: false, fresh: true));
++    }
+     final steps = [
+       for (final item in state.items)
          if (item is AssistantChatItem && !_before.contains(item.key) && item.text.trim().isNotEmpty) item.text.trim(),
      ];
-     final text = steps.join('\n');
+-    final text = steps.join('\n');
+-    if (text != _last && text.length >= _last.length) {
++    // 一步一段：新的 assistant 步骤一来，上一步没念完的作废，只念当前这一步。
++    // 以前把本轮所有步骤 join 成一整段往 TTS 队列里追，队列只加不清 → 嘴跟不上手。
++    final fresh = steps.length != _lastSteps;
++    _lastSteps = steps.length;
++    final text = steps.isEmpty ? '' : steps.last;
 +    diagWake('call-chat: changed running=${state.running} steps=${steps.length} chars=${text.length} spoken=${_last.length}');
-     if (text != _last && text.length >= _last.length) {
++    if (fresh || text != _last) {
        _last = text;
-       if (!_replies.isClosed) _replies.add(CallReply(text, done: false));
-@@ -109,6 +111,7 @@ class ChatCallConversation implements CallConversation {
+-      if (!_replies.isClosed) _replies.add(CallReply(text, done: false));
++      if (text.isNotEmpty && !_replies.isClosed) {
++        _replies.add(CallReply(text, done: false, fresh: fresh));
++      }
+     }
+     if (_sawRunning && !state.running) _done();
+   }
  
    void _done() {
      if (!_tracking) return;
@@ -120319,7 +120362,7 @@ index a361bf55..a7f48c05 100644
    await audio.end(id);
  }
 diff --git a/app/lib/speech/call/voice_call.dart b/app/lib/speech/call/voice_call.dart
-index d97ef1a0..3fc9542c 100644
+index d97ef1a0..b0fd0baa 100644
 --- a/app/lib/speech/call/voice_call.dart
 +++ b/app/lib/speech/call/voice_call.dart
 @@ -20,7 +20,9 @@ import 'dart:async';
@@ -120332,7 +120375,26 @@ index d97ef1a0..3fc9542c 100644
  import '../speech_out.dart';
  import '../voice_cloud.dart';
  import 'turn_words.dart';
-@@ -90,12 +92,18 @@ class CallTurn {
+@@ -48,13 +50,17 @@ enum CallEnd { hungUp, permission, microphone, noRecognizer, background, failed
+ 
+ /// The reply to what was last sent, so far.
+ class CallReply {
+-  const CallReply(this.text, {required this.done});
++  const CallReply(this.text, {required this.done, this.fresh = false});
+ 
+   /// Everything said so far (it only grows while [done] is false).
+   final String text;
+ 
+   /// The turn ended.
+   final bool done;
++
++  /// 新的一个朗读单元（assistant 的下一步，或机主中途发了新话）：
++  /// 上一条没念完的直接作废，不接着念（用户 16:4x：朗读次序要跟进度，不许攒）。
++  final bool fresh;
+ }
+ 
+ /// Where a call's messages go and its replies come from.
+@@ -90,12 +96,18 @@ class CallTurn {
  }
  
  class VoiceCallController extends ChangeNotifier {
@@ -120351,7 +120413,7 @@ index d97ef1a0..3fc9542c 100644
      this.permission,
      this.cutNote,
      this.thinkingCue,
-@@ -119,6 +127,9 @@ class VoiceCallController extends ChangeNotifier {
+@@ -119,6 +131,9 @@ class VoiceCallController extends ChangeNotifier {
    final SpeechAudio audio;
    final CallConversation conversation;
  
@@ -120361,7 +120423,7 @@ index d97ef1a0..3fc9542c 100644
    /// The recognizer for this call; null when none can be had (the call ends).
    final Future<VoiceCloud?> Function() recognizer;
  
-@@ -301,6 +312,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -301,6 +316,7 @@ class VoiceCallController extends ChangeNotifier {
            _speaker = await audio.speaker(_speaker);
          }
          _set(CallPhase.listening);
@@ -120369,7 +120431,7 @@ index d97ef1a0..3fc9542c 100644
        case CallStart.permission:
          _end(CallEnd.permission);
        case CallStart.microphone || CallStart.unavailable:
-@@ -338,6 +350,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -338,6 +354,7 @@ class VoiceCallController extends ChangeNotifier {
          }
          _set(CallPhase.hearing);
        case Utterance(:final wav, :final duration):
@@ -120377,7 +120439,7 @@ index d97ef1a0..3fc9542c 100644
          unawaited(const DiagnosticsChannel().recordVoiceStage('utterance_ready'));
          // Finished before [confirmAfter]: the words decide.
          _overTimer?.cancel();
-@@ -400,6 +413,11 @@ class VoiceCallController extends ChangeNotifier {
+@@ -400,6 +417,11 @@ class VoiceCallController extends ChangeNotifier {
        return;
      }
      _heard = text.trim();
@@ -120389,7 +120451,7 @@ index d97ef1a0..3fc9542c 100644
      _turns.add(CallTurn(_heard));
      _reply = '';
      _said = '';
-@@ -432,13 +450,69 @@ class VoiceCallController extends ChangeNotifier {
+@@ -432,13 +454,77 @@ class VoiceCallController extends ChangeNotifier {
      }
    }
  
@@ -120433,6 +120495,14 @@ index d97ef1a0..3fc9542c 100644
 +
    void _onReply(CallReply reply) {
      if (_phase == CallPhase.ended || _replyDone) return;
++    if (reply.fresh) {
++      // 新的一步 / 机主中途开了口：上一条没念完的整段作废，从这一条重新念。
++      // 以前只管往 TTS 队列里追加，队列只加不清——任务一步接一步时，
++      // 屏幕上早跑到后面了，嘴里还在念前面（16:29 实测 1 秒灌进 524 字）。
++      _stopVoice();
++      _spoken = 0;
++      _reply = '';
++    }
      final text = reply.text;
      if (text.length > _spoken) {
 -      if (_spoken == 0) unawaited(const DiagnosticsChannel().recordVoiceStage('reply_received'));
@@ -120462,7 +120532,7 @@ index d97ef1a0..3fc9542c 100644
        _spoken = text.length;
        _reply = text;
        if (_turns.isNotEmpty) _turns.last = CallTurn(_turns.last.you, her: text);
-@@ -496,8 +570,11 @@ class VoiceCallController extends ChangeNotifier {
+@@ -496,8 +582,11 @@ class VoiceCallController extends ChangeNotifier {
      unawaited(thinkingCue?.call());
    }
  
@@ -120474,7 +120544,7 @@ index d97ef1a0..3fc9542c 100644
      final turn = _turn;
      _outSub = out.events.listen((event) {
        if (!identical(_out, out) || _phase == CallPhase.ended) return;
-@@ -505,6 +582,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -505,6 +594,7 @@ class VoiceCallController extends ChangeNotifier {
          case SpeechOutStarted():
            _voiced = true;
            _cueTimer?.cancel();
@@ -120482,7 +120552,7 @@ index d97ef1a0..3fc9542c 100644
            if (_phase == CallPhase.thinking || _phase == CallPhase.listening) _set(CallPhase.speaking);
          case SpeechOutLevel(:final value):
            _voiceLevel = value;
-@@ -587,6 +665,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -587,6 +677,7 @@ class VoiceCallController extends ChangeNotifier {
        if (ready != null) {
          _initialSpeaker = null;
          _set(CallPhase.listening);
@@ -120490,7 +120560,7 @@ index d97ef1a0..3fc9542c 100644
          ready.complete();
          return;
        }
-@@ -628,6 +707,8 @@ class VoiceCallController extends ChangeNotifier {
+@@ -628,6 +719,8 @@ class VoiceCallController extends ChangeNotifier {
    }
  
    void _end(CallEnd why) {
@@ -120499,7 +120569,7 @@ index d97ef1a0..3fc9542c 100644
      if (_phase == CallPhase.ended) return;
      if (audio.requiresSpeakerAck) _speakerRequest++;
      unawaited(const DiagnosticsChannel().recordVoiceStage('call_ended', code: why.index));
-@@ -649,6 +730,12 @@ class VoiceCallController extends ChangeNotifier {
+@@ -649,6 +742,12 @@ class VoiceCallController extends ChangeNotifier {
        unawaited(const DiagnosticsChannel().recordVoiceStage('listening'));
      }
      _phase = phase;
