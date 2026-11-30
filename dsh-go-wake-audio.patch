@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Mon, 30 Nov 2026 20:01:24 +0800
-Subject: [PATCH] model-driven unlock
+Date: Mon, 30 Nov 2026 20:03:39 +0800
+Subject: [PATCH] remove auto-unlock UI
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 466 files changed, 36673 insertions(+), 1633 deletions(-)
+ 465 files changed, 36474 insertions(+), 1633 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -124145,186 +124145,6 @@ index 00000000..efac9517
 +    );
 +  }
 +}
-diff --git a/app/lib/ui/phone/device_unlock_page.dart b/app/lib/ui/phone/device_unlock_page.dart
-new file mode 100644
-index 00000000..f4516593
---- /dev/null
-+++ b/app/lib/ui/phone/device_unlock_page.dart
-@@ -0,0 +1,174 @@
-+// 锁屏自动解锁设置页：开关 + 凭据（PIN/密码）输入。
-+// 凭据存系统级加密存储，只注入原生内存；AI 模型永远接触不到。
-+
-+import 'dart:async';
-+
-+import 'package:flutter/material.dart';
-+import 'package:flutter_riverpod/flutter_riverpod.dart';
-+
-+import '../../l10n/l10n.dart';
-+import '../../phone/device_unlock.dart';
-+import '../common/list_page_row.dart';
-+import '../shell/page_frame.dart';
-+import '../theme/app_icons.dart';
-+
-+class DeviceUnlockPage extends ConsumerStatefulWidget {
-+  const DeviceUnlockPage({super.key});
-+
-+  @override
-+  ConsumerState<DeviceUnlockPage> createState() => _DeviceUnlockPageState();
-+}
-+
-+class _DeviceUnlockPageState extends ConsumerState<DeviceUnlockPage> {
-+  final channel = DeviceUnlockChannel();
-+  bool? _hasCredential;
-+  String _saved = '';
-+  Map<Object?, Object?> _last = const {};
-+
-+  @override
-+  void initState() {
-+    super.initState();
-+    unawaited(_load());
-+  }
-+
-+  Future<void> _load() async {
-+    final has = await channel.hasCredential();
-+    final saved = await channel.savedCredential();
-+    final last = await channel.last();
-+    if (!mounted) return;
-+    setState(() {
-+      _hasCredential = has;
-+      _saved = saved ?? '';
-+      _last = last;
-+    });
-+  }
-+
-+  Future<void> _editCredential() async {
-+    final l10n = context.l10n;
-+    // 只留数字密码（用户拍板：PIN 项去掉）。
-+    final kind = DeviceUnlockKind.password;
-+    final controller = TextEditingController(text: _saved);
-+    unawaited(showDialog<void>(
-+      context: context,
-+      builder: (context) => AlertDialog(
-+        title: Text(l10n.deviceUnlockCredentialTitle),
-+        content: Column(
-+          mainAxisSize: MainAxisSize.min,
-+          crossAxisAlignment: CrossAxisAlignment.start,
-+          children: [
-+            Text(l10n.deviceUnlockCredentialHint,
-+                style: Theme.of(context).textTheme.bodySmall),
-+            const SizedBox(height: 12),
-+            TextField(
-+              controller: controller,
-+              obscureText: true,
-+              keyboardType: TextInputType.number,
-+              decoration: InputDecoration(
-+                labelText: l10n.deviceUnlockPasswordLabel,
-+                border: const OutlineInputBorder(),
-+              ),
-+            ),
-+          ],
-+        ),
-+        actions: [
-+          TextButton(
-+            onPressed: () {
-+              channel.save(kind, '');
-+              Navigator.pop(context);
-+              _load();
-+            },
-+            child: Text(l10n.aiCallCancel),
-+          ),
-+          TextButton(
-+            onPressed: () {
-+              channel.save(kind, controller.text);
-+              Navigator.pop(context);
-+              _load();
-+            },
-+            child: Text(l10n.aiCallSave),
-+          ),
-+        ],
-+      ),
-+    ));
-+  }
-+
-+  Future<void> _tryNow() async {
-+    final l10n = context.l10n;
-+    final result = await channel.autoUnlock();
-+    if (!mounted) return;
-+    final reason = (result['reason'] ?? '').toString();
-+    final text = result['unlocked'] == true
-+        ? l10n.deviceUnlockTestOk
-+        : reason == 'coolingDown'
-+            ? l10n.deviceUnlockCooling
-+            : l10n.deviceUnlockTestFailed(_reasonText(l10n, reason));
-+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
-+  }
-+
-+  String _reasonText(L10n l10n, String reason) => switch (reason) {
-+        'wakeFailed' => l10n.deviceUnlockReasonWake,
-+        'noCredential' => l10n.deviceUnlockReasonNoCredential,
-+        'stillLocked' => l10n.deviceUnlockReasonStillLocked,
-+        _ when reason.startsWith('enterFailed') => l10n.deviceUnlockReasonEnter,
-+        '' => l10n.deviceUnlockReasonUnknown,
-+        _ => reason,
-+      };
-+
-+  /// 上次解锁卡在哪一步：失败原因直接给机主看，别让它去猜。
-+  String _lastText(L10n l10n) {
-+    if (_last.isEmpty) return l10n.deviceUnlockLastNone;
-+    return switch (_last['reason']) {
-+      'a11yTap' || 'tapped' => l10n.deviceUnlockOkA11y,
-+      'learnedPad' => l10n.deviceUnlockOkLearned,
-+      'geometryPad' => l10n.deviceUnlockOkGeometry,
-+      'noCredential' => l10n.deviceUnlockFailNoCredential,
-+      'wakeFailed' => l10n.deviceUnlockFailWake,
-+      'noDriver' => l10n.deviceUnlockFailNoDriver,
-+      _ => l10n.deviceUnlockFailLocked,
-+    };
-+  }
-+
-+  @override
-+  Widget build(BuildContext context) {
-+    final l10n = context.l10n;
-+    return AppPage.list(
-+      title: l10n.deviceUnlockTitle,
-+      children: [
-+        ListPageCard(
-+          children: [
-+            ListPageRow(
-+              icon: AppIcons.info,
-+              title: l10n.deviceUnlockNote,
-+              chevron: false,
-+            ),
-+          ],
-+        ),
-+        ListPageCard(
-+          children: [
-+            ListPageRow(
-+              icon: AppIcons.lock,
-+              title: l10n.deviceUnlockCredentialTitle,
-+              subtitle: _hasCredential == null
-+                  ? l10n.deviceUnlockNotSet
-+                  : (_hasCredential!
-+                      ? l10n.deviceUnlockSet
-+                      : l10n.deviceUnlockNotSet),
-+              onTap: _editCredential,
-+            ),
-+            ListPageRow(
-+              icon: AppIcons.phoneControl,
-+              title: l10n.deviceUnlockTryNow,
-+              onTap: _tryNow,
-+            ),
-+            ListPageRow(
-+              icon: AppIcons.info,
-+              title: l10n.deviceUnlockLastTitle,
-+              subtitle: _lastText(l10n),
-+              chevron: false,
-+            ),
-+          ],
-+        ),
-+      ],
-+    );
-+  }
-+}
 diff --git a/app/lib/ui/phone/dnd_mode_page.dart b/app/lib/ui/phone/dnd_mode_page.dart
 index 3a23e526..abee1c96 100644
 --- a/app/lib/ui/phone/dnd_mode_page.dart
@@ -124782,7 +124602,7 @@ index 00000000..98941257
 +  }
 +}
 diff --git a/app/lib/ui/phone/phone_control_screen.dart b/app/lib/ui/phone/phone_control_screen.dart
-index fc641e25..d343aaeb 100644
+index fc641e25..1c8aa131 100644
 --- a/app/lib/ui/phone/phone_control_screen.dart
 +++ b/app/lib/ui/phone/phone_control_screen.dart
 @@ -16,6 +16,7 @@ import '../../state/phone_overlay_prefs.dart';
@@ -124793,11 +124613,10 @@ index fc641e25..d343aaeb 100644
  import '../common/app_dialog.dart';
  import '../common/ask_ai.dart';
  import '../common/brief_notice.dart';
-@@ -38,10 +39,15 @@ import 'app_rules_page.dart';
+@@ -38,10 +39,14 @@ import 'app_rules_page.dart';
  import 'dnd_mode_page.dart';
  import 'ios_pet_pip_section.dart';
  import 'ios_phone_link_section.dart';
-+import 'device_unlock_page.dart';
 +import 'teach_page.dart';
  import 'phone_disclosure_sheet.dart';
  import 'phone_background_guide.dart';
@@ -124809,18 +124628,17 @@ index fc641e25..d343aaeb 100644
  import 'phone_self_check_panel.dart';
  import 'phone_widgets.dart';
  import 'restricted_settings_guide.dart';
-@@ -96,6 +102,10 @@ class _PhoneControlScreenState extends ConsumerState<PhoneControlScreen> {
+@@ -96,6 +101,9 @@ class _PhoneControlScreenState extends ConsumerState<PhoneControlScreen> {
    bool _interruptionBusy = false;
    bool _backgroundGuideShown = false;
    bool _skillPromptsReady = false;
 +  /// 锁屏操作总开关 / 自动解锁子开关（原生偏好是唯一事实源）。
 +  bool _lockOps = true;
-+  bool _autoUnlock = true;
 +  final _lockChannel = PhoneChannel();
    int _skillPromptBaseline = 0;
    int _resumeRead = 0;
  
-@@ -115,6 +125,7 @@ class _PhoneControlScreenState extends ConsumerState<PhoneControlScreen> {
+@@ -115,6 +123,7 @@ class _PhoneControlScreenState extends ConsumerState<PhoneControlScreen> {
          _skillPromptsReady = ready;
          _skillPromptBaseline++;
        });
@@ -124828,7 +124646,7 @@ index fc641e25..d343aaeb 100644
      });
    }
  
-@@ -124,6 +135,29 @@ class _PhoneControlScreenState extends ConsumerState<PhoneControlScreen> {
+@@ -124,6 +133,22 @@ class _PhoneControlScreenState extends ConsumerState<PhoneControlScreen> {
      super.dispose();
    }
  
@@ -124837,7 +124655,6 @@ index fc641e25..d343aaeb 100644
 +    if (!mounted) return;
 +    setState(() {
 +      _lockOps = prefs['lockScreenOps'] != false;
-+      _autoUnlock = prefs['autoUnlock'] != false;
 +    });
 +  }
 +
@@ -124848,17 +124665,11 @@ index fc641e25..d343aaeb 100644
 +    if (!ok) await _loadLockPrefs();
 +  }
 +
-+  Future<void> _setAutoUnlock(bool value) async {
-+    setState(() => _autoUnlock = value);
-+    final ok = await _lockChannel.setAutoUnlock(value);
-+    if (!mounted) return;
-+    if (!ok) await _loadLockPrefs();
-+  }
 +
    Future<void> _onResume() async {
      unawaited(ref.read(phoneLinkProvider.notifier).refresh());
      final read = ++_resumeRead;
-@@ -568,6 +602,59 @@ class _PhoneControlScreenState extends ConsumerState<PhoneControlScreen> {
+@@ -568,6 +593,43 @@ class _PhoneControlScreenState extends ConsumerState<PhoneControlScreen> {
                  _localOcr(state),
                  if (status.skills.available) ...[gap, PhoneSkillSection(status: status.skills)],
                  gap,
@@ -124890,22 +124701,6 @@ index fc641e25..d343aaeb 100644
 +                      trailing: Switch(value: _lockOps, onChanged: _setLockOps),
 +                      chevron: false,
 +                    ),
-+                    if (_lockOps)
-+                      ListPageRow(
-+                        key: const ValueKey('auto-unlock-entry'),
-+                        icon: AppIcons.lock,
-+                        title: l10n.autoUnlockTitle,
-+                        subtitle: l10n.autoUnlockHint,
-+                        trailing: Switch(value: _autoUnlock, onChanged: _setAutoUnlock),
-+                        chevron: false,
-+                      ),
-+                    if (_lockOps && _autoUnlock)
-+                      ListPageRow(
-+                        key: const ValueKey('device-unlock-entry'),
-+                        icon: AppIcons.lock,
-+                        title: l10n.deviceUnlockTitle,
-+                        onTap: () => _push(const DeviceUnlockPage()),
-+                      ),
 +                    ListPageRow(
 +                      key: const ValueKey('teach-entry'),
 +                      icon: AppIcons.skill,
