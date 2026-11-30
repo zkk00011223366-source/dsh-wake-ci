@@ -1,9 +1,9 @@
 From: dsh <dsh@local>
-Date: Mon, 30 Nov 2026 10:09:43 +0800
-Subject: [PATCH] 空空: 细条消失修复+触摸双协议读取+App内手动通话亮细条+viewOpen修复防黑屏+点球弹页重试+通话前台服务顺序+AI键透明入口+开发者模式解码修复+僵尸通话自愈+隐藏通话无页面启动+熄屏亮屏+锁屏细条+规则来电原生细条+隐藏唤醒零拉起+盲放轨迹地基+任务开始链+来电隐藏统一+静默细条+proactive_rules+助手指令+前置
+Date: Mon, 30 Nov 2026 10:15:17 +0800
+Subject: [PATCH] 空空: 真电话优先挂断AI通话+细条隐藏来源日志+细条消失修复+触摸双协议读取+App内手动通话亮细条+viewOpen修复防黑屏+点球弹页重试+通话前台服务顺序+AI键透明入口+开发者模式解码修复+僵尸通话自愈+隐藏通话无页面启动+熄屏亮屏+锁屏细条+规则来电原生细条+隐藏唤醒零拉起+盲放轨迹地基+任务开始链+来电隐藏统一+静默细条+proactive_rules+助手指令+前置
 
  tooling/build-wake-apk.sh                          |   68 +
- 463 files changed, 35079 insertions(+), 1635 deletions(-)
+ 463 files changed, 35102 insertions(+), 1635 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -723,10 +723,10 @@ index 00000000..90a77cf0
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/CallOverlay.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/CallOverlay.kt
 new file mode 100644
-index 00000000..ad2f5c1c
+index 00000000..642b7741
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/CallOverlay.kt
-@@ -0,0 +1,383 @@
+@@ -0,0 +1,386 @@
 +package io.github.ccch1mneyyy.dsh_app.call
 +
 +import android.annotation.SuppressLint
@@ -849,8 +849,11 @@ index 00000000..ad2f5c1c
 +        }
 +    }
 +
-+    fun hide() {
++    fun hide() = hide("direct")
++
++    fun hide(from: String) {
 +        val view = card ?: return
++        io.github.ccch1mneyyy.dsh_app.wake.WakeTrace.log("overlay: hide by " + from)
 +        card = null
 +        params = null
 +        collapsed = false
@@ -1079,7 +1082,7 @@ index 00000000..ad2f5c1c
 +
 +    private fun openApp(context: Context) {
 +        // Back to the conversation: the window has done its job once the page is up.
-+        hide()
++        hide("openApp")
 +        onAction?.invoke("open")
 +        try {
 +            context.startActivity(
@@ -1112,7 +1115,7 @@ index 00000000..ad2f5c1c
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/CallOverlayPlugin.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/CallOverlayPlugin.kt
 new file mode 100644
-index 00000000..09a0fb50
+index 00000000..ce123ba0
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/CallOverlayPlugin.kt
 @@ -0,0 +1,71 @@
@@ -1164,7 +1167,7 @@ index 00000000..09a0fb50
 +                result.success(CallOverlay.show(app, startedAt, collapsed))
 +            }
 +            "hide" -> {
-+                CallOverlay.hide()
++                CallOverlay.hide("dart")
 +                result.success(null)
 +            }
 +            // The microphone foreground service that keeps a call recording while the app is
@@ -127064,10 +127067,10 @@ index c782196c..0b00be16 100644
  ///
 diff --git a/app/lib/ui/shell/call_overlay_host.dart b/app/lib/ui/shell/call_overlay_host.dart
 new file mode 100644
-index 00000000..cc64a4b3
+index 00000000..78710ded
 --- /dev/null
 +++ b/app/lib/ui/shell/call_overlay_host.dart
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,84 @@
 +import 'dart:async';
 +
 +import 'package:flutter/services.dart';
@@ -127077,6 +127080,7 @@ index 00000000..cc64a4b3
 +import '../../speech/call/active_call.dart';
 +import '../../speech/wake_reply.dart';
 +import '../../voice/wake_settings.dart';
++import '../../phone/ai_call_channel.dart';
 +import '../../voice/wake_word.dart';
 +
 +/// 通话悬浮球的全局入口：挂在 HomeShell，任何时候（通话页开或收）都能处理球点按。
@@ -127091,10 +127095,15 @@ index 00000000..cc64a4b3
 +}
 +
 +class _CallOverlayHostState extends ConsumerState<CallOverlayHost> {
++  StreamSubscription<Map<Object?, Object?>>? _aiSub;
++
 +  @override
 +  void initState() {
 +    super.initState();
 +    const MethodChannel('dsh/call-overlay').setMethodCallHandler(_onCall);
++    // 硬需求：真电话一有动静（来电铃响/拨出/接通），AI 语音通话立刻挂断——
++    // 人要去跟真人说话，AI 不能插嘴（10:1x 用户明确）。
++    _aiSub = AiCallChannel().events.listen(_onAiCallEvent);
 +    // App 起来就把唤醒回应预合成好（一次很小的请求），之后唤醒直接本地播。
 +    WidgetsBinding.instance.addPostFrameCallback((_) {
 +      if (!mounted) return;
@@ -127104,8 +127113,22 @@ index 00000000..cc64a4b3
 +
 +  @override
 +  void dispose() {
++    _aiSub?.cancel();
++    _aiSub = null;
 +    const MethodChannel('dsh/call-overlay').setMethodCallHandler(null);
 +    super.dispose();
++  }
++
++  void _onAiCallEvent(Map<Object?, Object?> event) {
++    final state = AiCallStatus.from(event['state']);
++    final st = state.callState;
++    // 2=RINGING 3=DIALING 4=ACTIVE 8=CONNECTING；6/7=结束态，null=没通话。
++    final realCallGoing = st != null && st != 7 && st != 6;
++    if (!realCallGoing) return;
++    final active = ActiveCall.instance;
++    if (!active.live) return;
++    diagWake('real-call: killing voice call state=' + st.toString());
++    active.call!.hangUp();
 +  }
 +
 +  Future<void> _onCall(MethodCall call) async {
