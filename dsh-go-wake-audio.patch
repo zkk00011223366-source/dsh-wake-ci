@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Mon, 30 Nov 2026 20:03:39 +0800
-Subject: [PATCH] remove auto-unlock UI
+Date: Mon, 30 Nov 2026 20:31:59 +0800
+Subject: [PATCH] port 1.5.0 voice reply handling
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 465 files changed, 36474 insertions(+), 1633 deletions(-)
+ 465 files changed, 36464 insertions(+), 1635 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -120865,7 +120865,7 @@ index a361bf55..a7f48c05 100644
    await audio.end(id);
  }
 diff --git a/app/lib/speech/call/voice_call.dart b/app/lib/speech/call/voice_call.dart
-index d97ef1a0..3798be10 100644
+index d97ef1a0..49849594 100644
 --- a/app/lib/speech/call/voice_call.dart
 +++ b/app/lib/speech/call/voice_call.dart
 @@ -18,9 +18,12 @@
@@ -120997,7 +120997,7 @@ index d97ef1a0..3798be10 100644
      _turn++;
      // Skipped while this was being made out: it still goes, its reply is not read.
      final hushed = mine == _hushed;
-@@ -432,13 +475,87 @@ class VoiceCallController extends ChangeNotifier {
+@@ -432,15 +475,70 @@ class VoiceCallController extends ChangeNotifier {
      }
    }
  
@@ -121040,56 +121040,41 @@ index d97ef1a0..3798be10 100644
 +  }
 +
    void _onReply(CallReply reply) {
--    if (_phase == CallPhase.ended || _replyDone) return;
-+    if (_phase == CallPhase.ended) return;
-+    if (_replyDone) {
-+      // 这一轮被标成"不念"（跳过、插话取消、或上轮已收尾），但文字还在来：
-+      // 以前这里直接 return，结果就是"屏幕上出字、耳机里没声"，连日志都没有。
-+      // 现在改成文字来了就念——宁可多念一句，也不要让机主以为通话坏了。
-+      final text = reply.text.trim();
-+      if (reply.done || text.isEmpty) return;
-+      diagWake('call#$id: reply was hushed, speaking anyway (${reply.text.length} chars)');
-+      _replyDone = false;
-+      _spoken = 0;
-+      _reply = '';
-+    }
-+    if (reply.fresh) {
-+      // 新的一步：**还没开口**的旧内容作废，正在念的这一句说完——
-+      // 以前这里直接 _stopVoice()，每步都掐一次，结果每句只念出半句（用户 17:5x 报的）。
-+      _out?.dropPending();
-+      _spoken = 0;
-+      _reply = '';
-+    }
-     final text = reply.text;
-     if (text.length > _spoken) {
+     if (_phase == CallPhase.ended || _replyDone) return;
+-    final text = reply.text;
+-    if (text.length > _spoken) {
 -      if (_spoken == 0) unawaited(const DiagnosticsChannel().recordVoiceStage('reply_received'));
 -      final out = _out ??= _newVoice();
 -      out.add(text.substring(_spoken));
-+      if (_spoken == 0) {
-+        unawaited(const DiagnosticsChannel().recordVoiceStage('reply_received'));
-+        diagWake('call#$id: reply arrived (${text.length} chars), spoken=$_spoken');
+-      _spoken = text.length;
++    var text = reply.text;
++    // 新的一步/新回复：丢掉没开口的旧队列，下面按前缀判断从头念。
++    if (reply.fresh) {
++      _out?.dropPending();
++      _reply = '';
++    }
++    // 官方 1.5.0 的修法：按前缀判断"是续写还是换了一段"。
++    // 以前只按字数差追加，新回复会被当成旧长段的尾巴，只能等它念完才出声。
++    if (text != _reply) {
++      final extendsReply = text.startsWith(_reply);
++      if (!extendsReply) {
++        _stopVoice();
++        _said = '';
++        _voiced = false;
 +      }
-+      SpeechOut out;
-+      try {
-+        out = _out ??= _newVoice();
-+      } catch (e, st) {
-+        // 收起成球后这一句会抛异常（页面已 dispose，闭包里还有页面级对象）。
-+        // 以前异常被流吞掉，表现就是"只有文字、没有声音"（20:14 日志）。
-+        diagWake('call#$id: voice create failed: $e');
-+        diagWake('call#$id: stack: ${st.toString().split('\n').take(4).join(' | ')}');
-+        return;
++      if (text.isNotEmpty) {
++        if (_reply.isEmpty) unawaited(const DiagnosticsChannel().recordVoiceStage('reply_received'));
++        final out = _out ??= _newVoice();
++        out.add(extendsReply ? text.substring(_reply.length) : text);
++      } else if (_phase == CallPhase.speaking) {
++        _set(CallPhase.thinking);
 +      }
-+      try {
-+        out.add(text.substring(_spoken));
-+        diagWake('call#$id: handed ${text.length - _spoken} chars to ${out.runtimeType}');
-+      } catch (e) {
-+        diagWake('call#$id: TTS add failed: $e');
-+        return;
-+      }
-       _spoken = text.length;
        _reply = text;
++      _spoken = text.length;
        if (_turns.isNotEmpty) _turns.last = CallTurn(_turns.last.you, her: text);
-@@ -496,8 +613,11 @@ class VoiceCallController extends ChangeNotifier {
+       notifyListeners();
+     }
+@@ -496,15 +594,26 @@ class VoiceCallController extends ChangeNotifier {
      unawaited(thinkingCue?.call());
    }
  
@@ -121101,15 +121086,22 @@ index d97ef1a0..3798be10 100644
      final turn = _turn;
      _outSub = out.events.listen((event) {
        if (!identical(_out, out) || _phase == CallPhase.ended) return;
-@@ -505,6 +625,7 @@ class VoiceCallController extends ChangeNotifier {
+       switch (event) {
          case SpeechOutStarted():
++          if (_over) {
++            if (!out.canDuck) {
++              _cutIn();
++              return;
++            }
++            out.duck(true);
++          }
            _voiced = true;
            _cueTimer?.cancel();
 +          diagWake('call#$id: TTS started playing');
            if (_phase == CallPhase.thinking || _phase == CallPhase.listening) _set(CallPhase.speaking);
          case SpeechOutLevel(:final value):
            _voiceLevel = value;
-@@ -517,9 +638,22 @@ class VoiceCallController extends ChangeNotifier {
+@@ -517,9 +626,22 @@ class VoiceCallController extends ChangeNotifier {
              _set(CallPhase.listening);
            }
          case SpeechOutFailed(:final error):
@@ -121132,7 +121124,7 @@ index d97ef1a0..3798be10 100644
            if (_phase == CallPhase.speaking || _phase == CallPhase.thinking) _set(CallPhase.listening);
        }
      });
-@@ -587,6 +721,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -587,6 +709,7 @@ class VoiceCallController extends ChangeNotifier {
        if (ready != null) {
          _initialSpeaker = null;
          _set(CallPhase.listening);
@@ -121140,7 +121132,7 @@ index d97ef1a0..3798be10 100644
          ready.complete();
          return;
        }
-@@ -628,6 +763,8 @@ class VoiceCallController extends ChangeNotifier {
+@@ -628,6 +751,8 @@ class VoiceCallController extends ChangeNotifier {
    }
  
    void _end(CallEnd why) {
@@ -121149,7 +121141,7 @@ index d97ef1a0..3798be10 100644
      if (_phase == CallPhase.ended) return;
      if (audio.requiresSpeakerAck) _speakerRequest++;
      unawaited(const DiagnosticsChannel().recordVoiceStage('call_ended', code: why.index));
-@@ -635,6 +772,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -635,6 +760,7 @@ class VoiceCallController extends ChangeNotifier {
      _overTimer?.cancel();
      _cueTimer?.cancel();
      _stopVoice();
@@ -121157,7 +121149,7 @@ index d97ef1a0..3798be10 100644
      unawaited(audio.stopCall());
      unawaited(_replySub?.cancel());
      unawaited(_audioSub?.cancel());
-@@ -649,6 +787,12 @@ class VoiceCallController extends ChangeNotifier {
+@@ -649,6 +775,12 @@ class VoiceCallController extends ChangeNotifier {
        unawaited(const DiagnosticsChannel().recordVoiceStage('listening'));
      }
      _phase = phase;
