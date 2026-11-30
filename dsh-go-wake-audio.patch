@@ -1,9 +1,9 @@
 From: dsh <dsh@local>
-Date: Mon, 30 Nov 2026 10:15:17 +0800
-Subject: [PATCH] 空空: 真电话优先挂断AI通话+细条隐藏来源日志+细条消失修复+触摸双协议读取+App内手动通话亮细条+viewOpen修复防黑屏+点球弹页重试+通话前台服务顺序+AI键透明入口+开发者模式解码修复+僵尸通话自愈+隐藏通话无页面启动+熄屏亮屏+锁屏细条+规则来电原生细条+隐藏唤醒零拉起+盲放轨迹地基+任务开始链+来电隐藏统一+静默细条+proactive_rules+助手指令+前置
+Date: Mon, 30 Nov 2026 10:47:15 +0800
+Subject: [PATCH] 空空: 自动解锁触摸点键+真电话优先挂断AI通话+细条隐藏来源日志+细条消失修复+触摸双协议读取+App内手动通话亮细条+viewOpen修复防黑屏+点球弹页重试+通话前台服务顺序+AI键透明入口+开发者模式解码修复+僵尸通话自愈+隐藏通话无页面启动+熄屏亮屏+锁屏细条+规则来电原生细条+隐藏唤醒零拉起+盲放轨迹地基+任务开始链+来电隐藏统一+静默细条+proactive_rules+助手指令+前置
 
  tooling/build-wake-apk.sh                          |   68 +
- 463 files changed, 35102 insertions(+), 1635 deletions(-)
+ 463 files changed, 35144 insertions(+), 1635 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -1944,10 +1944,10 @@ index 27a2f854..140734ba 100644
  
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/DeviceUnlock.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/DeviceUnlock.kt
 new file mode 100644
-index 00000000..40f0dcfd
+index 00000000..a1ae8063
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/DeviceUnlock.kt
-@@ -0,0 +1,101 @@
+@@ -0,0 +1,132 @@
 +package io.github.ccch1mneyyy.dsh_app.phone
 +
 +import io.github.ccch1mneyyy.dsh_app.phone.shell.AndroidShellController
@@ -1981,6 +1981,12 @@ index 00000000..40f0dcfd
 +        }
 +        onChanged()
 +    }
++
++    /** 点数字键（App 侧读屏找键，AI 已验证可行）；null = 用 shell 按键注入。 */
++    @Volatile var tapDigit: ((String) -> Boolean)? = null
++
++    /** 点确认/回车（部分锁屏要显式确认）；返回是否点到了。 */
++    @Volatile var tapConfirm: (() -> Boolean)? = null
 +
 +    fun status(): Map<String, Any?> = shell.unlock(mapOf("op" to "unlockStatus"))
 +
@@ -2017,21 +2023,46 @@ index 00000000..40f0dcfd
 +        if (state["deviceLocked"] == true) {
 +            val bytes = credential
 +            if (bytes != null && enabled) {
-+                val enterRes = shell.unlock(mapOf("op" to "unlockEnter", "kind" to kind, "credential" to bytes))
-+                if (enterRes["ok"] != true) {
-+                    return mapOf("ok" to false, "unlocked" to false,
-+                        "reason" to "enterFailed:${enterRes["reason"]}",
-+                        "dismissOk" to dismissRes["ok"], "revealOk" to revealRes["ok"])
++                // 荣耀锁屏拦截按键注入：先用 App 侧读屏逐键点击（AI 已实测可行），
++                // 点不到（读屏看不到锁屏节点等）再回落按键注入。
++                var entered = false
++                val tapper = tapDigit
++                if (tapper != null) {
++                    val digits = String(bytes)
++                    entered = digits.all { d -> runCatching { tapper(d.toString()) }.getOrDefault(false) }
++                    if (entered) {
++                        tapConfirm?.invoke()
++                        Thread.sleep(400)
++                    }
 +                }
-+                shell.unlock(mapOf("op" to "unlockConfirm"))
++                if (!entered) {
++                    val enterRes = shell.unlock(mapOf("op" to "unlockEnter", "kind" to kind, "credential" to bytes))
++                    if (enterRes["ok"] != true) {
++                        return mapOf("ok" to false, "unlocked" to false,
++                            "reason" to "enterFailed:${enterRes["reason"]}",
++                            "dismissOk" to dismissRes["ok"], "revealOk" to revealRes["ok"])
++                    }
++                    shell.unlock(mapOf("op" to "unlockConfirm"))
++                }
 +                state = status()
-+                // 第一次没解开：常见是键盘还没获得焦点，数字键落空。再上滑一次、等键盘
-+                // 完全弹出后再输一遍（凭据只在进程内，不进命令行/日志）。
++                // 第一次没解开：常见是键盘还没弹出、数字键落空。再上滑一次等键盘
++                // 完全弹出后重试一遍（凭据只在进程内，不进命令行/日志）。
 +                if (state["keyguardLocked"] == true) {
 +                    shell.unlock(mapOf("op" to "unlockReveal"))
 +                    Thread.sleep(250)
-+                    shell.unlock(mapOf("op" to "unlockEnter", "kind" to kind, "credential" to bytes))
-+                    shell.unlock(mapOf("op" to "unlockConfirm"))
++                    var retried = false
++                    if (tapper != null) {
++                        val digits = String(bytes)
++                        retried = digits.all { d -> runCatching { tapper(d.toString()) }.getOrDefault(false) }
++                        if (retried) {
++                            tapConfirm?.invoke()
++                            Thread.sleep(400)
++                        }
++                    }
++                    if (!retried) {
++                        shell.unlock(mapOf("op" to "unlockEnter", "kind" to kind, "credential" to bytes))
++                        shell.unlock(mapOf("op" to "unlockConfirm"))
++                    }
 +                    state = status()
 +                }
 +            } else {
@@ -2757,7 +2788,7 @@ index 612f94d1..bb4c6402 100644
  }
  
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
-index 2fc7cd59..eb8defbc 100644
+index 2fc7cd59..85ac7d25 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
 @@ -52,6 +52,8 @@ import java.util.concurrent.TimeUnit
@@ -2935,7 +2966,7 @@ index 2fc7cd59..eb8defbc 100644
              "a11yKeeper" to keeperStatus(),
              "task" to tasks.snapshot().toMap(),
              "taskInterruption" to taskJournal.status(),
-@@ -943,16 +977,567 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -943,16 +977,578 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
      override fun shownControls(): TaskControls? =
          displaySelection.controls { task, owner, reason -> stopOwner(task, owner, reason) }
  
@@ -2960,6 +2991,17 @@ index 2fc7cd59..eb8defbc 100644
 +        if (!lockScreenOpsOn()) {
 +            log.add("自动解锁", null, "锁屏操作已关闭", "跳过点亮与解锁")
 +            return
++        }
++        // 自动解锁的触摸点键：读屏找数字键逐个点（AI 实测可行），点不到回落按键注入。
++        deviceUnlock.tapDigit = { d ->
++            val driver = PhoneRegistry.mainDriver
++            driver != null && runCatching { driver.tapByLabel(d) }.getOrDefault(false)
++        }
++        deviceUnlock.tapConfirm = {
++            val driver = PhoneRegistry.mainDriver
++            if (driver == null) false
++            else listOf("确认", "确定", "回车", "完成", "OK", "enter", "Enter")
++                .any { runCatching { driver.tapByLabel(it) }.getOrDefault(false) }
 +        }
 +        // 完整链：查电源 → 唤醒 → 等一秒（荣耀熄屏冻结虚拟屏，显示通道要时间解冻）→
 +        // 按目标屏查通道（主屏=无障碍连接，虚拟屏=会话存活）→ 自动解锁。
@@ -3505,7 +3547,7 @@ index 2fc7cd59..eb8defbc 100644
      override fun isLocked(): Boolean {
          val km = app.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
          val power = app.getSystemService(Context.POWER_SERVICE) as PowerManager
-@@ -990,7 +1575,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -990,7 +1586,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
          if (screen != PhoneScreen.BACKGROUND) return null
          background.endTask(owner.taskId)
          // l10n:keep agent stop reason
@@ -3514,7 +3556,7 @@ index 2fc7cd59..eb8defbc 100644
      }
  
      override fun a11yState(): A11yState = when {
-@@ -999,18 +1584,121 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -999,18 +1595,121 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
          else -> A11yState.DISABLED
      }
  
