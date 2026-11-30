@@ -1,9 +1,9 @@
 From: dsh <dsh@local>
-Date: Mon, 30 Nov 2026 07:50:59 +0800
-Subject: [PATCH] 空空: 隐藏通话无页面启动(桌面唤醒立刻说话)+熄屏亮屏+锁屏细条+规则来电原生细条+AI键隐藏纯细条+隐藏唤醒零拉起+开发者模式修复+触摸扫描修复+盲放轨迹地基+任务开始链+来电隐藏统一+静默细条+proactive_rules+助手指令+前置
+Date: Mon, 30 Nov 2026 08:37:27 +0800
+Subject: [PATCH] 空空: 开发者模式解码修复+保存打点+僵尸通话自愈+隐藏通话无页面启动+熄屏亮屏+锁屏细条+规则来电原生细条+AI键隐藏纯细条+隐藏唤醒零拉起+触摸扫描修复+盲放轨迹地基+任务开始链+来电隐藏统一+静默细条+proactive_rules+助手指令+前置
 
  tooling/build-wake-apk.sh                          |   68 +
- 462 files changed, 34912 insertions(+), 1635 deletions(-)
+ 462 files changed, 34933 insertions(+), 1635 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -5084,7 +5084,7 @@ index 6c701851..693480e4 100644
          private val WRITES = setOf(FOCUS_TEXT, PhoneToolCatalog.TAP, PhoneToolCatalog.TYPE, PhoneToolCatalog.TAP_XY, PhoneToolCatalog.OPEN)
          /** An uncertain effect call tightens draft eligibility; it does not prove input was dispatched. */
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
-index 4a76535f..e1bc67fc 100644
+index 4a76535f..e30d3c35 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 @@ -2,7 +2,17 @@ package io.github.ccch1mneyyy.dsh_app.phone
@@ -5821,7 +5821,7 @@ index 4a76535f..e1bc67fc 100644
              "acknowledgeTaskInterruption" -> async(result) {
                  (call.argument<Any?>("batchToken") as? String)?.let(control::acknowledgeTaskInterruption) == true
              }
-@@ -237,9 +883,107 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -237,9 +883,112 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  if (enabled == null) result.success(false)
                  else async(result, shortControl = true) { control.setSkillSavePrompt(enabled) }
              }
@@ -5884,13 +5884,18 @@ index 4a76535f..e1bc67fc 100644
 +                WakeTrace.log("dev-config: get failed err=" + e.javaClass.simpleName + ":" + e.message)
 +                result.success(emptyList<Map<String, Any?>>())
 +            }
-+            "appConfigSet" -> {
++            "appConfigSet" -> runCatching {
 +                val args = call.arguments as? Map<*, *>
 +                val key = args?.get("key") as? String
 +                val value = args?.get("value") as? String
 +                val root = RuntimeController.get(appContext).settingsRoot()
-+                if (key == null || value == null || root == null) result.success(false)
-+                else result.success(AppConfig.write(root, mapOf(key to value)))
++                val ok = if (key == null || value == null || root == null) false
++                         else AppConfig.write(root, mapOf(key to value))
++                WakeTrace.log("dev-config: set key=" + key + " value=" + value + " ok=" + ok + " root=" + (root != null))
++                result.success(ok)
++            }.getOrElse { e ->
++                WakeTrace.log("dev-config: set failed err=" + e.javaClass.simpleName + ":" + e.message)
++                result.success(false)
 +            }
 +            "appConfigReset" -> {
 +                val root = RuntimeController.get(appContext).settingsRoot()
@@ -5929,7 +5934,7 @@ index 4a76535f..e1bc67fc 100644
              "discardSkillReplay" -> {
                  val args = call.arguments as? Map<*, *>
                  val id = args?.get("invocation") as? String
-@@ -249,6 +993,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -249,6 +998,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  result.success(if (removed) mapOf("kind" to "discarded") else replayRejected("stale"))
              }
              "setBackgroundPreview" -> result.success(control.preview.setEnabled(call.argument<Boolean>("enabled") == true))
@@ -6033,7 +6038,7 @@ index 4a76535f..e1bc67fc 100644
              "setBackgroundKeep" -> {
                  val selected = call.argument<String>("mode").orEmpty()
                  val enabled = call.argument<Boolean>("enabled") == true
-@@ -388,6 +1229,165 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -388,6 +1234,165 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          control.skillDrafts.clientCurrent(value.client) && control.skillDrafts.currentEpoch() == value.epoch &&
          value.origin.runtime.phoneSkillOriginCurrent(value.origin)
  
@@ -118294,7 +118299,7 @@ index 00000000..403e6231
 +  }
 +}
 diff --git a/app/lib/phone/phone_channel.dart b/app/lib/phone/phone_channel.dart
-index 61789e5d..269e4901 100644
+index 61789e5d..c5dc7cdf 100644
 --- a/app/lib/phone/phone_channel.dart
 +++ b/app/lib/phone/phone_channel.dart
 @@ -8,6 +8,8 @@ import 'dart:async';
@@ -118580,9 +118585,9 @@ index 61789e5d..269e4901 100644
 +  }
 +
 +  /// 开发者配置：全部条目（key/value/default/desc）。
-+  Future<List<Map<String, Object?>>> appConfigGet() async =>
-+      (await _methods.invokeListMethod<Map<String, Object?>>('appConfigGet') ?? const [])
-+          .map((m) => Map<String, Object?>.from(m)).toList();
++  /// 注意：不能走 invokeListMethod 的惰性 cast——平台回来的 Map 是 Map<Object?,Object?>，
++  /// 迭代时 cast 会抛错，页面就显示「没保存成功」（08:11 实测）。
++  Future<List<Map<String, Object?>>> appConfigGet() => _maps('appConfigGet');
 +
 +  Future<bool> appConfigSet(String key, String value) async =>
 +      await _methods.invokeMethod<bool>('appConfigSet', {'key': key, 'value': value}) ?? false;
@@ -127246,7 +127251,7 @@ index 172e773b..0a3c1546 100644
          // The microphone opens only for an app on screen; the shortcut's
          // intent can arrive a beat before Flutter hears it is resumed.
 diff --git a/app/lib/ui/speech/voice_call_page.dart b/app/lib/ui/speech/voice_call_page.dart
-index 2f99689f..ea050222 100644
+index 2f99689f..a0b00f77 100644
 --- a/app/lib/ui/speech/voice_call_page.dart
 +++ b/app/lib/ui/speech/voice_call_page.dart
 @@ -13,10 +13,13 @@ import 'dart:math' as math;
@@ -127288,7 +127293,7 @@ index 2f99689f..ea050222 100644
  
  /// Opens a call with the main chat's conversation. [session] gives its id,
  /// creating it for a new chat; [title] heads the page.
-@@ -59,16 +67,153 @@ Future<void> openChatCall(
+@@ -59,16 +67,169 @@ Future<void> openChatCall(
    BuildContext context, {
    required String title,
    required Future<String?> Function() session,
@@ -127302,9 +127307,18 @@ index 2f99689f..ea050222 100644
 +  // 重复进入守卫（用户选 A）：已经有活通话，就把它的页面弹回来，不开第二个。
 +  final active = ActiveCall.instance;
 +  if (active.live) {
-+    // 页面已开：什么都不做；收着：弹回来。
-+    if (!active.viewOpen) active.toggleView();
-+    return;
++    // 僵尸通话：卡在 starting 超过 25 秒（上次失败留下的）会挡掉新的唤醒——直接结束重开。
++    final since = active.startedAt;
++    final stuck = active.call!.phase == CallPhase.starting &&
++        since != null && DateTime.now().difference(since).inSeconds > 25;
++    if (stuck) {
++      diagWake('openChatCall: stale call ended (stuck starting)');
++      active.call!.hangUp();
++    } else {
++      // 页面已开：什么都不做；收着：弹回来。
++      if (!active.viewOpen) active.toggleView();
++      return;
++    }
 +  }
 +  final conversation = ChatCallConversation(container, session);
 +  // 点悬浮球"弹回"的入口：复用同一个 conversation，回到同一通电话。
@@ -127400,7 +127414,14 @@ index 2f99689f..ea050222 100644
 +  wakeCallActive = () => call.phase != CallPhase.ended;
 +  // 通话 keepAlive：收起/后台也不被系统收走麦克风与音频会话。
 +  unawaited(const MethodChannel('dsh/call-overlay').invokeMethod<void>('keepAlive', {'active': true}));
-+  await call.start();
++  try {
++    await call.start();
++  } on Object catch (e) {
++    diagWake('headless: start failed ' + e.toString());
++    call.hangUp();
++    return;
++  }
++  diagWake('headless: started phase=' + call.phase.name);
 +  final first = firstWords?.trim() ?? '';
 +  if (first.isNotEmpty) {
 +    if (first == wakeGreetingInstruction) {
@@ -127446,7 +127467,7 @@ index 2f99689f..ea050222 100644
        transitionsBuilder: (_, animation, _, child) {
          final curve = CurvedAnimation(parent: animation, curve: AppMotion.enter, reverseCurve: AppMotion.exit);
          // Opening: the page rises out of the dark.
-@@ -79,16 +224,25 @@ Future<void> openChatCall(
+@@ -79,16 +240,25 @@ Future<void> openChatCall(
        },
      ),
    );
@@ -127475,7 +127496,7 @@ index 2f99689f..ea050222 100644
    @override
    ConsumerState<VoiceCallPage> createState() => _VoiceCallPageState();
  }
-@@ -118,35 +272,70 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -118,35 +288,70 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
    /// and the page comes in without its staggered rise.
    bool _still = false;
  
@@ -127559,7 +127580,7 @@ index 2f99689f..ea050222 100644
        ),
        // The saved ones, not the defaults shown while they load (a first call after launch).
        choices: () async {
-@@ -165,6 +354,9 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -165,6 +370,9 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
          if ((await callSettings.ready()).cue && _call.cueStill) await playThinkingCue(audio);
        },
      )..addListener(_changed);
@@ -127569,7 +127590,7 @@ index 2f99689f..ea050222 100644
      // Changed in 通话设置 (or anywhere) during the call: from the next sentence on.
      ref.listenManual(speechVoiceSettingsProvider, (_, _) => unawaited(_settleVoice()));
      ref.listenManual(voiceSettingsProvider, (_, _) => unawaited(_call.refreshRecognizer()));
-@@ -172,7 +364,49 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -172,7 +380,49 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
      ref.listenManual(callSettingsProvider.select((s) => s.pause), (_, pause) => _call.setPause(pause));
      HapticFeedback.mediumImpact();
      _enter.forward();
@@ -127619,7 +127640,7 @@ index 2f99689f..ea050222 100644
    }
  
    /// Live captions, once the call listens, when the streaming model is on the phone.
-@@ -209,25 +443,59 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -209,25 +459,59 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
  
    int _settling = 0;
  
@@ -127691,7 +127712,7 @@ index 2f99689f..ea050222 100644
      } on Object {
        // Without live captions the call goes on as before.
        _live = null;
-@@ -265,6 +533,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -265,6 +549,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
      switch (phase) {
        case CallPhase.listening when _since == null:
          _since = DateTime.now();
@@ -127699,7 +127720,7 @@ index 2f99689f..ea050222 100644
          HapticFeedback.lightImpact();
          // Anonymous usage statistics: a call got through (the microphone is on).
          ref.read(usageStatsProvider.notifier).count(UsageCount.call);
-@@ -313,22 +582,108 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -313,22 +598,108 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
  
    @override
    void didChangeAppLifecycleState(AppLifecycleState state) {
@@ -127813,7 +127834,7 @@ index 2f99689f..ea050222 100644
    void _hangUp() {
      HapticFeedback.heavyImpact();
      _call.hangUp();
-@@ -459,6 +814,8 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -459,6 +830,8 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
  
    @override
    Widget build(BuildContext context) {
@@ -127822,7 +127843,7 @@ index 2f99689f..ea050222 100644
      final l10n = context.l10n;
      final theme = Theme.of(context);
      _still = AppMotion.reduced(context);
-@@ -645,6 +1002,17 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -645,6 +1018,17 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
                          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                          crossAxisAlignment: CrossAxisAlignment.end,
                          children: [
@@ -127840,7 +127861,7 @@ index 2f99689f..ea050222 100644
                            _rise(
                              0.4,
                              CallKey(
-@@ -658,7 +1026,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -658,7 +1042,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
                              distance: 28,
                            ),
                            _rise(
