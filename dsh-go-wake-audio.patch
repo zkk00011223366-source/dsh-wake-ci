@@ -1,9 +1,9 @@
 From: dsh <dsh@local>
-Date: Mon, 30 Nov 2026 09:21:22 +0800
-Subject: [PATCH] 空空: App内手动通话亮细条+viewOpen修复防黑屏+点球弹页重试+通话前台服务顺序+AI键透明入口+开发者模式解码修复+僵尸通话自愈+隐藏通话无页面启动+熄屏亮屏+锁屏细条+规则来电原生细条+隐藏唤醒零拉起+触摸扫描修复+盲放轨迹地基+任务开始链+来电隐藏统一+静默细条+proactive_rules+助手指令+前置
+Date: Mon, 30 Nov 2026 09:59:23 +0800
+Subject: [PATCH] 空空: 触摸双协议读取+首个事件诊断+App内手动通话亮细条+viewOpen修复防黑屏+点球弹页重试+通话前台服务顺序+AI键透明入口+开发者模式解码修复+僵尸通话自愈+隐藏通话无页面启动+熄屏亮屏+锁屏细条+规则来电原生细条+隐藏唤醒零拉起+盲放轨迹地基+任务开始链+来电隐藏统一+静默细条+proactive_rules+助手指令+前置
 
  tooling/build-wake-apk.sh                          |   68 +
- 463 files changed, 35026 insertions(+), 1635 deletions(-)
+ 463 files changed, 35066 insertions(+), 1635 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -13610,10 +13610,10 @@ index 12c0a259..0b2dec50 100644
          command.isBlank() -> "invalidCommand"
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/shell/ShellTouch.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/shell/ShellTouch.kt
 new file mode 100644
-index 00000000..c2782112
+index 00000000..67043017
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/shell/ShellTouch.kt
-@@ -0,0 +1,145 @@
+@@ -0,0 +1,181 @@
 +package io.github.ccch1mneyyy.dsh_app.phone.shell
 +
 +import android.content.Context
@@ -13634,10 +13634,18 @@ index 00000000..c2782112
 +    private val queue = ConcurrentLinkedQueue<String>()
 +    private val running = AtomicBoolean(false)
 +    private var thread: Thread? = null
-+    private var maxX = 10047
-+    private var maxY = 22463
++    private var stream: FileInputStream? = null
++
++    // 两套协议的上限都存（荣耀 wrapper 单点走 ABS_X/Y，多点走 MT_POSITION_X/Y）。
++    private var maxXLegacy = 1255
++    private var maxYLegacy = 2807
++    private var maxXMt = 10047
++    private var maxYMt = 22463
 +    private var screenW = 0
 +    private var screenH = 0
++    private var legacy = false
++    private var firstLogged = false
++    private var evCount = 0L
 +
 +    fun start(): Map<String, Any?> {
 +        if (running.get()) return mapOf("ok" to true)
@@ -13654,7 +13662,6 @@ index 00000000..c2782112
 +            screenH = metrics.heightPixels
 +        }
 +        if (screenW <= 0 || screenH <= 0) {
-+            running.set(false)
 +            return mapOf("ok" to false, "reason" to "noDisplayMetrics")
 +        }
 +        running.set(true)
@@ -13674,13 +13681,15 @@ index 00000000..c2782112
 +
 +    fun stop(): Map<String, Any?> {
 +        running.set(false)
++        runCatching { stream?.close() }
++        stream = null
 +        thread?.join(300)
 +        thread = null
 +        return mapOf("ok" to true)
 +    }
 +
-+    /** /proc/bus/input/devices 对 uid 2000 不可读；改跑 getevent -pl 全量枚举：
-+     *  设备块里带 ABS_MT_POSITION_X 的才是触摸屏，顺带拿到 X/Y 最大值。 */
++    /** /proc/bus/input/devices 对 uid 2000 不可读；改跑 getevent -pl 全量枚举。
++     *  带 ABS_MT_POSITION_X/Y 的块才是触摸屏；顺带把两套坐标上限都读回来。 */
 +    private fun findTouchDevice(): String? {
 +        val out = runCatching {
 +            val p = ProcessBuilder("getevent", "-pl").redirectErrorStream(true).start()
@@ -13694,24 +13703,28 @@ index 00000000..c2782112
 +            val ev = Regex("""/dev/input/event\d+""").find(block)?.value ?: continue
 +            val hasMtX = block.contains("ABS_MT_POSITION_X")
 +            val hasMtY = block.contains("ABS_MT_POSITION_Y")
-+            if (!hasMtX || !hasMtY) continue
-+            // 只认名字像触摸屏的（input_mt_wrapper / touch / panel），避免虚拟设备。
-+            val name = Regex("""name:\s*"([^"]+)""").find(block)?.groupValues?.get(1).orEmpty()
++            val hasLegX = block.contains("ABS_X")
++            val hasLegY = block.contains("ABS_Y")
++            if (!hasMtX && !hasLegX) continue
 +            val xm = Regex("""ABS_MT_POSITION_X\s*:.*?max\s+(\d+)""", RegexOption.DOT_MATCHES_ALL).find(block)
 +            val ym = Regex("""ABS_MT_POSITION_Y\s*:.*?max\s+(\d+)""", RegexOption.DOT_MATCHES_ALL).find(block)
-+            xm?.let { maxX = it.groupValues[1].toIntOrNull() ?: maxX }
-+            ym?.let { maxY = it.groupValues[1].toIntOrNull() ?: maxY }
-+            if (name.contains("touch", true) || name.contains("mt", true) || name.contains("panel", true)) {
++            val xl = Regex("""ABS_X\s*:.*?max\s+(\d+)""", RegexOption.DOT_MATCHES_ALL).find(block)
++            val yl = Regex("""ABS_Y\s*:.*?max\s+(\d+)""", RegexOption.DOT_MATCHES_ALL).find(block)
++            xm?.let { maxXMt = it.groupValues[1].toIntOrNull() ?: maxXMt }
++            ym?.let { maxYMt = it.groupValues[1].toIntOrNull() ?: maxYMt }
++            xl?.let { maxXLegacy = it.groupValues[1].toIntOrNull() ?: maxXLegacy }
++            yl?.let { maxYLegacy = it.groupValues[1].toIntOrNull() ?: maxYLegacy }
++            if (hasMtX || hasLegX) {
 +                chosen = ev
 +                break
 +            }
-+            if (chosen == null) chosen = ev
 +        }
 +        return chosen
 +    }
 +
 +    private fun readLoop(dev: String) {
-+        val stream = runCatching { FileInputStream(dev) }.getOrNull() ?: return
++        val s = runCatching { FileInputStream(dev) }.getOrNull() ?: return
++        stream = s
 +        val buf = ByteArray(24)
 +        var active = false
 +        var startAt = 0L
@@ -13719,45 +13732,68 @@ index 00000000..c2782112
 +        var sy = 0
 +        var lx = 0
 +        var ly = 0
++        fun gestureEnd() {
++            if (!active) return
++            active = false
++            val now = System.currentTimeMillis()
++            val dur = now - startAt
++            val dist = kotlin.math.abs(lx - sx) + kotlin.math.abs(ly - sy)
++            when {
++                dist <= 24 && dur >= 600 -> queue.add("L $lx $ly")
++                dist <= 24 -> queue.add("T $lx $ly")
++                else -> queue.add("S $sx $sy $lx $ly $dur")
++            }
++        }
 +        try {
 +            while (running.get()) {
-+                val n = stream.read(buf)
-+                if (n < 24) continue
++                // 半包读取也要攒满 24 字节再解析。
++                var off = 0
++                while (off < 24) {
++                    val n = s.read(buf, off, 24 - off)
++                    if (n < 0) return
++                    off += n
++                }
 +                val bb = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN)
 +                bb.getLong() // tv_sec
 +                bb.getLong() // tv_usec
 +                val type = bb.short.toInt() and 0xFFFF
 +                val code = bb.short.toInt() and 0xFFFF
 +                val value = bb.int
-+                if (type != 3 && type != 1) continue // EV_ABS / EV_KEY
-+                when {
-+                    code == 0x35 -> lx = scaleX(value) // ABS_MT_POSITION_X
-+                    code == 0x36 -> ly = scaleY(value) // ABS_MT_POSITION_Y
-+                    code == 0x39 && value >= 0 -> { // ABS_MT_TRACKING_ID: 新手指按下
-+                        active = true; startAt = System.currentTimeMillis(); sx = lx; sy = ly
++                evCount++
++                if (!firstLogged && evCount == 1L) {
++                    queue.add("D type=$type code=$code value=$value dev=$dev")
++                    firstLogged = true
++                }
++                if (type == 3) { // EV_ABS
++                    when (code) {
++                        0x35 -> lx = scaleXMt(value)
++                        0x36 -> ly = scaleYMt(value)
++                        0x00 -> { lx = scaleXLegacy(value); legacy = true }
++                        0x01 -> { ly = scaleYLegacy(value); legacy = true }
++                        0x39 -> if (value >= 0) {
++                            active = true; startAt = System.currentTimeMillis(); sx = lx; sy = ly
++                        } else gestureEnd()
 +                    }
-+                    code == 0x39 -> { // tracking_id = -1: 手指抬起
-+                        if (!active) continue
-+                        active = false
-+                        val now = System.currentTimeMillis()
-+                        val dur = now - startAt
-+                        val dist = kotlin.math.abs(lx - sx) + kotlin.math.abs(ly - sy)
-+                        when {
-+                            dist <= 24 && dur >= 600 -> queue.add("L $lx $ly")
-+                            dist <= 24 -> queue.add("T $lx $ly")
-+                            else -> queue.add("S $sx $sy $lx $ly $dur")
++                } else if (type == 1) { // EV_KEY
++                    if (code == 0x14a) { // BTN_TOUCH
++                        if (value == 1) {
++                            active = true; startAt = System.currentTimeMillis(); sx = lx; sy = ly
++                        } else if (value == 0) {
++                            gestureEnd()
 +                        }
 +                    }
 +                }
 +            }
 +        } catch (_: Throwable) {
 +        } finally {
-+            runCatching { stream.close() }
++            runCatching { s.close() }
 +        }
 +    }
 +
-+    private fun scaleX(raw: Int): Int = if (screenW > 0 && maxX > 0) raw * screenW / maxX else raw
-+    private fun scaleY(raw: Int): Int = if (screenH > 0 && maxY > 0) raw * screenH / maxY else raw
++    private fun scaleXMt(raw: Int): Int = if (screenW > 0 && maxXMt > 0) raw * screenW / maxXMt else raw
++    private fun scaleYMt(raw: Int): Int = if (screenH > 0 && maxYMt > 0) raw * screenH / maxYMt else raw
++    private fun scaleXLegacy(raw: Int): Int = if (screenW > 0 && maxXLegacy > 0) raw * screenW / maxXLegacy else raw
++    private fun scaleYLegacy(raw: Int): Int = if (screenH > 0 && maxYLegacy > 0) raw * screenH / maxYLegacy else raw
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/shell/ShellUnlockInput.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/shell/ShellUnlockInput.kt
 new file mode 100644
@@ -14913,10 +14949,10 @@ index 00000000..7a3383f5
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/teach/TeachRuntime.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/teach/TeachRuntime.kt
 new file mode 100644
-index 00000000..ac80898e
+index 00000000..fe6d94c4
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/teach/TeachRuntime.kt
-@@ -0,0 +1,367 @@
+@@ -0,0 +1,371 @@
 +package io.github.ccch1mneyyy.dsh_app.phone.teach
 +
 +import android.content.Context
@@ -15160,6 +15196,10 @@ index 00000000..ac80898e
 +        if (f.size < 2) return
 +        val atMs = System.currentTimeMillis()
 +        when (f[0]) {
++            "D" -> { // 触摸协议诊断：第一个原始事件直接落日志，看用的是哪套协议。
++                WakeTrace.log("touch: first-event " + line.trim())
++                return
++            }
 +            "T" -> { val x = f.getOrNull(1)?.toIntOrNull() ?: return; val y = f.getOrNull(2)?.toIntOrNull() ?: return
 +                offerRaw(TeachKind.Click, x, y, null, null, null, atMs) }
 +            "L" -> { val x = f.getOrNull(1)?.toIntOrNull() ?: return; val y = f.getOrNull(2)?.toIntOrNull() ?: return
