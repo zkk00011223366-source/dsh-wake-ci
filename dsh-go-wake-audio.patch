@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Mon, 30 Nov 2026 22:10:55 +0800
-Subject: [PATCH] swap key sticky task id
+Date: Mon, 30 Nov 2026 22:13:58 +0800
+Subject: [PATCH] swap key sticky + proactive call fix
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 469 files changed, 36776 insertions(+), 1659 deletions(-)
+ 469 files changed, 36805 insertions(+), 1659 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -1243,10 +1243,10 @@ index 00000000..f85ed1c6
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt
 new file mode 100644
-index 00000000..99c65d08
+index 00000000..a6bcb3ab
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt
-@@ -0,0 +1,407 @@
+@@ -0,0 +1,433 @@
 +package io.github.ccch1mneyyy.dsh_app.companion
 +
 +
@@ -1563,7 +1563,33 @@ index 00000000..99c65d08
 +                        .setContentIntent(pending)
 +                        .setAutoCancel(true)
 +                        .build())
-+                callEvents?.success(mapOf("text" to rule.text, "silence" to silenceSeconds()))
++                // Dart 事件有人接 → 由它后台起通话；没人接（引擎没活着）→
++                // 退回全屏意图通知，至少能把通话页唤起来，而不是只留一条普通通知。
++                val sink = callEvents
++                if (sink != null) {
++                    sink.success(mapOf("text" to rule.text, "silence" to silenceSeconds()))
++                } else {
++                    runCatching {
++                        val full = Intent(context, MainActivity::class.java)
++                            .setAction("io.github.ccch1mneyyy.kongkong.action.VOICE_CALL")
++                            .putExtra(io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_TEXT, rule.text)
++                            .putExtra(io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_SILENCE, silenceSeconds().toInt())
++                            .putExtra(io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_FROM_RULE, true)
++                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
++                        val p2 = PendingIntent.getActivity(
++                            context, Random.nextInt(2000, 3000), full,
++                            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
++                        )
++                        nm.notify(NOTIFY_ID + Random.nextInt(40, 60),
++                            Notification.Builder(context, CHANNEL)
++                                .setSmallIcon(android.R.drawable.ic_dialog_email)
++                                .setContentTitle("空空来电")
++                                .setContentText(rule.text)
++                                .setFullScreenIntent(p2, true)
++                                .setAutoCancel(true)
++                                .build())
++                    }
++                }
 +                // 原生即时细条（不等 Dart 800ms；后台也一样出来）。
 +                runCatching {
 +                    io.github.ccch1mneyyy.dsh_app.call.CallOverlay.show(context, 0, startCollapsed = true)
@@ -2799,7 +2825,7 @@ index 612f94d1..636c22e4 100644
  }
  
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
-index 2fc7cd59..0e9a07b0 100644
+index 2fc7cd59..dc87c0ad 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
 @@ -52,6 +52,8 @@ import java.util.concurrent.TimeUnit
@@ -3028,7 +3054,7 @@ index 2fc7cd59..0e9a07b0 100644
              "a11yKeeper" to keeperStatus(),
              "task" to tasks.snapshot().toMap(),
              "taskInterruption" to taskJournal.status(),
-@@ -943,16 +1017,648 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -943,16 +1017,651 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
      override fun shownControls(): TaskControls? =
          displaySelection.controls { task, owner, reason -> stopOwner(task, owner, reason) }
  
@@ -3645,15 +3671,18 @@ index 2fc7cd59..0e9a07b0 100644
 +        val since = System.currentTimeMillis()
 +        PhoneRegistry.voiceCallStartedAt = 0L
 +        val triggered = runCatching {
-+            if (care != null && PhoneRegistry.proactiveCallHidden(app)) {
-+                care.voiceCallText(text)
-+            } else {
-+                val intent = android.content.Intent(app, io.github.ccch1mneyyy.dsh_app.MainActivity::class.java)
-+                    .setAction("io.github.ccch1mneyyy.kongkong.action.VOICE_CALL")
-+                    .putExtra(io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_TEXT, text)
-+                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-+                app.startActivity(intent)
-+                true
++            // 一律走"后台通话"，不用 startActivity：App 在后台时拉起界面会被系统静默拦掉，
++            // 那条路看起来成功，实际什么都没发生。
++            when {
++                care != null -> care.voiceCallText(text)
++                else -> {
++                    val intent = android.content.Intent(app, io.github.ccch1mneyyy.dsh_app.MainActivity::class.java)
++                        .setAction("io.github.ccch1mneyyy.kongkong.action.VOICE_CALL")
++                        .putExtra(io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_TEXT, text)
++                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
++                    app.startActivity(intent)
++                    true
++                }
 +            }
 +        }.getOrDefault(false)
 +        if (!triggered) {
@@ -3679,7 +3708,7 @@ index 2fc7cd59..0e9a07b0 100644
      override fun isLocked(): Boolean {
          val km = app.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
          val power = app.getSystemService(Context.POWER_SERVICE) as PowerManager
-@@ -990,7 +1696,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -990,7 +1699,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
          if (screen != PhoneScreen.BACKGROUND) return null
          background.endTask(owner.taskId)
          // l10n:keep agent stop reason
@@ -3688,7 +3717,7 @@ index 2fc7cd59..0e9a07b0 100644
      }
  
      override fun a11yState(): A11yState = when {
-@@ -999,18 +1705,121 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -999,18 +1708,121 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
          else -> A11yState.DISABLED
      }
  
@@ -3744,13 +3773,13 @@ index 2fc7cd59..0e9a07b0 100644
          // l10n:keep agent stop reason
 -        return "不打扰模式（后台屏）用不了$reason。只能在主屏操作；要用后台屏请用户到 设置 → 手机操控 → 不打扰模式 开通。"
 +        return "虚拟屏用不了$reason。这轮请在主屏操作（background:false），或请用户到 设置 → 手机操控 → 不打扰模式 授权 Shizuku / ADB 后再用虚拟屏。"
-     }
- 
++    }
++
 +    /** 【4ou】通用自愈：open 失败后的全量重置（新身份+清账+断旧通道）。 */
 +    override fun resetVscreenForReopen() {
 +        runCatching { background.resetForReopen() }
-+    }
-+
+     }
+ 
 +    /** 【4oy】上一任务"停止"的中断收尾是否还在进行：进行中新任务 open 应等它走完，不硬拒。 */
 +    override fun vscreenInterruptInProgress(): Boolean = background.interruptInProgress()
 +
