@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Mon, 30 Nov 2026 15:35:03 +0800
-Subject: [PATCH] 空空: 快速触摸解锁+删自动解锁+开关门控+读密码指引+打电话只走工具
+Date: Mon, 30 Nov 2026 16:36:32 +0800
+Subject: [PATCH] vscreen swap key fix
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 463 files changed, 35749 insertions(+), 1637 deletions(-)
+ 463 files changed, 35780 insertions(+), 1637 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -8459,7 +8459,7 @@ index 36962ffa..c97f6727 100644
      fun show(context: Context) {
          val manager = context.getSystemService(NotificationManager::class.java)
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/BackgroundControl.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/BackgroundControl.kt
-index 79cae468..e97352c6 100644
+index 79cae468..2dc3a89f 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/BackgroundControl.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/background/BackgroundControl.kt
 @@ -13,6 +13,8 @@ import android.net.Network
@@ -8502,7 +8502,7 @@ index 79cae468..e97352c6 100644
      private val parallelPrefs = app.getSharedPreferences("phone-background-parallelism", Context.MODE_PRIVATE)
      @Volatile private var parallelLimit = parallelPrefs.getInt("limit", 1)
      @Volatile private var selectionChange: Any? = null
-@@ -149,6 +170,128 @@ class BackgroundControl private constructor(context: Context) {
+@@ -149,6 +170,137 @@ class BackgroundControl private constructor(context: Context) {
  
      fun previewTarget(taskId: Long): BackgroundPreviewTarget? = previewTargets[taskId]
  
@@ -8618,6 +8618,15 @@ index 79cae468..e97352c6 100644
 +    }
 +
 +    /**
++     * 这块屏最后被 open 进去的任务号（0 = 没记过）。
++     * 给窗口的 ⇄ 兜底用：Dart 没把号传下来时，窗口自己的 taskId/previewTaskId 都是 0，
++     * ⇄ 就只会打 `transfer skipped, no task id` 然后什么都不做（真机 16:28 连按四次全空）。
++     * 纯字段读取，不做 IPC。
++     */
++    fun lastOpenedTaskId(): Int =
++        (taskResource.boundDriver?.lastOpenInfo()?.get("taskId") as? Int) ?: 0
++
++    /**
 +     * 【4ao】按 owner 直挂：不需要 previewTarget。
 +     * 帧直读的尺寸查询和挂面都走这条，所以窗口没打开时也能把 Surface 交给持有这块屏的 core（破 B9）。
 +     * 没有活动 driver 时明确回 `noDriver`，让上层退回原来的预览帧路。
@@ -8631,7 +8640,7 @@ index 79cae468..e97352c6 100644
      /** Memory publication only; callers notify after releasing controller locks. */
      private fun replaceChannel(value: PrivilegedChannel?): Boolean = synchronized(previewGuard) {
          if (channel === value) false else {
-@@ -237,7 +380,7 @@ class BackgroundControl private constructor(context: Context) {
+@@ -237,7 +389,7 @@ class BackgroundControl private constructor(context: Context) {
                  mode, reason, AppStrings.get(app, R.string.background_root_legacy_client),
              ),
              "androidOk" to androidOk(),
@@ -8640,7 +8649,7 @@ index 79cae468..e97352c6 100644
              "shizuku" to shizukuStatus.map(),
              "adb" to adbStatus.map(),
              "root" to rootStatus.map(),
-@@ -699,10 +842,91 @@ class BackgroundControl private constructor(context: Context) {
+@@ -699,10 +851,91 @@ class BackgroundControl private constructor(context: Context) {
                        admitOwner: ((() -> Unit) -> Boolean)): BackgroundDisplay? {
          fun current() = currentOwner() && !Thread.currentThread().isInterrupted
          if (mode == "off" || !androidOk()) return null
@@ -8732,7 +8741,7 @@ index 79cae468..e97352c6 100644
                  if (selectingResource || restoring?.isDone == false || selectionChange != null) return null
                  keep.selectionTicket()
              }
-@@ -720,9 +944,14 @@ class BackgroundControl private constructor(context: Context) {
+@@ -720,9 +953,14 @@ class BackgroundControl private constructor(context: Context) {
                  record = taskResource.acquire(owner, peer, peer.backgroundLimit, ::allowed) {
                      BackgroundDisplay(
                          channelProvider = { peer },
@@ -8750,7 +8759,7 @@ index 79cae468..e97352c6 100644
                          localOcr = ocr,
                          localOcrAllowed = { target -> localOcrAllowed(target) },
                          onResourceReady = { publishPreviewTarget(record, it) },
-@@ -732,11 +961,52 @@ class BackgroundControl private constructor(context: Context) {
+@@ -732,11 +970,52 @@ class BackgroundControl private constructor(context: Context) {
              }
          }
          notifyChanged()
@@ -8803,7 +8812,7 @@ index 79cae468..e97352c6 100644
          var changed = false
          synchronized(this) {
              for (record in taskResource.seal(expectedTaskId)) {
-@@ -753,6 +1023,18 @@ class BackgroundControl private constructor(context: Context) {
+@@ -753,6 +1032,18 @@ class BackgroundControl private constructor(context: Context) {
       * and every later task) waiting on a receipt that may never come.
       */
      fun endTask(expectedTaskId: Long? = null) {
@@ -8822,7 +8831,7 @@ index 79cae468..e97352c6 100644
          var previewChanged = false
          val captured = synchronized(this) {
              taskResource.seal(expectedTaskId).onEach {
-@@ -762,6 +1044,19 @@ class BackgroundControl private constructor(context: Context) {
+@@ -762,6 +1053,19 @@ class BackgroundControl private constructor(context: Context) {
          }
          if (previewChanged) onPreviewChanged()
          for (record in captured) {
@@ -8842,7 +8851,7 @@ index 79cae468..e97352c6 100644
              if (!record.driver.release()) discardPeer(record.peer)
              taskResource.complete(record)
          }
-@@ -775,8 +1070,12 @@ class BackgroundControl private constructor(context: Context) {
+@@ -775,8 +1079,12 @@ class BackgroundControl private constructor(context: Context) {
          synchronized(this) {
              interruptStopping = true
              interruptRequested = true
@@ -8857,7 +8866,7 @@ index 79cae468..e97352c6 100644
                  changed = withdrawPreviewTarget(record.driver) || changed
              }
          }
-@@ -812,6 +1111,36 @@ class BackgroundControl private constructor(context: Context) {
+@@ -812,6 +1120,36 @@ class BackgroundControl private constructor(context: Context) {
          }
      }
  
@@ -8894,7 +8903,7 @@ index 79cae468..e97352c6 100644
      // ---- channel plumbing --------------------------------------------------
  
      private fun activeChannel(mayStart: () -> Boolean = { true }, explicit: Boolean = false,
-@@ -942,6 +1271,31 @@ class BackgroundControl private constructor(context: Context) {
+@@ -942,6 +1280,31 @@ class BackgroundControl private constructor(context: Context) {
      } catch (_: InterruptedException) { Thread.currentThread().interrupt(); false }
      catch (_: Exception) { false }
  
@@ -16564,10 +16573,10 @@ index 00000000..19aecfea
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/vscreen/VirtualScreenOverlay.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/vscreen/VirtualScreenOverlay.kt
 new file mode 100644
-index 00000000..68c30186
+index 00000000..64d07dfb
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/vscreen/VirtualScreenOverlay.kt
-@@ -0,0 +1,3084 @@
+@@ -0,0 +1,3106 @@
 +package io.github.ccch1mneyyy.dsh_app.phone.vscreen
 +
 +import io.github.ccch1mneyyy.dsh_app.phone.PhoneRegistry
@@ -18403,7 +18412,7 @@ index 00000000..68c30186
 +            // 变暗依据是 hasApp（Dart 侧 status.task.app 是否有值），而任务一结束那个字段就空了，
 +            // 应用其实还好好待在虚拟屏上（有 taskId / previewTaskId）→ 键却变暗，看着像"不可用"。
 +            // 现在的判据：只要窗口绑着任务号，就认为可以切换，保持正常亮度。
-+            val canTransfer = hasApp || taskId > 0 || previewTaskId > 0
++            val canTransfer = hasApp || resolveTransferTaskId() > 0
 +            key.alpha = if (canTransfer) KEY_ALPHA else KEY_ALPHA_DIM
 +        }
 +        fullscreenKey?.alpha = if (fullscreen) 1f else KEY_ALPHA
@@ -19038,18 +19047,40 @@ index 00000000..68c30186
 +        applyShape(Shape.SMALL, manager, lp, box, area(app, manager), px)
 +    }
 +
++    /**
++     * ⇄ 用的任务号：窗口自己绑的号 → 预览号 → core 记的「这块屏最后开进去的任务号」。
++     * 第三级是必须的：窗口从黄条/红条唤回时常常拿不到号（16:18–16:29 整场 show reused taskId=0），
++     * 而任务确实在屏上（16:18:51 move taskId=3041 displayId=75 ok=true）——少了它 ⇄ 只打
++     * `transfer skipped, no task id`，用户看到的就是"键暗着、按了没反应"。
++     * 取到就顺手补绑，之后这个键的判据也就亮了。
++     */
++    private fun resolveTransferTaskId(): Long {
++        taskId.takeIf { it > 0 }?.let { return it }
++        previewTaskId.takeIf { it > 0 }?.let { return it }
++        val app = context?.applicationContext ?: return 0L
++        val fromCore = runCatching {
++            io.github.ccch1mneyyy.dsh_app.phone.background.BackgroundControl
++                .get(app).lastOpenedTaskId().toLong()
++        }.getOrDefault(0L)
++        if (fromCore > 0) {
++            taskId = fromCore
++            WakeTrace.log("window: transfer task id from core=$fromCore")
++        }
++        return fromCore
++    }
++
 +    /** 转: this screen's app goes to the phone itself, and the window steps aside. */
 +    private fun transferToMain() {
 +        // 以前这里 hasApp=false 就直接 return，什么都不做也不打日志，
 +        // 界面上就是"切换键失效"。现在只在真的没有任务号时才跳过，并且必须留痕。
-+        val id0 = taskId.takeIf { it > 0 } ?: previewTaskId
-+        if (id0 == null || id0 <= 0) {
++        val id0 = resolveTransferTaskId()
++        if (id0 <= 0) {
 +            WakeTrace.log("window: transfer skipped, no task id")
 +            return
 +        }
 +        // 带上窗口实际绑定的任务号：Dart 那边的状态可能是旧的/空的，
 +        // 之前就出现 handOverTask(taskId:0) → noTask（20:23 日志）。
-+        val id = taskId.takeIf { it > 0 } ?: previewTaskId
++        val id = id0
 +        // 直接交给原生做：以前只发 onAction("toMain:…") 给 Dart，而 Dart 侧没有对应处理器
 +        // （真机 04:59：`key hit=swap` 之后只有 `window: hide`，完全没有 move start/swap 日志，
 +        // 任务从未搬走，屏幕上只剩一根黄条）。原生这条路不依赖 App 是否在前台。
