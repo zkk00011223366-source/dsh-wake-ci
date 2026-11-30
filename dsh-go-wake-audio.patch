@@ -1,9 +1,9 @@
 From: dsh <dsh@local>
-Date: Mon, 30 Nov 2026 08:37:27 +0800
-Subject: [PATCH] 空空: 开发者模式解码修复+保存打点+僵尸通话自愈+隐藏通话无页面启动+熄屏亮屏+锁屏细条+规则来电原生细条+AI键隐藏纯细条+隐藏唤醒零拉起+触摸扫描修复+盲放轨迹地基+任务开始链+来电隐藏统一+静默细条+proactive_rules+助手指令+前置
+Date: Mon, 30 Nov 2026 08:40:47 +0800
+Subject: [PATCH] 空空: AI键透明入口零闪屏+开发者模式解码修复+僵尸通话自愈+隐藏通话无页面启动+熄屏亮屏+锁屏细条+规则来电原生细条+隐藏唤醒零拉起+触摸扫描修复+盲放轨迹地基+任务开始链+来电隐藏统一+静默细条+proactive_rules+助手指令+前置
 
  tooling/build-wake-apk.sh                          |   68 +
- 462 files changed, 34933 insertions(+), 1635 deletions(-)
+ 463 files changed, 34993 insertions(+), 1635 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -248,7 +248,7 @@ index f2d6b7e7..640fafa4 100644
      }
  
 diff --git a/app/android/app/src/main/AndroidManifest.xml b/app/android/app/src/main/AndroidManifest.xml
-index 1473ba24..1147294f 100644
+index 1473ba24..62b110cc 100644
 --- a/app/android/app/src/main/AndroidManifest.xml
 +++ b/app/android/app/src/main/AndroidManifest.xml
 @@ -6,6 +6,8 @@
@@ -289,7 +289,24 @@ index 1473ba24..1147294f 100644
          android:name="${applicationName}"
          android:icon="@mipmap/ic_launcher"
          android:roundIcon="@mipmap/ic_launcher_round"
-@@ -234,6 +249,14 @@
+@@ -82,6 +97,16 @@
+                  (MainActivity.getMetaData reads the meta-data above whichever alias opened it.) -->
+         </activity>
+ 
++        <!-- AI 键（语音通话快捷方式）的透明入口：隐藏开时只弹细条、不打开界面。 -->
++        <activity
++            android:name=".call.VoiceCallEntryActivity"
++            android:exported="true"
++            android:launchMode="singleTop"
++            android:taskAffinity=""
++            android:excludeFromRecents="true"
++            android:noHistory="true"
++            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
++
+         <!-- 桌面图标 (icons/LauncherIcons.kt): one launcher entry per icon, all opening MainActivity;
+              exactly one is enabled. Each carries the long-press shortcuts (新对话, 语音输入;
+              recent conversations are moved over by shortcuts/ShortcutsPlugin.rebind).
+@@ -234,6 +259,14 @@
              android:theme="@android:style/Theme.Material.Light.NoActionBar" />
  
          <!-- Quick Settings tile 「新对话」 (tile/NewChatTileService.kt). -->
@@ -304,7 +321,7 @@ index 1473ba24..1147294f 100644
          <service
              android:name=".tile.NewChatTileService"
              android:exported="true"
-@@ -256,6 +279,24 @@
+@@ -256,6 +289,24 @@
                  android:value="Runs the user's local DeepSeek Harness agent server" />
          </service>
  
@@ -329,7 +346,7 @@ index 1473ba24..1147294f 100644
          <!-- Keeps the floating pet's process up when only remote hosts are used (pet/PetOverlayService.kt). -->
          <service
              android:name=".pet.PetOverlayService"
-@@ -294,7 +335,7 @@
+@@ -294,7 +345,7 @@
              android:name=".phone.background.AdbPairingNotification$Receiver"
              android:exported="false">
              <intent-filter>
@@ -338,7 +355,7 @@ index 1473ba24..1147294f 100644
              </intent-filter>
          </receiver>
  
-@@ -327,6 +368,14 @@
+@@ -327,6 +378,14 @@
          </receiver>
          <service android:name=".phone.background.PrivilegedKeepJob" android:permission="android.permission.BIND_JOB_SERVICE" android:exported="false" />
  
@@ -353,7 +370,7 @@ index 1473ba24..1147294f 100644
          <!-- Chat artifacts: hands one file at a time to the app that opens it (files/FilesPlugin.kt). -->
          <provider
              android:name="androidx.core.content.FileProvider"
-@@ -348,6 +397,44 @@
+@@ -348,6 +407,44 @@
              android:name="com.google.mlkit.common.internal.MlKitInitProvider"
              android:authorities="${applicationId}.mlkitinitprovider"
              tools:node="remove" />
@@ -1170,12 +1187,61 @@ index 00000000..09a0fb50
 +        internal var callActive = false
 +    }
 +}
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/VoiceCallEntryActivity.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/VoiceCallEntryActivity.kt
+new file mode 100644
+index 00000000..f85ed1c6
+--- /dev/null
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/VoiceCallEntryActivity.kt
+@@ -0,0 +1,43 @@
++package io.github.ccch1mneyyy.dsh_app.call
++
++import android.app.Activity
++import android.content.Intent
++import android.os.Bundle
++import io.github.ccch1mneyyy.dsh_app.MainActivity
++import io.github.ccch1mneyyy.dsh_app.phone.PhoneRegistry
++import io.github.ccch1mneyyy.dsh_app.wake.WakeTrace
++
++/**
++ * AI 键（语音通话快捷方式）的透明入口。
++ * 隐藏开关开着：不打开 App 界面——只弹原生细条 + 发一条通话事件给 Dart 无页面起通话，
++ * 本 Activity 立即关闭（透明主题、零动画），屏幕上不闪任何界面。
++ * 隐藏开关关着：转给 MainActivity 开完整通话页。
++ */
++class VoiceCallEntryActivity : Activity() {
++    override fun onCreate(savedInstanceState: Bundle?) {
++        super.onCreate(savedInstanceState)
++        val hidden = runCatching { PhoneRegistry.proactiveCallHidden(applicationContext) }.getOrDefault(false)
++        WakeTrace.log("ai-key: entry hidden=" + hidden)
++        val delivered = hidden && runCatching {
++            PhoneRegistry.proactive?.emitAiKeyCall() == true
++        }.getOrDefault(false)
++        if (delivered) {
++            runCatching { CallOverlay.show(this, 0, startCollapsed = true) }
++        } else {
++            runCatching {
++                startActivity(
++                    Intent(this, MainActivity::class.java)
++                        .setAction("io.github.ccch1mneyyy.kongkong.action.VOICE_CALL")
++                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
++                )
++            }
++        }
++        finish()
++    }
++
++    override fun finish() {
++        super.finish()
++        @Suppress("DEPRECATION")
++        overridePendingTransition(0, 0)
++    }
++}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt
 new file mode 100644
-index 00000000..18191434
+index 00000000..99c65d08
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt
-@@ -0,0 +1,400 @@
+@@ -0,0 +1,407 @@
 +package io.github.ccch1mneyyy.dsh_app.companion
 +
 +
@@ -1253,6 +1319,13 @@ index 00000000..18191434
 +    }
 +
 +    private fun hiddenPref(): Boolean = PhoneRegistry.proactiveCallHidden(context)
++
++    /** AI 键（透明入口）：隐藏开时让 Dart 无页面起通话，首句走唤醒招呼。 */
++    fun emitAiKeyCall(): Boolean {
++        val sink = callEvents ?: return false
++        sink.success(mapOf("text" to "", "silence" to silenceSeconds()))
++        return true
++    }
 +
 +    /** 模型 voice_call 工具的路由：按隐藏开关决定全屏响铃还是静默细条。 */
 +    fun voiceCallText(text: String): Boolean {
@@ -34702,7 +34775,7 @@ index 1617f97d..34dbed8e 100644
      android:notificationTimeout="100"
      android:description="@string/phone_a11y_description"
 diff --git a/app/android/app/src/main/res/xml/shortcuts.xml b/app/android/app/src/main/res/xml/shortcuts.xml
-index 3540cb26..7d528bda 100644
+index 3540cb26..407a74c7 100644
 --- a/app/android/app/src/main/res/xml/shortcuts.xml
 +++ b/app/android/app/src/main/res/xml/shortcuts.xml
 @@ -2,7 +2,8 @@
@@ -34745,7 +34818,7 @@ index 3540cb26..7d528bda 100644
 +        android:shortcutLongLabel="@string/shortcut_voice_call">
 +        <intent
 +            android:action="io.github.ccch1mneyyy.kongkong.action.VOICE_CALL"
-+            android:targetClass="io.github.ccch1mneyyy.dsh_app.MainActivity"
++            android:targetClass="io.github.ccch1mneyyy.dsh_app.call.VoiceCallEntryActivity"
 +            android:targetPackage="io.github.ccch1mneyyy.kongkong" />
      </shortcut>
  </shortcuts>
