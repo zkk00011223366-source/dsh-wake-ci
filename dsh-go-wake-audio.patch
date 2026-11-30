@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Mon, 30 Nov 2026 17:32:44 +0800
-Subject: [PATCH] vscreen swap key + call reading order + call interrupt + semantic trace
+Date: Mon, 30 Nov 2026 17:38:24 +0800
+Subject: [PATCH] vscreen swap + call read order + interrupt + semantic trace
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 463 files changed, 35939 insertions(+), 1629 deletions(-)
+ 466 files changed, 35982 insertions(+), 1629 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -120463,7 +120463,7 @@ index a361bf55..a7f48c05 100644
    await audio.end(id);
  }
 diff --git a/app/lib/speech/call/voice_call.dart b/app/lib/speech/call/voice_call.dart
-index d97ef1a0..b0fd0baa 100644
+index d97ef1a0..66ad5f0c 100644
 --- a/app/lib/speech/call/voice_call.dart
 +++ b/app/lib/speech/call/voice_call.dart
 @@ -20,7 +20,9 @@ import 'dart:async';
@@ -120552,7 +120552,7 @@ index d97ef1a0..b0fd0baa 100644
      _turns.add(CallTurn(_heard));
      _reply = '';
      _said = '';
-@@ -432,13 +454,77 @@ class VoiceCallController extends ChangeNotifier {
+@@ -432,13 +454,76 @@ class VoiceCallController extends ChangeNotifier {
      }
    }
  
@@ -120597,10 +120597,9 @@ index d97ef1a0..b0fd0baa 100644
    void _onReply(CallReply reply) {
      if (_phase == CallPhase.ended || _replyDone) return;
 +    if (reply.fresh) {
-+      // 新的一步 / 机主中途开了口：上一条没念完的整段作废，从这一条重新念。
-+      // 以前只管往 TTS 队列里追加，队列只加不清——任务一步接一步时，
-+      // 屏幕上早跑到后面了，嘴里还在念前面（16:29 实测 1 秒灌进 524 字）。
-+      _stopVoice();
++      // 新的一步：**还没开口**的旧内容作废，正在念的这一句说完——
++      // 以前这里直接 _stopVoice()，每步都掐一次，结果每句只念出半句（用户 17:5x 报的）。
++      _out?.dropPending();
 +      _spoken = 0;
 +      _reply = '';
 +    }
@@ -120633,7 +120632,7 @@ index d97ef1a0..b0fd0baa 100644
        _spoken = text.length;
        _reply = text;
        if (_turns.isNotEmpty) _turns.last = CallTurn(_turns.last.you, her: text);
-@@ -496,8 +582,11 @@ class VoiceCallController extends ChangeNotifier {
+@@ -496,8 +581,11 @@ class VoiceCallController extends ChangeNotifier {
      unawaited(thinkingCue?.call());
    }
  
@@ -120645,7 +120644,7 @@ index d97ef1a0..b0fd0baa 100644
      final turn = _turn;
      _outSub = out.events.listen((event) {
        if (!identical(_out, out) || _phase == CallPhase.ended) return;
-@@ -505,6 +594,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -505,6 +593,7 @@ class VoiceCallController extends ChangeNotifier {
          case SpeechOutStarted():
            _voiced = true;
            _cueTimer?.cancel();
@@ -120653,7 +120652,7 @@ index d97ef1a0..b0fd0baa 100644
            if (_phase == CallPhase.thinking || _phase == CallPhase.listening) _set(CallPhase.speaking);
          case SpeechOutLevel(:final value):
            _voiceLevel = value;
-@@ -587,6 +677,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -587,6 +676,7 @@ class VoiceCallController extends ChangeNotifier {
        if (ready != null) {
          _initialSpeaker = null;
          _set(CallPhase.listening);
@@ -120661,7 +120660,7 @@ index d97ef1a0..b0fd0baa 100644
          ready.complete();
          return;
        }
-@@ -628,6 +719,8 @@ class VoiceCallController extends ChangeNotifier {
+@@ -628,6 +718,8 @@ class VoiceCallController extends ChangeNotifier {
    }
  
    void _end(CallEnd why) {
@@ -120670,7 +120669,7 @@ index d97ef1a0..b0fd0baa 100644
      if (_phase == CallPhase.ended) return;
      if (audio.requiresSpeakerAck) _speakerRequest++;
      unawaited(const DiagnosticsChannel().recordVoiceStage('call_ended', code: why.index));
-@@ -649,6 +742,12 @@ class VoiceCallController extends ChangeNotifier {
+@@ -649,6 +741,12 @@ class VoiceCallController extends ChangeNotifier {
        unawaited(const DiagnosticsChannel().recordVoiceStage('listening'));
      }
      _phase = phase;
@@ -120683,6 +120682,104 @@ index d97ef1a0..b0fd0baa 100644
      if (!_disposed) notifyListeners();
    }
  
+diff --git a/app/lib/speech/ohos_speech_out.dart b/app/lib/speech/ohos_speech_out.dart
+index b1949271..e1be447e 100644
+--- a/app/lib/speech/ohos_speech_out.dart
++++ b/app/lib/speech/ohos_speech_out.dart
+@@ -199,6 +199,16 @@ class _OhosDeepSeekOut implements SpeechOut {
+   @override
+   void stop() => _finish(const SpeechOutDone(), stopNative: true);
+ 
++  @override
++  void dropPending() {
++    if (_ended) return;
++    _chunker.clear();
++    // 正在念的那一块（busy 时的队首）念完；还没轮到的丢掉。
++    while (_pieces.length > (_busy ? 1 : 0)) {
++      _pieces.removeLast();
++    }
++  }
++
+   void _finish(SpeechOutEvent terminal, {required bool stopNative}) {
+     if (_ended) return;
+     _ended = true;
+diff --git a/app/lib/speech/ohos_speech_preview.dart b/app/lib/speech/ohos_speech_preview.dart
+index 2b839a95..9128e831 100644
+--- a/app/lib/speech/ohos_speech_preview.dart
++++ b/app/lib/speech/ohos_speech_preview.dart
+@@ -225,6 +225,8 @@ class _OhosUnavailableOut implements SpeechOut {
+   @override
+   void stop() => _close(const SpeechOutDone());
+   @override
++  void dropPending() {}
++  @override
+   void duck(bool on) {}
+   void _close(SpeechOutEvent event) {
+     if (_ended) return;
+diff --git a/app/lib/speech/speech_out.dart b/app/lib/speech/speech_out.dart
+index b8918b40..40d760d8 100644
+--- a/app/lib/speech/speech_out.dart
++++ b/app/lib/speech/speech_out.dart
+@@ -58,6 +58,10 @@ abstract class SpeechOut {
+   /// Silence now; [SpeechOutDone] follows.
+   void stop();
+ 
++  /// 丢掉还没开口的内容（排队与分句缓冲），**正在说的这一句说完**；之后新来的文本接着排。
++  /// 通话里新的一步出现时用它：既不把上一句掐成半句，也不把旧内容拖在后面念。
++  void dropPending();
++
+   Stream<SpeechOutEvent> get events;
+ 
+   /// Ended: done, stopped or failed.
+@@ -144,6 +148,12 @@ class SpeechChunker {
+ 
+   void add(String text) => _buffer.write(text);
+ 
++  /// 丢弃还没成句的缓冲（[DropPending] 用）；下一句重新按"第一句"短切，尽快开口。
++  void clear() {
++    _buffer.clear();
++    _given = 0;
++  }
++
+   /// The pieces ready now; with [final_], everything left.
+   List<String> take({bool final_ = false}) {
+     final out = <String>[];
+@@ -431,6 +441,20 @@ class DeepSeekOut implements SpeechOut {
+     _close(const SpeechOutDone());
+   }
+ 
++  @override
++  void dropPending() {
++    if (_stopped || _ended) return;
++    _chunker.clear();
++    // 正在写的那一块保留：它已经（或即将）出声，掐掉就成了半句话。
++    final keep = _writing && _pieces.isNotEmpty ? _pieces.first : null;
++    for (final piece in _pieces.toList()) {
++      if (identical(piece, keep)) continue;
++      unawaited(piece.fetch?.cancel());
++      piece.chunks.clear();
++    }
++    _pieces.removeWhere((piece) => !identical(piece, keep));
++  }
++
+   @override
+   String get heard {
+     final out = <String>[];
+@@ -639,6 +663,14 @@ class SpeakerOut implements SpeechOut {
+     _close(const SpeechOutDone());
+   }
+ 
++  @override
++  void dropPending() {
++    if (_ended) return;
++    _chunker.clear();
++    // 已经交给系统在念的那几句念完；还没轮到的丢掉。
++    _held.clear();
++  }
++
+   void _close(SpeechOutEvent last) {
+     if (_ended) return;
+     if (last is SpeechOutFailed) unawaited(const DiagnosticsChannel().recordVoiceStage('failed'));
 diff --git a/app/lib/speech/speech_settings.dart b/app/lib/speech/speech_settings.dart
 index 7dfbb157..a7582b07 100644
 --- a/app/lib/speech/speech_settings.dart
