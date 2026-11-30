@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Mon, 30 Nov 2026 20:31:59 +0800
-Subject: [PATCH] port 1.5.0 voice reply handling
+Date: Mon, 30 Nov 2026 20:39:31 +0800
+Subject: [PATCH] unlock via shared link
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 465 files changed, 36464 insertions(+), 1635 deletions(-)
+ 465 files changed, 36479 insertions(+), 1635 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -2776,7 +2776,7 @@ index 612f94d1..7fece7e8 100644
  }
  
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
-index 2fc7cd59..a617e86d 100644
+index 2fc7cd59..7a61e33e 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
 @@ -52,6 +52,8 @@ import java.util.concurrent.TimeUnit
@@ -2854,7 +2854,7 @@ index 2fc7cd59..a617e86d 100644
              }
          }
          task.addListener { state -> onSessionTask(task, state) }
-@@ -324,12 +332,73 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -324,12 +332,54 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
      private var screenReceiver: BroadcastReceiver? = null
      private val sinks = CopyOnWriteArraySet<(Map<String, Any?>) -> Unit>()
      val background: BackgroundControl = BackgroundControl.get(app)
@@ -2893,28 +2893,9 @@ index 2fc7cd59..a617e86d 100644
 +            unlock.keyUnlock = { pin ->
 +                val digits = pin.filter { it in '0'..'9' }
 +                if (digits.isEmpty()) false else {
-+                    val dm = app.resources.displayMetrics
-+                    val cx = dm.widthPixels / 2
-+                    val from = (dm.heightPixels * 0.94f).toInt()
-+                    val to = (dm.heightPixels * 0.35f).toInt()
-+                    // 照实测可行的顺序：点亮 → 等 2 秒 → 上滑 → 逐位敲（每次 0.3 秒）
-+                    // → 不补回车 → 等 2 秒让它自己弹开。
-+                    val command = buildString {
-+                        append("input keyevent 224; sleep 2")
-+                        append("; input swipe $cx $from $cx $to 300; sleep 0.8")
-+                        for (c in digits) {
-+                            append("; input keyevent ${7 + (c - '0')}; sleep 0.3")
-+                        }
-+                        append("; sleep 2")
-+                    }
-+                    val r = shell.execute(
-+                        0L,
-+                        command,
-+                        30_000L,
-+                        { true },
-+                        { _, _ -> Decision.ALLOW_ONCE },
-+                    )
-+                    r["errorCode"] == null && (r["exitCode"] as? Int) == 0
++                    // 走共享连接的专用操作：不建连接、不关连接，不会把别的通道带断。
++                    val r = shell.unlockKeys(digits)
++                    r["ok"] == true
 +                }
 +            }
 +        }
@@ -2929,7 +2910,7 @@ index 2fc7cd59..a617e86d 100644
      }, ::emitStatus)
  
      internal val selfCheck = PhoneSelfCheck(sessions, background, SystemClock::elapsedRealtime,
-@@ -337,7 +406,6 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -337,7 +387,6 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
              when {
                  !isEnabled() -> PhoneSelfCheckReport.Reason.PHONE_DISABLED
                  Build.VERSION.SDK_INT < io.github.ccch1mneyyy.dsh_app.phone.background.BackgroundPolicy.MIN_SDK -> PhoneSelfCheckReport.Reason.UNSUPPORTED
@@ -2937,7 +2918,7 @@ index 2fc7cd59..a617e86d 100644
                  else -> null
              }
          }, prepareReceiver = ::registerScreenOffNow,
-@@ -345,6 +413,13 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -345,6 +394,13 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
  
      init {
          PhoneRegistry.notificationGate = notificationGate
@@ -2951,7 +2932,7 @@ index 2fc7cd59..a617e86d 100644
          PhoneRegistry.promptGate = prompts
          PhoneRegistry.controlListener = this
          PhoneRegistry.unlocks = { policies().unlocks }
-@@ -352,8 +427,8 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -352,8 +408,8 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
          background.onStatusChanged = { ticker.execute { sessions.backgroundCapacityChanged() } }
          background.onPreviewChanged = { main.post { preview.refresh() } }
          background.localOcrAllowed = { target ->
@@ -2962,7 +2943,7 @@ index 2fc7cd59..a617e86d 100644
          }
          (app as? Application)?.let { AppVisibility.register(it) }
          tasks.addListener { onTask(it) }
-@@ -681,10 +756,14 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -681,10 +737,14 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
                  if (intent.action != Intent.ACTION_SCREEN_OFF) return
                  selfCheck.stop()
                  preview.refresh()
@@ -2980,7 +2961,7 @@ index 2fc7cd59..a617e86d 100644
              }
          }
          return try {
-@@ -715,7 +794,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -715,7 +775,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
      internal fun collectNavigationMaterial(driver: io.github.ccch1mneyyy.dsh_app.phone.a11y.MainScreenDriver,
                                            seq: Int, publish: (ByteArray) -> Unit) {
          fun allowed(): Boolean = app.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0 &&
@@ -2989,7 +2970,7 @@ index 2fc7cd59..a617e86d 100644
              core.safety.checkReadSources(policies(), listOf(io.github.ccch1mneyyy.dsh_app.phone.a11y.MarkorNavigation.PACKAGE)) == null
          fun unavailable(reason: String) = Json.write(mapOf("schema" to 1, "seq" to seq,
              "kind" to "unavailable", "reason" to reason)).toByteArray(Charsets.UTF_8)
-@@ -776,6 +855,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -776,6 +836,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
  
      private fun skillsStatus(): Map<String, Any?> = mapOf(
          "v" to 1, "askAfterSuccess" to prefs.getBoolean(K_SKILL_PROMPT, false),
@@ -2997,7 +2978,7 @@ index 2fc7cd59..a617e86d 100644
          "saveResults" to skillDrafts.saveResults(),
          "candidates" to skillDrafts.candidates().map { mapOf(
              "taskId" to it.owner.taskId, "generation" to it.owner.lifecycle, "steps" to it.steps) },
-@@ -799,6 +879,8 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -799,6 +860,8 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
      private fun captureStatus(): Map<String, Any?> {
          val value = linkedMapOf<String, Any?>(
              "enabled" to isEnabled(),
@@ -3006,7 +2987,7 @@ index 2fc7cd59..a617e86d 100644
              "skills" to skillsStatus(),
              "bridgeListening" to bridge.listening,
              "a11y" to linkedMapOf("enabled" to a11yEnabledInSettings(), "serviceConnected" to (PhoneRegistry.mainDriver != null)),
-@@ -806,6 +888,17 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -806,6 +869,17 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
              "notifications" to nm.areNotificationsEnabled(),
              "confirmationNotifications" to notificationGate.available(),
              "background" to backgroundStatus(),
@@ -3024,7 +3005,7 @@ index 2fc7cd59..a617e86d 100644
              "a11yKeeper" to keeperStatus(),
              "task" to tasks.snapshot().toMap(),
              "taskInterruption" to taskJournal.status(),
-@@ -943,16 +1036,628 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -943,16 +1017,628 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
      override fun shownControls(): TaskControls? =
          displaySelection.controls { task, owner, reason -> stopOwner(task, owner, reason) }
  
@@ -3655,7 +3636,7 @@ index 2fc7cd59..a617e86d 100644
      override fun isLocked(): Boolean {
          val km = app.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
          val power = app.getSystemService(Context.POWER_SERVICE) as PowerManager
-@@ -990,7 +1695,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -990,7 +1676,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
          if (screen != PhoneScreen.BACKGROUND) return null
          background.endTask(owner.taskId)
          // l10n:keep agent stop reason
@@ -3664,7 +3645,7 @@ index 2fc7cd59..a617e86d 100644
      }
  
      override fun a11yState(): A11yState = when {
-@@ -999,18 +1704,121 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -999,18 +1685,121 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
          else -> A11yState.DISABLED
      }
  
@@ -13192,10 +13173,10 @@ index fd659fd4..60f1d157 100644
      const val COUNTER_ID = "phone_selfcheck_target_counter"
      const val BUTTON_ID = "phone_selfcheck_target_button"
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/shell/AndroidShellController.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/shell/AndroidShellController.kt
-index 6e2068f1..e3e8dac2 100644
+index 6e2068f1..3e08cde4 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/shell/AndroidShellController.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/shell/AndroidShellController.kt
-@@ -68,8 +68,26 @@ class AndroidShellController(context: Context, private val onChanged: () -> Unit
+@@ -68,8 +68,37 @@ class AndroidShellController(context: Context, private val onChanged: () -> Unit
      }
  
      fun requestShizukuPermission(): Boolean = shizuku.requestPermission()
@@ -13210,6 +13191,17 @@ index 6e2068f1..e3e8dac2 100644
 +        return link.callAudio(values)
 +    }
 +    /** 锁屏解锁原语（无 PFD、无凭据回显），任何已连 shell 后端都能跑。 */
++    /**
++     * 解锁：走共享连接发一条命令（不新建、不关闭连接）。
++     * 不能用 execute()：它超时/异常时会 link.close()，会把 touch、a11y 一起带断。
++     */
++    fun unlockKeys(digits: String): Map<String, Any?> {
++        val link = synchronized(guard) { readyLink?.takeIf { it.alive() } }
++            ?: return mapOf("ok" to false, "reason" to "notConnected")
++        return runCatching { link.call(mapOf("op" to "unlockKeys", "digits" to digits)) }
++            .getOrElse { mapOf("ok" to false, "reason" to "transportLost") }
++    }
++
      fun startAdbPairing(): Map<String, Any?> = adb.startPairing()
  
 +    /** 教学录制用的真实触摸坐标（读 /dev/input 原始流，Shizuku 后端才有）。 */
@@ -13223,7 +13215,7 @@ index 6e2068f1..e3e8dac2 100644
          val ticket = synchronized(guard) {
              if (setupBusy || active != null) return mapOf("ok" to false, "errorCode" to "busy")
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/shell/AndroidShellService.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/shell/AndroidShellService.kt
-index d087c632..24a62bfc 100644
+index d087c632..d91ce4a8 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/shell/AndroidShellService.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/shell/AndroidShellService.kt
 @@ -13,9 +13,11 @@ import java.io.FileOutputStream
@@ -13239,7 +13231,7 @@ index d087c632..24a62bfc 100644
      fun handle(request: Bundle): Bundle {
          if (request.getString("revision") != ShellProtocol.REVISION) return shellBundle(ShellProtocol.failure("protocolMismatch"))
          val op = request.getString("op")
-@@ -28,11 +30,58 @@ internal class ShellHost(classpath: String) {
+@@ -28,11 +30,81 @@ internal class ShellHost(classpath: String) {
              "poll" -> core.poll(request.getString("jobId").orEmpty())
              "cancel" -> core.cancel(request.getString("jobId").orEmpty())
              "destroy" -> { core.destroy(); mapOf("ok" to true) }
@@ -13266,6 +13258,29 @@ index d087c632..24a62bfc 100644
 +                val owner = request.getBinder("owner")
 +                if (owner == null) ShellCallAudio.failureBundle("Owner binder is missing.")
 +                else callAudio.stats(owner)
++            }
++            // 解锁：在 shell 服务里一条命令跑完（点亮→等2秒→上滑→逐位敲→不回车→等2秒）。
++            // 走共享连接，不新建也不关闭，所以不会把别的通道带断。
++            "unlockKeys" -> {
++                val digits = request.getString("digits").orEmpty().filter { it in '0'..'9' }
++                if (digits.isEmpty()) {
++                    shellBundle(ShellProtocol.failure("invalidArguments"))
++                } else {
++                    val metrics = appContext?.resources?.displayMetrics
++                    val w = metrics?.widthPixels ?: 1080
++                    val h = metrics?.heightPixels ?: 2400
++                    val cx = w / 2
++                    val steps = buildString {
++                        append("input keyevent 224; sleep 2")
++                        append("; input swipe $cx ${(h * 0.94f).toInt()} $cx ${(h * 0.35f).toInt()} 300; sleep 0.8")
++                        for (c in digits) append("; input keyevent ${7 + (c - '0')}; sleep 0.3")
++                        append("; sleep 2")
++                    }
++                    val ok = runCatching {
++                        ProcessBuilder("sh", "-c", steps).redirectErrorStream(true).start().waitFor() == 0
++                    }.getOrDefault(false)
++                    shellBundle(mapOf("ok" to ok, "digits" to digits.length))
++                }
 +            }
 +            "touchStart" -> touchHandle { touch.start() }
 +            "touchPoll" -> touchHandle { touch.poll() }
@@ -13300,7 +13315,7 @@ index d087c632..24a62bfc 100644
  }
  
  interface IAndroidShell : IInterface {
-@@ -50,7 +99,7 @@ interface IAndroidShell : IInterface {
+@@ -50,7 +122,7 @@ interface IAndroidShell : IInterface {
          }
      }
      companion object {
@@ -13309,7 +13324,7 @@ index d087c632..24a62bfc 100644
          const val DESTROY = 16777115
          fun remote(binder: IBinder): IAndroidShell = object : IAndroidShell {
              override fun asBinder(): IBinder = binder
-@@ -73,7 +122,7 @@ interface IAndroidShell : IInterface {
+@@ -73,7 +145,7 @@ interface IAndroidShell : IInterface {
  @androidx.annotation.Keep
  class AndroidShellService(context: Context) : IAndroidShell.Stub() {
      private val appUid = context.applicationInfo.uid
@@ -13318,7 +13333,7 @@ index d087c632..24a62bfc 100644
      private fun checkCaller() {
          val caller = Binder.getCallingUid()
          if (caller != appUid && caller != Process.myUid()) throw SecurityException("identityChanged")
-@@ -95,7 +144,7 @@ class AndroidShellService(context: Context) : IAndroidShell.Stub() {
+@@ -95,7 +167,7 @@ class AndroidShellService(context: Context) : IAndroidShell.Stub() {
  object AndroidShellMain {
      @JvmStatic
      fun main(args: Array<String>) {
