@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Mon, 30 Nov 2026 17:28:07 +0800
-Subject: [PATCH] vscreen swap key + call reading order + call interrupt
+Date: Mon, 30 Nov 2026 17:32:44 +0800
+Subject: [PATCH] vscreen swap key + call reading order + call interrupt + semantic trace
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 463 files changed, 35820 insertions(+), 1642 deletions(-)
+ 463 files changed, 35939 insertions(+), 1629 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -2855,7 +2855,7 @@ index 612f94d1..576096da 100644
  }
  
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
-index 2fc7cd59..54644b42 100644
+index 2fc7cd59..2425ad61 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
 @@ -52,6 +52,8 @@ import java.util.concurrent.TimeUnit
@@ -3165,7 +3165,7 @@ index 2fc7cd59..54644b42 100644
 +    /** 页面保存：把编辑后的步骤校验、规范化后写盘（同一条轨迹，回放立即用新值）。 */
 +    fun saveSkillTraceFromMaps(name: String, steps: List<Map<*, *>>, done: (Boolean) -> Unit) {
 +        if (steps.isEmpty() || steps.size > 60) { done(false); return }
-+        fun num(m: Map<*, *>, key: String): Int? = (m[key] as? Number)?.toInt()
++        fun num(m: Map<*, *>, key: String): Int? = (m[key] as? Number)?.toInt()?.takeIf { it > 0 }
 +        val parsed = steps.mapNotNull { m ->
 +            val a = m["a"] as? String ?: return@mapNotNull null
 +            val screen = if (m["s"] as? String == "B") PhoneScreen.BACKGROUND else PhoneScreen.MAIN
@@ -7078,7 +7078,7 @@ index a09015e7..f099f843 100644
          /** No confirmation surface is reachable, so this one action did not run. */
          // l10n:keep agent no-gate protocol
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
-index cbfb0de3..840f501a 100644
+index cbfb0de3..11f0915e 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
 @@ -22,8 +22,27 @@ object PhoneToolCatalog {
@@ -7411,7 +7411,7 @@ index cbfb0de3..840f501a 100644
 +            mapOf(
 +                "action" to enum(listOf("list", "get", "add", "update", "remove"), "list 清单；get 读 JSON；add 追加/新建；update 覆盖；remove 删"),
 +                "name" to str("技能名，格式 phone-task- 加 32 位十六进制"),
-+                "json" to str("add/update 的步骤 JSON 数组，如 [{\"a\":\"T\",\"s\":\"M\",\"x\":312,\"y\":2148,\"t\":\"提交订单\"}]"),
++                "json" to str("add/update 的步骤 JSON 数组，如 [{\"a\":\"T\",\"s\":\"M\",\"x\":312,\"y\":2148,\"t\":\"提交订单\"}]。坐标必须是你读屏拿到的真实值；没拿到就不写 x/y，只写 t 标签（回放按文字找节点）；x/y 填 0 视为无效，会被丢弃。"),
 +            ),
 +            listOf("action"),
 +        ),
@@ -14877,10 +14877,10 @@ index 6be40b5d..b65b59ab 100644
          val key = key(owner)
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/SkillReplayTrace.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/SkillReplayTrace.kt
 new file mode 100644
-index 00000000..16edbd65
+index 00000000..ee27302c
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/skills/SkillReplayTrace.kt
-@@ -0,0 +1,241 @@
+@@ -0,0 +1,243 @@
 +package io.github.ccch1mneyyy.dsh_app.phone.skills
 +
 +import io.github.ccch1mneyyy.dsh_app.phone.PhoneScreen
@@ -15069,11 +15069,13 @@ index 00000000..16edbd65
 +                    .put("x2", step.x2 ?: 0).put("y2", step.y2 ?: 0).put("d", step.durationMs)
 +                step.long -> {
 +                    o.put("a", "L")
-+                    if (step.x != null) { o.put("x", step.x); o.put("y", step.y ?: 0) }
++                    // 0 不是坐标：没有真坐标就只留文字标签，回放按标签找节点（Mika 那套语义步）。
++                    if (step.x != null && step.x > 0 && (step.y ?: 0) > 0) { o.put("x", step.x); o.put("y", step.y ?: 0) }
 +                }
 +                else -> {
 +                    o.put("a", "T")
-+                    if (step.x != null) { o.put("x", step.x); o.put("y", step.y ?: 0) }
++                    // 同上：0/缺失一律不写坐标。
++                    if (step.x != null && step.x > 0 && (step.y ?: 0) > 0) { o.put("x", step.x); o.put("y", step.y ?: 0) }
 +                }
 +            }
 +            if (step.label != null) o.put("t", step.label)
@@ -109246,7 +109248,7 @@ index 00000000..8e1a253a
 +/// 全局导航键：通话悬浮球等"不挂在某个页面下"的入口用它在任何界面 push/pop。
 +final GlobalKey<NavigatorState> appNavigatorKey = GlobalKey<NavigatorState>();
 diff --git a/app/lib/l10n/app_en.arb b/app/lib/l10n/app_en.arb
-index e1de7125..809fbe24 100644
+index e1de7125..f04fd8bc 100644
 --- a/app/lib/l10n/app_en.arb
 +++ b/app/lib/l10n/app_en.arb
 @@ -498,6 +498,105 @@
@@ -109474,7 +109476,7 @@ index e1de7125..809fbe24 100644
    "phoneTaskResultReady": "Task complete · View result",
    "phoneTaskEndedResult": "Task ended · View result",
    "phoneBackgroundGuideTitle": "Confirmations and return",
-@@ -3991,6 +4170,24 @@
+@@ -3991,6 +4170,27 @@
    "phoneKeepFailed": "Couldn’t reconnect. Tries again when you open the app or start a task.",
    "phoneSkillSectionTitle": "Completed tasks and skills",
    "phoneSkillAskAfterSuccess": "Ask to save a skill after a successful task",
@@ -109492,6 +109494,9 @@ index e1de7125..809fbe24 100644
 +  "skillTraceEditHint": "Replay runs exactly these actions in this order; save and the AI uses the new values next time.",
 +  "skillTraceStepTap": "Tap ({xy}) on {screen}",
 +  "skillTraceStepLong": "Long-press ({xy}) on {screen}",
++  "skillTraceStepTapByText": "Tap “{label}” by text on {screen}",
++  "skillTraceStepLongByText": "Long-press “{label}” by text on {screen}",
++  "skillTraceNoCoord": "No coordinates recorded: replay finds the text instead of numbers.",
 +  "skillTraceStepSwipe": "Swipe ({from}) → ({to}) on {screen}, {ms}ms",
 +  "skillTraceStepKey": "Press {key} on {screen}",
 +  "skillTraceScreenMain": "main screen",
@@ -109499,7 +109504,7 @@ index e1de7125..809fbe24 100644
    "phoneSkillAskAfterSuccessHint": "Off by default. A newly completed task asks once while this page is visible. You can also choose a task manually.",
    "phoneSkillTask": "Task {taskId} · {steps} steps",
    "phoneSkillCandidateHint": "Check the actual result first; successful tool calls do not prove that your goal was achieved.",
-@@ -4019,6 +4216,21 @@
+@@ -4019,6 +4219,21 @@
    "phoneSkillInvalid": "The edit or step order exceeds the limits. Shorten the text and keep at least one step.",
    "phoneSkillWriteFailed": "The file could not be written. Check the local runtime and storage; edit and update the preview before confirming another save.",
    "phoneSkillUnavailable": "Skill drafts are unavailable. Check the local engine state and try again.",
@@ -109521,7 +109526,7 @@ index e1de7125..809fbe24 100644
    "phoneModeTitle": "How DSH confirms",
    "phoneModeMessage": "You can change this in Settings anytime",
    "phoneModeAsk": "Ask me at key steps",
-@@ -5735,6 +5947,7 @@
+@@ -5735,6 +5950,7 @@
    "speechCallEarpiece": "Earpiece",
    "speechBackdropTitle": "Call background",
    "speechCallSettings": "Call settings",
@@ -109529,7 +109534,7 @@ index e1de7125..809fbe24 100644
    "speechCallPause": "Pause before she answers",
    "speechCallPauseQuick": "Short",
    "speechCallPauseNormal": "Medium",
-@@ -5756,7 +5969,48 @@
+@@ -5756,7 +5972,48 @@
    "speechCallVisualRing": "Ring",
    "speechCallVisualMono": "Line",
    "speechCallVisualGlass": "Orb",
@@ -109578,7 +109583,7 @@ index e1de7125..809fbe24 100644
    "starPromptTitle": "{hours, plural, =0{I’ve kept you company in DSH Go for half an hour now~} =1{I’ve kept you company in DSH Go for an hour now~} other{I’ve kept you company in DSH Go for {hours} hours now~}}",
    "starPromptBody": "DSH Go is free and open source. If it’s made your phone a little nicer to use, please give it a Star — it means so much to this little whale!",
    "starPromptPlea": "Pretty please~ It really matters!!",
-@@ -7932,6 +8186,7 @@
+@@ -7932,6 +8189,7 @@
    "wallpaperBlur": "Blur",
    "wallpaperLighten": "Lighten",
    "wallpaperDim": "Dim",
@@ -109587,7 +109592,7 @@ index e1de7125..809fbe24 100644
    "wallpaperPreview": "Preview",
    "wallpaperFooter": "Shown on home, in chats and in the drawer. Lighten applies in light mode, Dim in dark mode; text always stays clear. PNG, JPEG or WebP, up to 15 MB.",
 diff --git a/app/lib/l10n/app_zh.arb b/app/lib/l10n/app_zh.arb
-index ec1a316d..44d2a959 100644
+index ec1a316d..8c64d37a 100644
 --- a/app/lib/l10n/app_zh.arb
 +++ b/app/lib/l10n/app_zh.arb
 @@ -3,8 +3,8 @@
@@ -110268,7 +110273,7 @@ index ec1a316d..44d2a959 100644
    "phoneKeepRestoring": "正在重新连接",
    "phoneKeepWaiting": "等通道可用后再连",
    "phoneKeepWaitingService": "等所选服务运行后再连",
-@@ -7474,6 +7768,91 @@
+@@ -7474,6 +7768,114 @@
    "phoneKeepFailed": "没连上；下次打开 App 或开始操控时再试",
    "phoneSkillSectionTitle": "成功任务与技能",
    "phoneSkillAskAfterSuccess": "任务成功后询问是否存成技能",
@@ -110327,6 +110332,29 @@ index ec1a316d..44d2a959 100644
 +      }
 +    }
 +  },
++  "skillTraceStepTapByText": "在{screen}按文字点「{label}」",
++  "@skillTraceStepTapByText": {
++    "placeholders": {
++      "screen": {
++        "type": "String"
++      },
++      "label": {
++        "type": "String"
++      }
++    }
++  },
++  "skillTraceStepLongByText": "在{screen}按文字长按「{label}」",
++  "@skillTraceStepLongByText": {
++    "placeholders": {
++      "screen": {
++        "type": "String"
++      },
++      "label": {
++        "type": "String"
++      }
++    }
++  },
++  "skillTraceNoCoord": "没录到坐标：回放时按文字找节点，不用数字。",
 +  "skillTraceStepSwipe": "在{screen}从 ({from}) 滑到 ({to})，用时 {ms}ms",
 +  "@skillTraceStepSwipe": {
 +    "placeholders": {
@@ -110360,7 +110388,7 @@ index ec1a316d..44d2a959 100644
    "phoneSkillAskAfterSuccessHint": "默认关闭。此页可见时，新完成的任务会询问一次；也可随时手动选择。",
    "phoneSkillTask": "任务 {taskId} · {steps} 步",
    "@phoneSkillTask": {
-@@ -7519,6 +7898,21 @@
+@@ -7519,6 +7921,21 @@
    "phoneSkillInvalid": "编辑内容或步骤顺序不符合限制。请减少文字，至少保留一个步骤。",
    "phoneSkillWriteFailed": "未能写入。请核对本机运行环境和存储；修改并更新预览后才能再次确认保存。",
    "phoneSkillUnavailable": "当前无法处理技能草稿。请检查本机引擎状态后重试。",
@@ -110382,7 +110410,7 @@ index ec1a316d..44d2a959 100644
    "phoneModeTitle": "选择确认方式",
    "phoneModeMessage": "随时可在设置里更改",
    "phoneModeAsk": "关键步骤先问我",
-@@ -7526,13 +7920,13 @@
+@@ -7526,13 +7943,13 @@
    "phoneModeAuto": "全程自动",
    "phoneModeAutoHint": "不再询问，全程免打扰",
    "phoneModeAutoNoteTitle": "这些仍由你来操作",
@@ -110398,7 +110426,7 @@ index ec1a316d..44d2a959 100644
    "phoneYoursDenyList": "应用名单里「不碰」的 App，默认含银行、支付类",
    "phoneUnlockTitle": "解除限制",
    "phoneUnlockSubtitle": "让 AI 去做默认由你来做的事",
-@@ -7540,8 +7934,8 @@
+@@ -7540,8 +7957,8 @@
    "phoneUnlockSystemHint": "含权限页、安装器、安全中心、通知栏",
    "phoneUnlockSecrets": "密码和验证码",
    "phoneUnlockSecretsHint": "填写密码、验证码和支付密码",
@@ -110409,7 +110437,7 @@ index ec1a316d..44d2a959 100644
    "phoneUnlockBusy": "任务进行中，结束后才能开启",
    "phoneUnlockFootnote": "开启后的后果由你承担。建议只在需要时开启，用完关闭。",
    "phoneUnlockBanks": "银行、支付类 App",
-@@ -7558,7 +7952,7 @@
+@@ -7558,7 +7975,7 @@
    "phoneUnlockedBadge": "已解除限制",
    "phoneUnlockConfirmSystemTitle": "允许 AI 操作系统设置？",
    "phoneUnlockConfirmSecretsTitle": "允许 AI 填写密码和验证码？",
@@ -110418,7 +110446,7 @@ index ec1a316d..44d2a959 100644
    "phoneUnlockCanTitle": "开启后，AI 可以",
    "phoneUnlockRiskTitle": "可能出什么事",
    "phoneUnlockDisclaimerTitle": "免责声明",
-@@ -7572,13 +7966,13 @@
+@@ -7572,13 +7989,13 @@
    "phoneUnlockSecretsCan3": "操作记录里只显示 ••••，不记下填写的内容",
    "phoneUnlockSecretsRisk1": "恶意指令可能诱导 AI 把验证码填到别处，让他人登录你的账号",
    "phoneUnlockSecretsRisk2": "可能完成你并不想要的付款或转账",
@@ -110435,7 +110463,7 @@ index ec1a316d..44d2a959 100644
    "phoneUnlockDisclaimer4": "建议只在需要时临时开启，用完关闭。",
    "phoneUnlockDisclaimer5": "不建议在存有支付或银行信息的设备上开启。",
    "phoneUnlockHold": "我了解风险，开启",
-@@ -7848,7 +8242,7 @@
+@@ -7848,7 +8265,7 @@
    "pluginsWriteFailed": "没能写入",
    "pluginsHostUnreachable": "没能连上主机",
    "pluginsFileWriteFailed": "没能写入文件",
@@ -110444,7 +110472,7 @@ index ec1a316d..44d2a959 100644
    "pluginsGistTokenInvalid": "GitHub 令牌无效或没有 Gist 权限",
    "pluginsGistCreateHttpFailed": "没能创建 Gist（HTTP {status}）",
    "@pluginsGistCreateHttpFailed": {
-@@ -8286,7 +8680,7 @@
+@@ -8286,7 +8703,7 @@
    "pluginsNotificationsBlocked": "系统已关闭",
    "pluginsTurnedOn": "已开启",
    "pluginsNotifications": "通知",
@@ -110453,7 +110481,7 @@ index ec1a316d..44d2a959 100644
    "pluginsSystemNotificationsOff": "系统通知已关闭",
    "pluginsBackgroundNoAlerts": "App 在后台时收不到任何提醒",
    "pluginsApprovalNotificationsOff": "「等你确认」通知已关闭",
-@@ -8434,7 +8828,7 @@
+@@ -8434,7 +8851,7 @@
    "pluginsShareDamaged": "这个分享码不完整或已损坏",
    "pluginsShareFileReadFailed": "没能读取这个文件",
    "pluginsShareOpenFailed": "没能打开这个分享码",
@@ -110462,7 +110490,7 @@ index ec1a316d..44d2a959 100644
    "pluginsShareSheetOpenFailed": "没能打开分享",
    "pluginsSavePermissionDenied": "没有存储权限，没能保存",
    "pluginsQrCode": "二维码",
-@@ -8690,7 +9084,7 @@
+@@ -8690,7 +9107,7 @@
        }
      }
    },
@@ -110471,7 +110499,7 @@ index ec1a316d..44d2a959 100644
    "@plugslotsIssueNeedsApp": {
      "placeholders": {
        "version": {
-@@ -9053,7 +9447,7 @@
+@@ -9053,7 +9470,7 @@
    "remoteErrConnectionReplaced": "远程连接已被替换",
    "remoteErrHostRejected": "主机拒绝了连接",
    "remoteErrHostNotOwned": "主机不在你的 DSH Remote 账号下",
@@ -110480,7 +110508,7 @@ index ec1a316d..44d2a959 100644
    "remoteErrVersionIncompatible": "主机上的 DSH 或远程插件需要更新",
    "remoteErrSignInTimeout": "登录超时",
    "remoteSignInCancelled": "已取消登录",
-@@ -10076,7 +10470,7 @@
+@@ -10076,7 +10493,7 @@
    "remotePairTitle": "扫码配对电脑",
    "remotePairSubtitle": "不用注册 Remote 账号，也不会传 DeepSeek 密码或登录凭据",
    "remotePairNeedsDeepSeek": "先登录 DeepSeek 账号",
@@ -110489,7 +110517,7 @@ index ec1a316d..44d2a959 100644
    "remotePairScanHint": "对准电脑上 Remote 插件显示的配对二维码",
    "remotePairPasteLink": "粘贴配对链接",
    "remotePairPasteEmpty": "剪贴板里没有配对链接",
-@@ -10126,7 +10520,7 @@
+@@ -10126,7 +10543,7 @@
      }
    },
    "remotePairFailedTitle": "没能配对",
@@ -110498,7 +110526,7 @@ index ec1a316d..44d2a959 100644
    "@remotePairOtherServerBody": {
      "placeholders": {
        "server": {
-@@ -10136,7 +10530,7 @@
+@@ -10136,7 +10553,7 @@
    },
    "remotePairSwitchServer": "切换服务器并继续",
    "remotePairScanAgain": "重新扫码",
@@ -110507,7 +110535,7 @@ index ec1a316d..44d2a959 100644
    "remotePairErrOtherServer": "这个二维码来自另一个 Remote 服务器",
    "remotePairErrUnsupported": "这个 Remote 服务器还不支持扫码配对",
    "remotePairErrExpired": "二维码已过期或已经用过了。请在电脑上重新生成二维码",
-@@ -10174,12 +10568,12 @@
+@@ -10174,12 +10591,12 @@
    "riskAllowForChatBody": "这个对话之后的命令和改动都直接放行，可在输入框上方随时关闭。",
    "riskAllowForChatAction": "全部允许",
    "riskPetOverlayTitle": "显示在其他应用上层？",
@@ -110522,7 +110550,7 @@ index ec1a316d..44d2a959 100644
    "@askAiAboutApp": {
      "placeholders": {
        "question": {
-@@ -10187,7 +10581,7 @@
+@@ -10187,7 +10604,7 @@
        }
      }
    },
@@ -110531,7 +110559,7 @@ index ec1a316d..44d2a959 100644
    "@askAiWithGuide": {
      "placeholders": {
        "question": {
-@@ -10195,8 +10589,8 @@
+@@ -10195,8 +10612,8 @@
        }
      }
    },
@@ -110542,7 +110570,7 @@ index ec1a316d..44d2a959 100644
    "askAiQuestionPhoneControl": "手机操控是怎么工作的？有什么风险？",
    "askAiQuestionPhoneAlways": "手机操控选「始终免确认」会怎样？和「每次都询问」比风险在哪？",
    "askAiQuestionAppRules": "手机操控的应用名单有什么用？放开银行、支付类 App 有什么风险？",
-@@ -10980,7 +11374,7 @@
+@@ -10980,7 +11397,7 @@
    "shellJsonStringNewline": "字符串里不能直接换行",
    "shellJsonControlCharacter": "字符串里有控制字符",
    "shellJsonBadNumber": "数字格式不对",
@@ -110551,7 +110579,7 @@ index ec1a316d..44d2a959 100644
    "@shellSkillInstallPrompt": {
      "placeholders": {
        "skill": {
-@@ -11200,6 +11594,7 @@
+@@ -11200,6 +11617,7 @@
    "speechCallEarpiece": "听筒",
    "speechBackdropTitle": "通话背景",
    "speechCallSettings": "通话设置",
@@ -110559,7 +110587,7 @@ index ec1a316d..44d2a959 100644
    "speechCallPause": "停顿多久算说完",
    "speechCallPauseQuick": "快",
    "speechCallPauseNormal": "适中",
-@@ -11221,8 +11616,49 @@
+@@ -11221,8 +11639,49 @@
    "speechCallVisualRing": "光环",
    "speechCallVisualMono": "细线",
    "speechCallVisualGlass": "光球",
@@ -110610,7 +110638,7 @@ index ec1a316d..44d2a959 100644
    "@starPromptTitle": {
      "description": "The star prompt's first line. hours is the whole hours of use so far, rounded down; 0 is half an hour (the first ask comes after 30 minutes). The word joiner keeps the ~ on the line of the word before it.",
      "placeholders": {
-@@ -11236,7 +11672,7 @@
+@@ -11236,7 +11695,7 @@
    "starPromptStar": "去 GitHub 点 Star",
    "starPromptDone": "已经点过啦",
    "starPromptLater": "下次再说",
@@ -110619,7 +110647,7 @@ index ec1a316d..44d2a959 100644
    "hubStartPage": "起始页",
    "hubChatSuggestions": "聊天建议",
    "hubChatSuggestionsHint": "显示起始页的聊天建议",
-@@ -11252,7 +11688,7 @@
+@@ -11252,7 +11711,7 @@
    },
    "phoneStartupTokenTimeout": "启动等待已超时（180 秒内未收到启动标记），请查看日志",
    "phoneStartupPortNotReady": "已收到启动标记，但本机服务端口尚未就绪，请查看日志",
@@ -110628,7 +110656,7 @@ index ec1a316d..44d2a959 100644
    "stateStoragePermission": "没有存储权限，存不进「下载」",
    "stateDiagnosticsStorageFull": "存储空间不足，没能生成诊断包",
    "stateDiagnosticsExportFailed": "没能导出诊断包",
-@@ -12047,15 +12483,15 @@
+@@ -12047,15 +12506,15 @@
    "systemActionsSubtitle": "让 AI 帮你打开应用和系统页面，随时可以关",
    "systemActionsReady": "已开启",
    "systemActionsWaitingEngine": "已开启，等本机引擎启动",
@@ -110647,7 +110675,7 @@ index ec1a316d..44d2a959 100644
    "systemActionsCanTitle": "能做的",
    "systemActionsCanOpen": "打开应用或链接",
    "systemActionsCanOpenHint": "应用要写包名，不能按名字找",
-@@ -12089,7 +12525,7 @@
+@@ -12089,7 +12548,7 @@
    "systemActionsDisclosureWhatTitle": "能做什么",
    "systemActionsDisclosureWhatBody": "打开应用或链接，打开日历、拨号、分享、导航界面，发通知，写剪贴板，把步骤交还给你。这个版本开通了系统提醒时，还能设闹钟和计时器。",
    "systemActionsDisclosureWhenTitle": "什么时候做",
@@ -110656,7 +110684,7 @@ index ec1a316d..44d2a959 100644
    "systemActionsDisclosureWhoTitle": "发给谁",
    "systemActionsDisclosureWhoBody": "动作的结果会回到对话，发给你选的模型。",
    "systemActionsDisclosureNeverTitle": "不会做什么",
-@@ -12097,7 +12533,7 @@
+@@ -12097,7 +12556,7 @@
    "systemActionsDisclosureStopTitle": "怎么停",
    "systemActionsDisclosureStopBody": "随时在这里关掉。交还提示可以点停止。",
    "systemActionsHandoffTitle": "轮到你来操作",
@@ -110665,7 +110693,7 @@ index ec1a316d..44d2a959 100644
    "systemActionsHandoffFailed": "这次没算上，提示如果还在可以再点一次",
    "systemActionsResultOpened": "已打开界面，还没确认里面的事办完。",
    "systemActionsResultContinued": "你点了继续。这只说明你确认了，不代表其他应用里的操作完成了。",
-@@ -12106,7 +12542,7 @@
+@@ -12106,7 +12565,7 @@
    "systemActionsResultClipboard": "文字已写入剪贴板。",
    "systemActionsResultUnknownDetail": "系统调用可能已经发出，结果未知。不会自动重试，请自己看一下实际状态。",
    "systemActionsResultUnsupported": "鸿蒙版不支持这个动作，没有执行。",
@@ -110674,7 +110702,7 @@ index ec1a316d..44d2a959 100644
    "systemActionsResultUnavailable": "系统操作没开或暂时连不上，没有执行。到「设置 → 系统操作」看看。",
    "systemActionsResultStopped": "已停止。",
    "systemActionsResultTimeout": "等待超时，没有结果。",
-@@ -12789,7 +13225,7 @@
+@@ -12789,7 +13248,7 @@
        }
      }
    },
@@ -110683,7 +110711,7 @@ index ec1a316d..44d2a959 100644
    "tavernStorybookContents": "目录",
    "tavernStorybookChapter": "第 {n} 章",
    "@tavernStorybookChapter": {
-@@ -14579,13 +15015,13 @@
+@@ -14579,13 +15038,13 @@
      }
    },
    "updateSettingsOpenFailed": "没能打开系统设置",
@@ -110699,7 +110727,7 @@ index ec1a316d..44d2a959 100644
    "updateWrongPackage": "不是 DSH 的安装包",
    "updateWrongPackageMessage": "下载到的文件不对，已删除，请稍后重试。",
    "updateDowngradeBlocked": "不能降级安装",
-@@ -14628,7 +15064,7 @@
+@@ -14628,7 +15087,7 @@
    "updateNewVersionFound": "发现新版本",
    "updateReleaseNotes": "更新内容",
    "updateNoReleaseNotes": "这个版本没有写更新说明。",
@@ -110708,7 +110736,7 @@ index ec1a316d..44d2a959 100644
    "updateNoCompatiblePackage": "没有适合本机的安装包",
    "updateDownloading": "正在下载",
    "updateDownloadSource": "经由 {source}",
-@@ -14646,7 +15082,7 @@
+@@ -14646,7 +15105,7 @@
    "updateConfirmInstallNote": "在系统弹窗里确认安装",
    "updatePackageDownloaded": "安装包已下载",
    "updateReadyToInstall": "校验通过，可以安装了。",
@@ -110717,7 +110745,7 @@ index ec1a316d..44d2a959 100644
    "updateAllowInstallMessage": "在系统设置里打开「安装未知应用」，回来后自动继续。",
    "updateOpenReleasePage": "打开发布页",
    "updateUpdateNow": "立即更新",
-@@ -14689,10 +15125,10 @@
+@@ -14689,10 +15148,10 @@
      }
    },
    "usageStatsTitle": "发送匿名使用统计",
@@ -110730,7 +110758,7 @@ index ec1a316d..44d2a959 100644
    "usageUpgradeLearn": "了解",
    "usageUpgradeOff": "关闭",
    "viewArtifactSaved": "已存到 {value}",
-@@ -15401,7 +15837,7 @@
+@@ -15401,7 +15860,7 @@
    "viewTipImageZoom": "看图时双击放大、双指缩放，长按可以保存",
    "viewTipQueuedRecall": "排队中的消息可以撤回到输入框再改",
    "viewTipKeyboard": "接了键盘：Ctrl+Enter 发送，连按两次 Esc 停止",
@@ -110739,7 +110767,7 @@ index ec1a316d..44d2a959 100644
    "viewTipShareSelect": "分享对话时长按再滑动，可以一次选中多条消息",
    "viewTipChartDrag": "回复里的图表可以左右拖动，看每个点的数值",
    "viewTipCopyPath": "改动卡里长按某个文件，可以复制它的路径",
-@@ -15571,7 +16007,7 @@
+@@ -15571,7 +16030,7 @@
        }
      }
    },
@@ -110748,7 +110776,7 @@ index ec1a316d..44d2a959 100644
    "@viewContinueHeader": {
      "placeholders": {
        "value": {
-@@ -15608,7 +16044,7 @@
+@@ -15608,7 +16067,7 @@
    "viewShareNoPermission": "没有存储权限，没能保存",
    "viewShareOpenFailed": "没能打开分享",
    "viewShareLinkFailed": "没能生成链接，稍后再试",
@@ -110757,7 +110785,7 @@ index ec1a316d..44d2a959 100644
    "@viewShareLinkText": {
      "placeholders": {
        "first": {
-@@ -15636,7 +16072,7 @@
+@@ -15636,7 +16095,7 @@
        }
      }
    },
@@ -110766,7 +110794,7 @@ index ec1a316d..44d2a959 100644
    "viewShareWebHint": "任何浏览器都能打开，不用联网",
    "viewShareMarkdownHint": "纯文本，随处可读",
    "viewShareLinkHint": "端到端加密，服务器看不到内容",
-@@ -16257,6 +16693,7 @@
+@@ -16257,6 +16716,7 @@
    "wallpaperBlur": "模糊",
    "wallpaperLighten": "提亮",
    "wallpaperDim": "压暗",
@@ -110774,7 +110802,7 @@ index ec1a316d..44d2a959 100644
    "wallpaperReplace": "更换图片",
    "wallpaperPreview": "预览",
    "wallpaperFooter": "用于首页、对话和抽屉。提亮在浅色模式、压暗在深色模式下各自生效，文字始终清晰。PNG、JPEG、WebP，15 MB 以内",
-@@ -16364,7 +16801,7 @@
+@@ -16364,7 +16824,7 @@
    "workshopAbout": "简介",
    "workshopNoDescription": "作者没有写简介。",
    "workshopSource": "来源",
@@ -110784,7 +110812,7 @@ index ec1a316d..44d2a959 100644
      "placeholders": {
        "version": {
 diff --git a/app/lib/l10n/gen/app_localizations.dart b/app/lib/l10n/gen/app_localizations.dart
-index 05ad2de7..d0b20dfb 100644
+index 05ad2de7..c84dba99 100644
 --- a/app/lib/l10n/gen/app_localizations.dart
 +++ b/app/lib/l10n/gen/app_localizations.dart
 @@ -113,13 +113,13 @@ abstract class L10n {
@@ -112363,7 +112391,7 @@ index 05ad2de7..d0b20dfb 100644
    String get phoneKeepAdbDescription;
  
    /// No description provided for @phoneKeepRestoring.
-@@ -24038,6 +25112,114 @@ abstract class L10n {
+@@ -24038,6 +25112,132 @@ abstract class L10n {
    /// **'任务成功后询问是否存成技能'**
    String get phoneSkillAskAfterSuccess;
  
@@ -112451,6 +112479,24 @@ index 05ad2de7..d0b20dfb 100644
 +  /// **'在{screen}长按 ({xy})'**
 +  String skillTraceStepLong(String screen, String xy);
 +
++  /// No description provided for @skillTraceStepTapByText.
++  ///
++  /// In zh, this message translates to:
++  /// **'在{screen}按文字点「{label}」'**
++  String skillTraceStepTapByText(String screen, String label);
++
++  /// No description provided for @skillTraceStepLongByText.
++  ///
++  /// In zh, this message translates to:
++  /// **'在{screen}按文字长按「{label}」'**
++  String skillTraceStepLongByText(String screen, String label);
++
++  /// No description provided for @skillTraceNoCoord.
++  ///
++  /// In zh, this message translates to:
++  /// **'没录到坐标：回放时按文字找节点，不用数字。'**
++  String get skillTraceNoCoord;
++
 +  /// No description provided for @skillTraceStepSwipe.
 +  ///
 +  /// In zh, this message translates to:
@@ -112478,7 +112524,7 @@ index 05ad2de7..d0b20dfb 100644
    /// No description provided for @phoneSkillAskAfterSuccessHint.
    ///
    /// In zh, this message translates to:
-@@ -24206,6 +25388,96 @@ abstract class L10n {
+@@ -24206,6 +25406,96 @@ abstract class L10n {
    /// **'当前无法处理技能草稿。请检查本机引擎状态后重试。'**
    String get phoneSkillUnavailable;
  
@@ -112575,7 +112621,7 @@ index 05ad2de7..d0b20dfb 100644
    /// No description provided for @phoneModeTitle.
    ///
    /// In zh, this message translates to:
-@@ -24251,7 +25523,7 @@ abstract class L10n {
+@@ -24251,7 +25541,7 @@ abstract class L10n {
    /// No description provided for @phoneModeAutoNote.
    ///
    /// In zh, this message translates to:
@@ -112584,7 +112630,7 @@ index 05ad2de7..d0b20dfb 100644
    String get phoneModeAutoNote;
  
    /// No description provided for @phoneModeAutoUnlockNote.
-@@ -24287,7 +25559,7 @@ abstract class L10n {
+@@ -24287,7 +25577,7 @@ abstract class L10n {
    /// No description provided for @phoneYoursOwnApp.
    ///
    /// In zh, this message translates to:
@@ -112593,7 +112639,7 @@ index 05ad2de7..d0b20dfb 100644
    String get phoneYoursOwnApp;
  
    /// No description provided for @phoneYoursDenyList.
-@@ -24335,13 +25607,13 @@ abstract class L10n {
+@@ -24335,13 +25625,13 @@ abstract class L10n {
    /// No description provided for @phoneUnlockOwnApp.
    ///
    /// In zh, this message translates to:
@@ -112609,7 +112655,7 @@ index 05ad2de7..d0b20dfb 100644
    String get phoneUnlockOwnAppHint;
  
    /// No description provided for @phoneUnlockBusy.
-@@ -24401,7 +25673,7 @@ abstract class L10n {
+@@ -24401,7 +25691,7 @@ abstract class L10n {
    /// No description provided for @phoneUnlockConfirmOwnAppTitle.
    ///
    /// In zh, this message translates to:
@@ -112618,7 +112664,7 @@ index 05ad2de7..d0b20dfb 100644
    String get phoneUnlockConfirmOwnAppTitle;
  
    /// No description provided for @phoneUnlockCanTitle.
-@@ -24485,13 +25757,13 @@ abstract class L10n {
+@@ -24485,13 +25775,13 @@ abstract class L10n {
    /// No description provided for @phoneUnlockOwnAppCan1.
    ///
    /// In zh, this message translates to:
@@ -112634,7 +112680,7 @@ index 05ad2de7..d0b20dfb 100644
    String get phoneUnlockOwnAppCan2;
  
    /// No description provided for @phoneUnlockOwnAppRisk1.
-@@ -24521,7 +25793,7 @@ abstract class L10n {
+@@ -24521,7 +25811,7 @@ abstract class L10n {
    /// No description provided for @phoneUnlockDisclaimer3.
    ///
    /// In zh, this message translates to:
@@ -112643,7 +112689,7 @@ index 05ad2de7..d0b20dfb 100644
    String get phoneUnlockDisclaimer3;
  
    /// No description provided for @phoneUnlockDisclaimer4.
-@@ -25463,7 +26735,7 @@ abstract class L10n {
+@@ -25463,7 +26753,7 @@ abstract class L10n {
    /// No description provided for @pluginsProfileTitle.
    ///
    /// In zh, this message translates to:
@@ -112652,7 +112698,7 @@ index 05ad2de7..d0b20dfb 100644
    String get pluginsProfileTitle;
  
    /// No description provided for @pluginsGistTokenInvalid.
-@@ -26483,7 +27755,7 @@ abstract class L10n {
+@@ -26483,7 +27773,7 @@ abstract class L10n {
    /// No description provided for @pluginsNotificationSettingsFailed.
    ///
    /// In zh, this message translates to:
@@ -112661,7 +112707,7 @@ index 05ad2de7..d0b20dfb 100644
    String get pluginsNotificationSettingsFailed;
  
    /// No description provided for @pluginsSystemNotificationsOff.
-@@ -26951,7 +28223,7 @@ abstract class L10n {
+@@ -26951,7 +28241,7 @@ abstract class L10n {
    /// No description provided for @pluginsPluginShareTitle.
    ///
    /// In zh, this message translates to:
@@ -112670,7 +112716,7 @@ index 05ad2de7..d0b20dfb 100644
    String get pluginsPluginShareTitle;
  
    /// No description provided for @pluginsShareSheetOpenFailed.
-@@ -27371,7 +28643,7 @@ abstract class L10n {
+@@ -27371,7 +28661,7 @@ abstract class L10n {
    /// No description provided for @plugslotsIssueNeedsApp.
    ///
    /// In zh, this message translates to:
@@ -112679,7 +112725,7 @@ index 05ad2de7..d0b20dfb 100644
    String plugslotsIssueNeedsApp(String version);
  
    /// No description provided for @plugslotsIssueNewerProtocol.
-@@ -28217,7 +29489,7 @@ abstract class L10n {
+@@ -28217,7 +29507,7 @@ abstract class L10n {
    /// No description provided for @remoteErrUpdateNeeded.
    ///
    /// In zh, this message translates to:
@@ -112688,7 +112734,7 @@ index 05ad2de7..d0b20dfb 100644
    String get remoteErrUpdateNeeded;
  
    /// No description provided for @remoteErrVersionIncompatible.
-@@ -30773,7 +32045,7 @@ abstract class L10n {
+@@ -30773,7 +32063,7 @@ abstract class L10n {
    /// No description provided for @remotePairNeedsDeepSeekBody.
    ///
    /// In zh, this message translates to:
@@ -112697,7 +112743,7 @@ index 05ad2de7..d0b20dfb 100644
    String get remotePairNeedsDeepSeekBody;
  
    /// No description provided for @remotePairScanHint.
-@@ -30947,7 +32219,7 @@ abstract class L10n {
+@@ -30947,7 +32237,7 @@ abstract class L10n {
    /// No description provided for @remotePairOtherServerBody.
    ///
    /// In zh, this message translates to:
@@ -112706,7 +112752,7 @@ index 05ad2de7..d0b20dfb 100644
    String remotePairOtherServerBody(String server);
  
    /// No description provided for @remotePairSwitchServer.
-@@ -30965,7 +32237,7 @@ abstract class L10n {
+@@ -30965,7 +32255,7 @@ abstract class L10n {
    /// No description provided for @remotePairErrInvalidCode.
    ///
    /// In zh, this message translates to:
@@ -112715,7 +112761,7 @@ index 05ad2de7..d0b20dfb 100644
    String get remotePairErrInvalidCode;
  
    /// No description provided for @remotePairErrOtherServer.
-@@ -31151,7 +32423,7 @@ abstract class L10n {
+@@ -31151,7 +32441,7 @@ abstract class L10n {
    /// No description provided for @riskPetOverlayBody.
    ///
    /// In zh, this message translates to:
@@ -112724,7 +112770,7 @@ index 05ad2de7..d0b20dfb 100644
    String get riskPetOverlayBody;
  
    /// No description provided for @riskPetOverlayAction.
-@@ -31181,25 +32453,25 @@ abstract class L10n {
+@@ -31181,25 +32471,25 @@ abstract class L10n {
    /// No description provided for @askAiAboutApp.
    ///
    /// In zh, this message translates to:
@@ -112754,7 +112800,7 @@ index 05ad2de7..d0b20dfb 100644
    String get askAiQuestionOverview;
  
    /// No description provided for @askAiQuestionPhoneControl.
-@@ -33785,7 +35057,7 @@ abstract class L10n {
+@@ -33785,7 +35075,7 @@ abstract class L10n {
    /// No description provided for @shellSkillInstallPrompt.
    ///
    /// In zh, this message translates to:
@@ -112763,7 +112809,7 @@ index 05ad2de7..d0b20dfb 100644
    String shellSkillInstallPrompt(String skill);
  
    /// No description provided for @shellSkillInstallDirectory.
-@@ -34502,6 +35774,12 @@ abstract class L10n {
+@@ -34502,6 +35792,12 @@ abstract class L10n {
    /// **'通话设置'**
    String get speechCallSettings;
  
@@ -112776,7 +112822,7 @@ index 05ad2de7..d0b20dfb 100644
    /// No description provided for @speechCallPause.
    ///
    /// In zh, this message translates to:
-@@ -34628,16 +35906,262 @@ abstract class L10n {
+@@ -34628,16 +35924,262 @@ abstract class L10n {
    /// **'光球'**
    String get speechCallVisualGlass;
  
@@ -113040,7 +113086,7 @@ index 05ad2de7..d0b20dfb 100644
    String starPromptTitle(int hours);
  
    /// No description provided for @starPromptBody.
-@@ -34673,7 +36197,7 @@ abstract class L10n {
+@@ -34673,7 +36215,7 @@ abstract class L10n {
    /// No description provided for @starSettingsTitle.
    ///
    /// In zh, this message translates to:
@@ -113049,7 +113095,7 @@ index 05ad2de7..d0b20dfb 100644
    String get starSettingsTitle;
  
    /// No description provided for @hubStartPage.
-@@ -34727,7 +36251,7 @@ abstract class L10n {
+@@ -34727,7 +36269,7 @@ abstract class L10n {
    /// No description provided for @stateDiagnosticsSubject.
    ///
    /// In zh, this message translates to:
@@ -113058,7 +113104,7 @@ index 05ad2de7..d0b20dfb 100644
    String get stateDiagnosticsSubject;
  
    /// No description provided for @stateStoragePermission.
-@@ -37037,7 +38561,7 @@ abstract class L10n {
+@@ -37037,7 +38579,7 @@ abstract class L10n {
    /// No description provided for @systemActionsOffScreen.
    ///
    /// In zh, this message translates to:
@@ -113067,7 +113113,7 @@ index 05ad2de7..d0b20dfb 100644
    String get systemActionsOffScreen;
  
    /// No description provided for @systemActionsConnecting.
-@@ -37079,13 +38603,13 @@ abstract class L10n {
+@@ -37079,13 +38621,13 @@ abstract class L10n {
    /// No description provided for @systemActionsOnScreenTitle.
    ///
    /// In zh, this message translates to:
@@ -113083,7 +113129,7 @@ index 05ad2de7..d0b20dfb 100644
    String get systemActionsOnScreenBody;
  
    /// No description provided for @systemActionsCanTitle.
-@@ -37289,7 +38813,7 @@ abstract class L10n {
+@@ -37289,7 +38831,7 @@ abstract class L10n {
    /// No description provided for @systemActionsDisclosureWhenBody.
    ///
    /// In zh, this message translates to:
@@ -113092,7 +113138,7 @@ index 05ad2de7..d0b20dfb 100644
    String get systemActionsDisclosureWhenBody;
  
    /// No description provided for @systemActionsDisclosureWhoTitle.
-@@ -37337,7 +38861,7 @@ abstract class L10n {
+@@ -37337,7 +38879,7 @@ abstract class L10n {
    /// No description provided for @systemActionsHandoffNote.
    ///
    /// In zh, this message translates to:
@@ -113101,7 +113147,7 @@ index 05ad2de7..d0b20dfb 100644
    String get systemActionsHandoffNote;
  
    /// No description provided for @systemActionsHandoffFailed.
-@@ -37391,7 +38915,7 @@ abstract class L10n {
+@@ -37391,7 +38933,7 @@ abstract class L10n {
    /// No description provided for @systemActionsResultOffScreen.
    ///
    /// In zh, this message translates to:
@@ -113110,7 +113156,7 @@ index 05ad2de7..d0b20dfb 100644
    String get systemActionsResultOffScreen;
  
    /// No description provided for @systemActionsResultUnavailable.
-@@ -39413,7 +40937,7 @@ abstract class L10n {
+@@ -39413,7 +40955,7 @@ abstract class L10n {
    /// No description provided for @tavernStorybookMadeWith.
    ///
    /// In zh, this message translates to:
@@ -113119,7 +113165,7 @@ index 05ad2de7..d0b20dfb 100644
    String get tavernStorybookMadeWith;
  
    /// No description provided for @tavernStorybookContents.
-@@ -44387,7 +45911,7 @@ abstract class L10n {
+@@ -44387,7 +45929,7 @@ abstract class L10n {
    /// No description provided for @updateSettingsOpenFailedMessage.
    ///
    /// In zh, this message translates to:
@@ -113128,7 +113174,7 @@ index 05ad2de7..d0b20dfb 100644
    String get updateSettingsOpenFailedMessage;
  
    /// No description provided for @updateInstallCancelled.
-@@ -44423,7 +45947,7 @@ abstract class L10n {
+@@ -44423,7 +45965,7 @@ abstract class L10n {
    /// No description provided for @updateSignatureMismatchMessage.
    ///
    /// In zh, this message translates to:
@@ -113137,7 +113183,7 @@ index 05ad2de7..d0b20dfb 100644
    String get updateSignatureMismatchMessage;
  
    /// No description provided for @updateWrongPackage.
-@@ -44537,7 +46061,7 @@ abstract class L10n {
+@@ -44537,7 +46079,7 @@ abstract class L10n {
    /// No description provided for @updateInstallKeepsData.
    ///
    /// In zh, this message translates to:
@@ -113146,7 +113192,7 @@ index 05ad2de7..d0b20dfb 100644
    String get updateInstallKeepsData;
  
    /// No description provided for @updateNoCompatiblePackage.
-@@ -44603,7 +46127,7 @@ abstract class L10n {
+@@ -44603,7 +46145,7 @@ abstract class L10n {
    /// No description provided for @updateAllowInstall.
    ///
    /// In zh, this message translates to:
@@ -113155,7 +113201,7 @@ index 05ad2de7..d0b20dfb 100644
    String get updateAllowInstall;
  
    /// No description provided for @updateAllowInstallMessage.
-@@ -44735,7 +46259,7 @@ abstract class L10n {
+@@ -44735,7 +46277,7 @@ abstract class L10n {
    /// No description provided for @usageStatsSection.
    ///
    /// In zh, this message translates to:
@@ -113164,7 +113210,7 @@ index 05ad2de7..d0b20dfb 100644
    String get usageStatsSection;
  
    /// No description provided for @usageStatsFooter.
-@@ -44753,7 +46277,7 @@ abstract class L10n {
+@@ -44753,7 +46295,7 @@ abstract class L10n {
    /// No description provided for @usageUpgradeNotice.
    ///
    /// In zh, this message translates to:
@@ -113173,7 +113219,7 @@ index 05ad2de7..d0b20dfb 100644
    String get usageUpgradeNotice;
  
    /// No description provided for @usageUpgradeLearn.
-@@ -45845,7 +47369,7 @@ abstract class L10n {
+@@ -45845,7 +47387,7 @@ abstract class L10n {
    /// No description provided for @viewTipShareIn.
    ///
    /// In zh, this message translates to:
@@ -113182,7 +113228,7 @@ index 05ad2de7..d0b20dfb 100644
    String get viewTipShareIn;
  
    /// No description provided for @viewTipShareSelect.
-@@ -46265,7 +47789,7 @@ abstract class L10n {
+@@ -46265,7 +47807,7 @@ abstract class L10n {
    /// No description provided for @viewContinueHeader.
    ///
    /// In zh, this message translates to:
@@ -113191,7 +113237,7 @@ index 05ad2de7..d0b20dfb 100644
    String viewContinueHeader(String value);
  
    /// No description provided for @viewContinueUser.
-@@ -46361,7 +47885,7 @@ abstract class L10n {
+@@ -46361,7 +47903,7 @@ abstract class L10n {
    /// No description provided for @viewShareLinkText.
    ///
    /// In zh, this message translates to:
@@ -113200,7 +113246,7 @@ index 05ad2de7..d0b20dfb 100644
    String viewShareLinkText(String first, String second);
  
    /// No description provided for @viewShareEmpty.
-@@ -46385,7 +47909,7 @@ abstract class L10n {
+@@ -46385,7 +47927,7 @@ abstract class L10n {
    /// No description provided for @viewShareFileHint.
    ///
    /// In zh, this message translates to:
@@ -113209,7 +113255,7 @@ index 05ad2de7..d0b20dfb 100644
    String get viewShareFileHint;
  
    /// No description provided for @viewShareWebHint.
-@@ -47684,6 +49208,12 @@ abstract class L10n {
+@@ -47684,6 +49226,12 @@ abstract class L10n {
    /// **'压暗'**
    String get wallpaperDim;
  
@@ -113222,7 +113268,7 @@ index 05ad2de7..d0b20dfb 100644
    /// No description provided for @wallpaperReplace.
    ///
    /// In zh, this message translates to:
-@@ -48203,7 +49733,7 @@ abstract class L10n {
+@@ -48203,7 +49751,7 @@ abstract class L10n {
    /// No description provided for @workshopMinApp.
    ///
    /// In zh, this message translates to:
@@ -113232,7 +113278,7 @@ index 05ad2de7..d0b20dfb 100644
  
    /// No description provided for @workshopInstalledVersion.
 diff --git a/app/lib/l10n/gen/app_localizations_en.dart b/app/lib/l10n/gen/app_localizations_en.dart
-index 546fef86..e3f023ce 100644
+index 546fef86..836d48af 100644
 --- a/app/lib/l10n/gen/app_localizations_en.dart
 +++ b/app/lib/l10n/gen/app_localizations_en.dart
 @@ -1707,6 +1707,321 @@ class L10nEn extends L10n {
@@ -113601,16 +113647,13 @@ index 546fef86..e3f023ce 100644
    @override
    String get phoneControlRules => 'Rules';
  
-@@ -13408,172 +13735,430 @@ class L10nEn extends L10n {
-   }
+@@ -13412,168 +13739,426 @@ class L10nEn extends L10n {
+       'Uses a fixed local target for launch, tree reading, one button tap, ASCII and Chinese ACTION_SET_TEXT replacement/readback, local pattern capture and limited controlled refresh. This does not measure FPS or smoothness. Finite MAIN samples cannot prove there was no disturbance between samples. OCR, touch reception, scrolling and back are not tested. Cleanup alone does not prove a display was created.';
  
    @override
--  String get phoneSelfCheckTargetC2Scope =>
--      'Uses a fixed local target for launch, tree reading, one button tap, ASCII and Chinese ACTION_SET_TEXT replacement/readback, local pattern capture and limited controlled refresh. This does not measure FPS or smoothness. Finite MAIN samples cannot prove there was no disturbance between samples. OCR, touch reception, scrolling and back are not tested. Cleanup alone does not prove a display was created.';
-+  String get phoneSelfCheckTargetC2Scope =>
-+      'Uses a fixed local target for launch, tree reading, one button tap, ASCII and Chinese ACTION_SET_TEXT replacement/readback, local pattern capture and limited controlled refresh. This does not measure FPS or smoothness. Finite MAIN samples cannot prove there was no disturbance between samples. OCR, touch reception, scrolling and back are not tested. Cleanup alone does not prove a display was created.';
-+
-+  @override
+-  String phoneTaskWaiting(int taskId) {
+-    return 'Task $taskId · Waiting for resources';
+-  }
 +  String phoneTaskWaiting(int taskId) {
 +    return 'Task $taskId · Waiting for resources';
 +  }
@@ -113849,65 +113892,62 @@ index 546fef86..e3f023ce 100644
 +
 +  @override
 +  String get deviceUnlockReasonNoCredential => 'No lock-screen credential saved yet';
- 
-   @override
--  String phoneTaskWaiting(int taskId) {
--    return 'Task $taskId · Waiting for resources';
--  }
++
++  @override
 +  String get deviceUnlockReasonEnter => 'The system rejected the credential (wrong PIN/password, or wrong kind)';
++
++  @override
++  String get deviceUnlockReasonStillLocked => 'Still locked after entering (wrong credential, or no input field shown)';
++
++  @override
++  String get deviceUnlockReasonUnknown => 'Unknown reason; see the auto-unlock entry in recent actions';
++
++  @override
++  String get teachTitle => 'Teach Kongkong';
  
    @override
 -  String phoneTaskWaitingApp(String packageName, int seconds) {
 -    return 'Waiting for app $packageName · $seconds seconds elapsed.';
 -  }
-+  String get deviceUnlockReasonStillLocked => 'Still locked after entering (wrong credential, or no input field shown)';
++  String get teachNote =>
++      'Tap \"Start demo\", do the task on your phone once, then come back and tap \"End demo\". Kongkong turns your steps into a skill.';
  
    @override
 -  String phoneTaskWaitingUnknown(int seconds) {
 -    return 'Waiting for the interface (app identity unconfirmed) · $seconds seconds elapsed.';
 -  }
-+  String get deviceUnlockReasonUnknown => 'Unknown reason; see the auto-unlock entry in recent actions';
++  String get teachGoalHint => 'What do you want to teach? e.g. Order a milk tea on Meituan';
  
    @override
 -  String phoneTaskWaitingScreen(String screen, int seconds) {
 -    return 'Waiting for $screen · $seconds seconds elapsed.';
 -  }
-+  String get teachTitle => 'Teach Kongkong';
- 
-   @override
--  String get phoneTaskMainResource => 'the main screen';
-+  String get teachNote =>
-+      'Tap \"Start demo\", do the task on your phone once, then come back and tap \"End demo\". Kongkong turns your steps into a skill.';
- 
-   @override
--  String get phoneTaskBackgroundResource => 'the background screen';
-+  String get teachGoalHint => 'What do you want to teach? e.g. Order a milk tea on Meituan';
- 
-   @override
--  String get phoneInterruptionTitle => 'Previous phone tasks did not confirm completion';
 +  String get teachStart => 'Start demo';
  
    @override
--  String get phoneInterruptionLoading => 'Reading interrupted task records…';
+-  String get phoneTaskMainResource => 'the main screen';
 +  String get teachNeedGoal => 'Write what you want to teach first';
+ 
+   @override
+-  String get phoneTaskBackgroundResource => 'the background screen';
++  String get teachSecretGoal => 'Passwords or codes cannot appear in the goal';
+ 
+   @override
+-  String get phoneInterruptionTitle => 'Previous phone tasks did not confirm completion';
++  String get teachBusy => 'The previous demo is still running';
+ 
+   @override
+-  String get phoneInterruptionLoading => 'Reading interrupted task records…';
++  String get teachUnavailable => 'Teaching is not ready';
  
    @override
 -  String get phoneInterruptionStorageError =>
 -      'Task completion records could not be saved or read. Retry; this does not mean background resources were released.';
-+  String get teachSecretGoal => 'Passwords or codes cannot appear in the goal';
++  String get teachRecording => 'Recording';
  
    @override
 -  String phoneInterruptionHint(int count) {
 -    return '$count tasks were interrupted or could not save completion. Actions may already have taken effect. Check first. Acknowledging only confirms you saw this notice; it does not resume actions or prove background resources were released.';
-+  String get teachBusy => 'The previous demo is still running';
-+
-+  @override
-+  String get teachUnavailable => 'Teaching is not ready';
-+
-+  @override
-+  String get teachRecording => 'Recording';
-+
-+  @override
 +  String teachRecordingSub(int count, String extra) {
 +    return '$count steps$extra';
    }
@@ -114106,7 +114146,7 @@ index 546fef86..e3f023ce 100644
  
    @override
    String get phoneTaskResultReady => 'Task complete · View result';
-@@ -13702,6 +14287,77 @@ class L10nEn extends L10n {
+@@ -13702,6 +14287,90 @@ class L10nEn extends L10n {
    @override
    String get phoneSkillAskAfterSuccess => 'Ask to save a skill after a successful task';
  
@@ -114166,6 +114206,19 @@ index 546fef86..e3f023ce 100644
 +  }
 +
 +  @override
++  String skillTraceStepTapByText(String screen, String label) {
++    return 'Tap “$label” by text on $screen';
++  }
++
++  @override
++  String skillTraceStepLongByText(String screen, String label) {
++    return 'Long-press “$label” by text on $screen';
++  }
++
++  @override
++  String get skillTraceNoCoord => 'No coordinates recorded: replay finds the text instead of numbers.';
++
++  @override
 +  String skillTraceStepSwipe(String screen, String from, String to, String ms) {
 +    return 'Swipe ($from) → ($to) on $screen, ${ms}ms';
 +  }
@@ -114184,7 +114237,7 @@ index 546fef86..e3f023ce 100644
    @override
    String get phoneSkillAskAfterSuccessHint =>
        'Off by default. A newly completed task asks once while this page is visible. You can also choose a task manually.';
-@@ -13800,6 +14456,52 @@ class L10nEn extends L10n {
+@@ -13800,6 +14469,52 @@ class L10nEn extends L10n {
    @override
    String get phoneSkillUnavailable => 'Skill drafts are unavailable. Check the local engine state and try again.';
  
@@ -114237,7 +114290,7 @@ index 546fef86..e3f023ce 100644
    @override
    String get phoneModeTitle => 'How DSH confirms';
  
-@@ -19818,6 +20520,9 @@ class L10nEn extends L10n {
+@@ -19818,6 +20533,9 @@ class L10nEn extends L10n {
    @override
    String get speechCallSettings => 'Call settings';
  
@@ -114247,7 +114300,7 @@ index 546fef86..e3f023ce 100644
    @override
    String get speechCallPause => 'Pause before she answers';
  
-@@ -19883,9 +20588,138 @@ class L10nEn extends L10n {
+@@ -19883,9 +20601,138 @@ class L10nEn extends L10n {
    @override
    String get speechCallVisualGlass => 'Orb';
  
@@ -114386,7 +114439,7 @@ index 546fef86..e3f023ce 100644
    @override
    String starPromptTitle(int hours) {
      String _temp0 = intl.Intl.pluralLogic(
-@@ -27559,6 +28393,9 @@ class L10nEn extends L10n {
+@@ -27559,6 +28406,9 @@ class L10nEn extends L10n {
    @override
    String get wallpaperDim => 'Dim';
  
@@ -114397,7 +114450,7 @@ index 546fef86..e3f023ce 100644
    String get wallpaperReplace => 'Replace picture';
  
 diff --git a/app/lib/l10n/gen/app_localizations_zh.dart b/app/lib/l10n/gen/app_localizations_zh.dart
-index c66b20de..4f400010 100644
+index c66b20de..45e396fd 100644
 --- a/app/lib/l10n/gen/app_localizations_zh.dart
 +++ b/app/lib/l10n/gen/app_localizations_zh.dart
 @@ -19,10 +19,10 @@ class L10nZh extends L10n {
@@ -115094,30 +115147,28 @@ index c66b20de..4f400010 100644
        'input_probe': '触摸接收核验',
        'launch': '应用启动',
        'tree': '控件树',
-@@ -12709,188 +13030,436 @@ class L10nZh extends L10n {
+@@ -12710,7 +13031,7 @@ class L10nZh extends L10n {
+ 
+   @override
+   String get phoneSelfCheckTargetScope =>
+-      '使用普通临时后台屏和固定本地目标，检查启动、控件树及一次按钮点击。文字、滚动、截图和 OCR 未测试；主屏只记录实际观察到的受扰失败，不提供通过结论。仅清理完成不证明曾创建后台屏。';
++      '使用普通临时虚拟屏和固定本地目标，检查启动、控件树及一次按钮点击。文字、滚动、截图和 OCR 未测试；主屏只记录实际观察到的受扰失败，不提供通过结论。仅清理完成不证明曾创建虚拟屏。';
+ 
+   @override
+   String get phoneSelfCheckProfileChoice => '选择下次自检（不会改变下方报告）';
+@@ -12727,170 +13048,418 @@ class L10nZh extends L10n {
    }
  
    @override
--  String get phoneSelfCheckTargetScope =>
--      '使用普通临时后台屏和固定本地目标，检查启动、控件树及一次按钮点击。文字、滚动、截图和 OCR 未测试；主屏只记录实际观察到的受扰失败，不提供通过结论。仅清理完成不证明曾创建后台屏。';
-+  String get phoneSelfCheckTargetScope =>
-+      '使用普通临时虚拟屏和固定本地目标，检查启动、控件树及一次按钮点击。文字、滚动、截图和 OCR 未测试；主屏只记录实际观察到的受扰失败，不提供通过结论。仅清理完成不证明曾创建虚拟屏。';
-+
-+  @override
-+  String get phoneSelfCheckProfileChoice => '选择下次自检（不会改变下方报告）';
-+
-+  @override
-+  String phoneSelfCheckProfile(String profile) {
-+    String _temp0 = intl.Intl.selectLogic(profile, {
-+      'probe_b': '输入接收探针（B）',
-+      'target_c1': '固定目标自检（C1）',
-+      'target_c2': '固定输入与画面自检（C2）',
-+      'other': '未知模式',
-+    });
-+    return '$_temp0';
-+  }
-+
-+  @override
+-  String phoneSelfCheckReportProfile(String profile) {
+-    String _temp0 = intl.Intl.selectLogic(profile, {
+-      'probe_b': '本次报告：输入接收探针（B）',
+-      'target_c1': '本次报告：固定目标（C1）',
+-      'target_c2': '本次报告：固定输入与画面（C2）',
+-      'other': '本次报告模式未确认',
+-    });
+-    return '$_temp0';
+-  }
 +  String phoneSelfCheckReportProfile(String profile) {
 +    String _temp0 = intl.Intl.selectLogic(profile, {
 +      'probe_b': '本次报告：输入接收探针（B）',
@@ -115350,87 +115401,68 @@ index c66b20de..4f400010 100644
 +
 +  @override
 +  String get deviceUnlockReasonWake => '屏幕没亮起来';
- 
-   @override
--  String get phoneSelfCheckProfileChoice => '选择下次自检（不会改变下方报告）';
++
++  @override
 +  String get deviceUnlockReasonNoCredential => '还没存锁屏凭据';
- 
-   @override
--  String phoneSelfCheckProfile(String profile) {
--    String _temp0 = intl.Intl.selectLogic(profile, {
--      'probe_b': '输入接收探针（B）',
--      'target_c1': '固定目标自检（C1）',
--      'target_c2': '固定输入与画面自检（C2）',
--      'other': '未知模式',
--    });
--    return '$_temp0';
--  }
++
++  @override
 +  String get deviceUnlockReasonEnter => '输入凭据被系统拒绝（PIN/密码可能不对，或类型选错）';
- 
-   @override
--  String phoneSelfCheckReportProfile(String profile) {
--    String _temp0 = intl.Intl.selectLogic(profile, {
--      'probe_b': '本次报告：输入接收探针（B）',
--      'target_c1': '本次报告：固定目标（C1）',
--      'target_c2': '本次报告：固定输入与画面（C2）',
--      'other': '本次报告模式未确认',
--    });
--    return '$_temp0';
--  }
-+  String get deviceUnlockReasonStillLocked => '输入后仍锁着（凭据可能不对，或锁屏页没露出输入框）';
  
    @override
 -  String get phoneSelfCheckTargetC2Scope =>
 -      '使用固定本机目标核验启动、控件树、单次按钮点按、ASCII／中文 ACTION_SET_TEXT 整框替换与回读、本地图样截图和有限受控刷新；不衡量 FPS 或流畅度。有限主屏样本不能证明采样间全程无扰。OCR、触摸接收探针、滚动和返回不在本次范围。仅清理完成也不证明曾创建展示屏。';
-+  String get deviceUnlockReasonUnknown => '原因未知，请看最近操作里的自动解锁记录';
++  String get deviceUnlockReasonStillLocked => '输入后仍锁着（凭据可能不对，或锁屏页没露出输入框）';
  
    @override
 -  String phoneTaskWaiting(int taskId) {
 -    return '任务 $taskId · 等待资源';
 -  }
-+  String get teachTitle => '教空空';
++  String get deviceUnlockReasonUnknown => '原因未知，请看最近操作里的自动解锁记录';
  
    @override
 -  String phoneTaskWaitingApp(String packageName, int seconds) {
 -    return '等待应用 $packageName，已等待 $seconds 秒。';
 -  }
-+  String get teachNote => '点「开始示范」后，去手机上做一遍你要教的操作，做完回来点「结束示范」，空空会把步骤整理成技能。';
++  String get teachTitle => '教空空';
  
    @override
 -  String phoneTaskWaitingUnknown(int seconds) {
 -    return '等待界面资源（应用身份未确认），已等待 $seconds 秒。';
 -  }
-+  String get teachGoalHint => '这次要教空空做什么？比如：在美团下一单奶茶';
++  String get teachNote => '点「开始示范」后，去手机上做一遍你要教的操作，做完回来点「结束示范」，空空会把步骤整理成技能。';
  
    @override
 -  String phoneTaskWaitingScreen(String screen, int seconds) {
 -    return '等待$screen，已等待 $seconds 秒。';
 -  }
-+  String get teachStart => '开始示范';
++  String get teachGoalHint => '这次要教空空做什么？比如：在美团下一单奶茶';
  
    @override
 -  String get phoneTaskMainResource => '主屏';
-+  String get teachNeedGoal => '先写一句要教什么';
++  String get teachStart => '开始示范';
  
    @override
 -  String get phoneTaskBackgroundResource => '后台屏';
-+  String get teachSecretGoal => '目标里不能带密码、验证码这类内容';
++  String get teachNeedGoal => '先写一句要教什么';
  
    @override
 -  String get phoneInterruptionTitle => '上次手机任务未确认结束';
-+  String get teachBusy => '上一次示范还没结束';
++  String get teachSecretGoal => '目标里不能带密码、验证码这类内容';
  
    @override
 -  String get phoneInterruptionLoading => '正在读取任务中断记录…';
-+  String get teachUnavailable => '录制功能未就绪';
++  String get teachBusy => '上一次示范还没结束';
  
    @override
 -  String get phoneInterruptionStorageError => '无法保存或读取任务结束记录。请重试；这不表示后台资源已清理。';
-+  String get teachRecording => '正在录制';
++  String get teachUnavailable => '录制功能未就绪';
  
    @override
 -  String phoneInterruptionHint(int count) {
 -    return '有 $count 个任务中断或未能保存结束状态，操作结果可能已发生。请先核对；确认仅表示看过提示，不会恢复操作或证明后台资源已清理。';
++  String get teachRecording => '正在录制';
++
++  @override
 +  String teachRecordingSub(int count, String extra) {
 +    return '已记录 $count 步$extra';
    }
@@ -115670,7 +115702,7 @@ index c66b20de..4f400010 100644
  
    @override
    String get phoneKeepRestoring => '正在重新连接';
-@@ -13010,6 +13579,74 @@ class L10nZh extends L10n {
+@@ -13010,6 +13579,87 @@ class L10nZh extends L10n {
    @override
    String get phoneSkillAskAfterSuccess => '任务成功后询问是否存成技能';
  
@@ -115727,6 +115759,19 @@ index c66b20de..4f400010 100644
 +  }
 +
 +  @override
++  String skillTraceStepTapByText(String screen, String label) {
++    return '在$screen按文字点「$label」';
++  }
++
++  @override
++  String skillTraceStepLongByText(String screen, String label) {
++    return '在$screen按文字长按「$label」';
++  }
++
++  @override
++  String get skillTraceNoCoord => '没录到坐标：回放时按文字找节点，不用数字。';
++
++  @override
 +  String skillTraceStepSwipe(String screen, String from, String to, String ms) {
 +    return '在$screen从 ($from) 滑到 ($to)，用时 ${ms}ms';
 +  }
@@ -115745,7 +115790,7 @@ index c66b20de..4f400010 100644
    @override
    String get phoneSkillAskAfterSuccessHint => '默认关闭。此页可见时，新完成的任务会询问一次；也可随时手动选择。';
  
-@@ -13098,6 +13735,51 @@ class L10nZh extends L10n {
+@@ -13098,6 +13748,51 @@ class L10nZh extends L10n {
    @override
    String get phoneSkillUnavailable => '当前无法处理技能草稿。请检查本机引擎状态后重试。';
  
@@ -115797,7 +115842,7 @@ index c66b20de..4f400010 100644
    @override
    String get phoneModeTitle => '选择确认方式';
  
-@@ -13120,7 +13802,7 @@ class L10nZh extends L10n {
+@@ -13120,7 +13815,7 @@ class L10nZh extends L10n {
    String get phoneModeAutoNoteTitle => '这些仍由你来操作';
  
    @override
@@ -115806,7 +115851,7 @@ index c66b20de..4f400010 100644
  
    @override
    String get phoneModeAutoUnlockNote => '如需让 AI 操作系统设置、密码等，可在 设置 › 手机操控 › 解除限制 中开启。';
-@@ -13138,7 +13820,7 @@ class L10nZh extends L10n {
+@@ -13138,7 +13833,7 @@ class L10nZh extends L10n {
    String get phoneYoursSecrets => '密码和验证码';
  
    @override
@@ -115815,7 +115860,7 @@ index c66b20de..4f400010 100644
  
    @override
    String get phoneYoursDenyList => '应用名单里「不碰」的 App，默认含银行、支付类';
-@@ -13162,10 +13844,10 @@ class L10nZh extends L10n {
+@@ -13162,10 +13857,10 @@ class L10nZh extends L10n {
    String get phoneUnlockSecretsHint => '填写密码、验证码和支付密码';
  
    @override
@@ -115828,7 +115873,7 @@ index c66b20de..4f400010 100644
  
    @override
    String get phoneUnlockBusy => '任务进行中，结束后才能开启';
-@@ -13198,7 +13880,7 @@ class L10nZh extends L10n {
+@@ -13198,7 +13893,7 @@ class L10nZh extends L10n {
    String get phoneUnlockConfirmSecretsTitle => '允许 AI 填写密码和验证码？';
  
    @override
@@ -115837,7 +115882,7 @@ index c66b20de..4f400010 100644
  
    @override
    String get phoneUnlockCanTitle => '开启后，AI 可以';
-@@ -13240,10 +13922,10 @@ class L10nZh extends L10n {
+@@ -13240,10 +13935,10 @@ class L10nZh extends L10n {
    String get phoneUnlockSecretsRisk2 => '可能完成你并不想要的付款或转账';
  
    @override
@@ -115850,7 +115895,7 @@ index c66b20de..4f400010 100644
  
    @override
    String get phoneUnlockOwnAppRisk1 => '恶意指令可能诱导 AI 批准它自己发起的操作，或关掉确认';
-@@ -13258,7 +13940,7 @@ class L10nZh extends L10n {
+@@ -13258,7 +13953,7 @@ class L10nZh extends L10n {
    String get phoneUnlockDisclaimer2 => 'AI 可能被网页、消息或文件中的内容误导。';
  
    @override
@@ -115859,7 +115904,7 @@ index c66b20de..4f400010 100644
  
    @override
    String get phoneUnlockDisclaimer4 => '建议只在需要时临时开启，用完关闭。';
-@@ -13757,7 +14439,7 @@ class L10nZh extends L10n {
+@@ -13757,7 +14452,7 @@ class L10nZh extends L10n {
    String get pluginsFileWriteFailed => '没能写入文件';
  
    @override
@@ -115868,7 +115913,7 @@ index c66b20de..4f400010 100644
  
    @override
    String get pluginsGistTokenInvalid => 'GitHub 令牌无效或没有 Gist 权限';
-@@ -14341,7 +15023,7 @@ class L10nZh extends L10n {
+@@ -14341,7 +15036,7 @@ class L10nZh extends L10n {
    String get pluginsNotifications => '通知';
  
    @override
@@ -115877,7 +115922,7 @@ index c66b20de..4f400010 100644
  
    @override
    String get pluginsSystemNotificationsOff => '系统通知已关闭';
-@@ -14595,7 +15277,7 @@ class L10nZh extends L10n {
+@@ -14595,7 +15290,7 @@ class L10nZh extends L10n {
    String get pluginsShareOpenFailed => '没能打开这个分享码';
  
    @override
@@ -115886,7 +115931,7 @@ index c66b20de..4f400010 100644
  
    @override
    String get pluginsShareSheetOpenFailed => '没能打开分享';
-@@ -14855,7 +15537,7 @@ class L10nZh extends L10n {
+@@ -14855,7 +15550,7 @@ class L10nZh extends L10n {
  
    @override
    String plugslotsIssueNeedsApp(String version) {
@@ -115895,7 +115940,7 @@ index c66b20de..4f400010 100644
    }
  
    @override
-@@ -15338,7 +16020,7 @@ class L10nZh extends L10n {
+@@ -15338,7 +16033,7 @@ class L10nZh extends L10n {
    String get remoteErrHostNotOwned => '主机不在你的 DSH Remote 账号下';
  
    @override
@@ -115904,7 +115949,7 @@ index c66b20de..4f400010 100644
  
    @override
    String get remoteErrVersionIncompatible => '主机上的 DSH 或远程插件需要更新';
-@@ -16772,7 +17454,7 @@ class L10nZh extends L10n {
+@@ -16772,7 +17467,7 @@ class L10nZh extends L10n {
    String get remotePairNeedsDeepSeek => '先登录 DeepSeek 账号';
  
    @override
@@ -115913,7 +115958,7 @@ index c66b20de..4f400010 100644
  
    @override
    String get remotePairScanHint => '对准电脑上 Remote 插件显示的配对二维码';
-@@ -16866,7 +17548,7 @@ class L10nZh extends L10n {
+@@ -16866,7 +17561,7 @@ class L10nZh extends L10n {
  
    @override
    String remotePairOtherServerBody(String server) {
@@ -115922,7 +115967,7 @@ index c66b20de..4f400010 100644
    }
  
    @override
-@@ -16876,7 +17558,7 @@ class L10nZh extends L10n {
+@@ -16876,7 +17571,7 @@ class L10nZh extends L10n {
    String get remotePairScanAgain => '重新扫码';
  
    @override
@@ -115931,7 +115976,7 @@ index c66b20de..4f400010 100644
  
    @override
    String get remotePairErrOtherServer => '这个二维码来自另一个 Remote 服务器';
-@@ -16971,7 +17653,7 @@ class L10nZh extends L10n {
+@@ -16971,7 +17666,7 @@ class L10nZh extends L10n {
    String get riskPetOverlayTitle => '显示在其他应用上层？';
  
    @override
@@ -115940,7 +115985,7 @@ index c66b20de..4f400010 100644
  
    @override
    String get riskPetOverlayAction => '去设置';
-@@ -16987,19 +17669,19 @@ class L10nZh extends L10n {
+@@ -16987,19 +17682,19 @@ class L10nZh extends L10n {
  
    @override
    String askAiAboutApp(String question) {
@@ -115964,7 +116009,7 @@ index c66b20de..4f400010 100644
  
    @override
    String get askAiQuestionPhoneControl => '手机操控是怎么工作的？有什么风险？';
-@@ -18389,7 +19071,7 @@ class L10nZh extends L10n {
+@@ -18389,7 +19084,7 @@ class L10nZh extends L10n {
  
    @override
    String shellSkillInstallPrompt(String skill) {
@@ -115973,7 +116018,7 @@ index c66b20de..4f400010 100644
    }
  
    @override
-@@ -18775,6 +19457,9 @@ class L10nZh extends L10n {
+@@ -18775,6 +19470,9 @@ class L10nZh extends L10n {
    @override
    String get speechCallSettings => '通话设置';
  
@@ -115983,7 +116028,7 @@ index c66b20de..4f400010 100644
    @override
    String get speechCallPause => '停顿多久算说完';
  
-@@ -18838,17 +19523,140 @@ class L10nZh extends L10n {
+@@ -18838,17 +19536,140 @@ class L10nZh extends L10n {
    @override
    String get speechCallVisualGlass => '光球';
  
@@ -116127,7 +116172,7 @@ index c66b20de..4f400010 100644
      );
      return '$_temp0';
    }
-@@ -18869,7 +19677,7 @@ class L10nZh extends L10n {
+@@ -18869,7 +19690,7 @@ class L10nZh extends L10n {
    String get starPromptLater => '下次再说';
  
    @override
@@ -116136,7 +116181,7 @@ index c66b20de..4f400010 100644
  
    @override
    String get hubStartPage => '起始页';
-@@ -18898,7 +19706,7 @@ class L10nZh extends L10n {
+@@ -18898,7 +19719,7 @@ class L10nZh extends L10n {
    String get phoneStartupPortNotReady => '已收到启动标记，但本机服务端口尚未就绪，请查看日志';
  
    @override
@@ -116145,7 +116190,7 @@ index c66b20de..4f400010 100644
  
    @override
    String get stateStoragePermission => '没有存储权限，存不进「下载」';
-@@ -20159,7 +20967,7 @@ class L10nZh extends L10n {
+@@ -20159,7 +20980,7 @@ class L10nZh extends L10n {
    String get systemActionsWaitingEngine => '已开启，等本机引擎启动';
  
    @override
@@ -116154,7 +116199,7 @@ index c66b20de..4f400010 100644
  
    @override
    String get systemActionsConnecting => '正在连接';
-@@ -20180,10 +20988,10 @@ class L10nZh extends L10n {
+@@ -20180,10 +21001,10 @@ class L10nZh extends L10n {
    String get systemActionsRemoteHint => '系统操作只在本机引擎的对话里有效';
  
    @override
@@ -116167,7 +116212,7 @@ index c66b20de..4f400010 100644
  
    @override
    String get systemActionsCanTitle => '能做的';
-@@ -20285,7 +21093,7 @@ class L10nZh extends L10n {
+@@ -20285,7 +21106,7 @@ class L10nZh extends L10n {
    String get systemActionsDisclosureWhenTitle => '什么时候做';
  
    @override
@@ -116176,7 +116221,7 @@ index c66b20de..4f400010 100644
  
    @override
    String get systemActionsDisclosureWhoTitle => '发给谁';
-@@ -20309,7 +21117,7 @@ class L10nZh extends L10n {
+@@ -20309,7 +21130,7 @@ class L10nZh extends L10n {
    String get systemActionsHandoffTitle => '轮到你来操作';
  
    @override
@@ -116185,7 +116230,7 @@ index c66b20de..4f400010 100644
  
    @override
    String get systemActionsHandoffFailed => '这次没算上，提示如果还在可以再点一次';
-@@ -20336,7 +21144,7 @@ class L10nZh extends L10n {
+@@ -20336,7 +21157,7 @@ class L10nZh extends L10n {
    String get systemActionsResultUnsupported => '鸿蒙版不支持这个动作，没有执行。';
  
    @override
@@ -116194,7 +116239,7 @@ index c66b20de..4f400010 100644
  
    @override
    String get systemActionsResultUnavailable => '系统操作没开或暂时连不上，没有执行。到「设置 → 系统操作」看看。';
-@@ -21440,7 +22248,7 @@ class L10nZh extends L10n {
+@@ -21440,7 +22261,7 @@ class L10nZh extends L10n {
    }
  
    @override
@@ -116203,7 +116248,7 @@ index c66b20de..4f400010 100644
  
    @override
    String get tavernStorybookContents => '目录';
-@@ -24200,7 +25008,7 @@ class L10nZh extends L10n {
+@@ -24200,7 +25021,7 @@ class L10nZh extends L10n {
    String get updateSettingsOpenFailed => '没能打开系统设置';
  
    @override
@@ -116212,7 +116257,7 @@ index c66b20de..4f400010 100644
  
    @override
    String get updateInstallCancelled => '已取消安装';
-@@ -24218,7 +25026,7 @@ class L10nZh extends L10n {
+@@ -24218,7 +25039,7 @@ class L10nZh extends L10n {
    String get updateSignatureMismatch => '签名不一致，不能直接覆盖';
  
    @override
@@ -116221,7 +116266,7 @@ index c66b20de..4f400010 100644
  
    @override
    String get updateWrongPackage => '不是 DSH 的安装包';
-@@ -24281,7 +25089,7 @@ class L10nZh extends L10n {
+@@ -24281,7 +25102,7 @@ class L10nZh extends L10n {
    String get updateNoReleaseNotes => '这个版本没有写更新说明。';
  
    @override
@@ -116230,7 +116275,7 @@ index c66b20de..4f400010 100644
  
    @override
    String get updateNoCompatiblePackage => '没有适合本机的安装包';
-@@ -24316,7 +25124,7 @@ class L10nZh extends L10n {
+@@ -24316,7 +25137,7 @@ class L10nZh extends L10n {
    String get updateReadyToInstall => '校验通过，可以安装了。';
  
    @override
@@ -116239,7 +116284,7 @@ index c66b20de..4f400010 100644
  
    @override
    String get updateAllowInstallMessage => '在系统设置里打开「安装未知应用」，回来后自动继续。';
-@@ -24389,7 +25197,7 @@ class L10nZh extends L10n {
+@@ -24389,7 +25210,7 @@ class L10nZh extends L10n {
    String get usageStatsTitle => '发送匿名使用统计';
  
    @override
@@ -116248,7 +116293,7 @@ index c66b20de..4f400010 100644
  
    @override
    String get usageStatsFooter =>
-@@ -24399,7 +25207,7 @@ class L10nZh extends L10n {
+@@ -24399,7 +25220,7 @@ class L10nZh extends L10n {
    String get usageNoticeBody => '不含对话和个人信息，可随时关闭';
  
    @override
@@ -116257,7 +116302,7 @@ index c66b20de..4f400010 100644
  
    @override
    String get usageUpgradeLearn => '了解';
-@@ -25081,7 +25889,7 @@ class L10nZh extends L10n {
+@@ -25081,7 +25902,7 @@ class L10nZh extends L10n {
    String get viewTipKeyboard => '接了键盘：Ctrl+Enter 发送，连按两次 Esc 停止';
  
    @override
@@ -116266,7 +116311,7 @@ index c66b20de..4f400010 100644
  
    @override
    String get viewTipShareSelect => '分享对话时长按再滑动，可以一次选中多条消息';
-@@ -25318,7 +26126,7 @@ class L10nZh extends L10n {
+@@ -25318,7 +26139,7 @@ class L10nZh extends L10n {
  
    @override
    String viewContinueHeader(String value) {
@@ -116275,7 +116320,7 @@ index c66b20de..4f400010 100644
    }
  
    @override
-@@ -25372,7 +26180,7 @@ class L10nZh extends L10n {
+@@ -25372,7 +26193,7 @@ class L10nZh extends L10n {
  
    @override
    String viewShareLinkText(String first, String second) {
@@ -116284,7 +116329,7 @@ index c66b20de..4f400010 100644
    }
  
    @override
-@@ -25389,7 +26197,7 @@ class L10nZh extends L10n {
+@@ -25389,7 +26210,7 @@ class L10nZh extends L10n {
    }
  
    @override
@@ -116293,7 +116338,7 @@ index c66b20de..4f400010 100644
  
    @override
    String get viewShareWebHint => '任何浏览器都能打开，不用联网';
-@@ -26148,6 +26956,9 @@ class L10nZh extends L10n {
+@@ -26148,6 +26969,9 @@ class L10nZh extends L10n {
    @override
    String get wallpaperDim => '压暗';
  
@@ -116303,7 +116348,7 @@ index c66b20de..4f400010 100644
    @override
    String get wallpaperReplace => '更换图片';
  
-@@ -26414,7 +27225,7 @@ class L10nZh extends L10n {
+@@ -26414,7 +27238,7 @@ class L10nZh extends L10n {
  
    @override
    String workshopMinApp(String version) {
@@ -117094,10 +117139,10 @@ index 0f54347f..a3a3b188 100644
    "phoneKeepWaiting": "等通道可用后再连",
    "phoneKeepWaitingService": "等所选服务运行后再连",
 diff --git a/app/lib/l10n/parts/phone_skill_en.arb b/app/lib/l10n/parts/phone_skill_en.arb
-index f446e849..491b431b 100644
+index f446e849..54fa7a7b 100644
 --- a/app/lib/l10n/parts/phone_skill_en.arb
 +++ b/app/lib/l10n/parts/phone_skill_en.arb
-@@ -2,6 +2,91 @@
+@@ -2,6 +2,114 @@
    "@@locale": "en",
    "phoneSkillSectionTitle": "Completed tasks and skills",
    "phoneSkillAskAfterSuccess": "Ask to save a skill after a successful task",
@@ -117156,6 +117201,29 @@ index f446e849..491b431b 100644
 +      }
 +    }
 +  },
++  "skillTraceStepTapByText": "Tap “{label}” by text on {screen}",
++  "@skillTraceStepTapByText": {
++    "placeholders": {
++      "screen": {
++        "type": "String"
++      },
++      "label": {
++        "type": "String"
++      }
++    }
++  },
++  "skillTraceStepLongByText": "Long-press “{label}” by text on {screen}",
++  "@skillTraceStepLongByText": {
++    "placeholders": {
++      "screen": {
++        "type": "String"
++      },
++      "label": {
++        "type": "String"
++      }
++    }
++  },
++  "skillTraceNoCoord": "No coordinates recorded: replay finds the text instead of numbers.",
 +  "skillTraceStepSwipe": "Swipe ({from}) → ({to}) on {screen}, {ms}ms",
 +  "@skillTraceStepSwipe": {
 +    "placeholders": {
@@ -117189,7 +117257,7 @@ index f446e849..491b431b 100644
    "phoneSkillAskAfterSuccessHint": "Off by default. A newly completed task asks once while this page is visible. You can also choose a task manually.",
    "phoneSkillTask": "Task {taskId} · {steps} steps",
    "@phoneSkillTask": {
-@@ -46,5 +131,20 @@
+@@ -46,5 +154,20 @@
    "phoneSkillSensitive": "The edit contains sensitive content. Remove it before updating the preview.",
    "phoneSkillInvalid": "The edit or step order exceeds the limits. Shorten the text and keep at least one step.",
    "phoneSkillWriteFailed": "The file could not be written. Check the local runtime and storage; edit and update the preview before confirming another save.",
@@ -117212,10 +117280,10 @@ index f446e849..491b431b 100644
 +  "phoneSkillSaveFailed": "Save failed. Try again."
  }
 diff --git a/app/lib/l10n/parts/phone_skill_zh.arb b/app/lib/l10n/parts/phone_skill_zh.arb
-index 40aa7258..ea6c9bf6 100644
+index 40aa7258..d171ac56 100644
 --- a/app/lib/l10n/parts/phone_skill_zh.arb
 +++ b/app/lib/l10n/parts/phone_skill_zh.arb
-@@ -2,6 +2,91 @@
+@@ -2,6 +2,114 @@
    "@@locale": "zh",
    "phoneSkillSectionTitle": "成功任务与技能",
    "phoneSkillAskAfterSuccess": "任务成功后询问是否存成技能",
@@ -117274,6 +117342,29 @@ index 40aa7258..ea6c9bf6 100644
 +      }
 +    }
 +  },
++  "skillTraceStepTapByText": "在{screen}按文字点「{label}」",
++  "@skillTraceStepTapByText": {
++    "placeholders": {
++      "screen": {
++        "type": "String"
++      },
++      "label": {
++        "type": "String"
++      }
++    }
++  },
++  "skillTraceStepLongByText": "在{screen}按文字长按「{label}」",
++  "@skillTraceStepLongByText": {
++    "placeholders": {
++      "screen": {
++        "type": "String"
++      },
++      "label": {
++        "type": "String"
++      }
++    }
++  },
++  "skillTraceNoCoord": "没录到坐标：回放时按文字找节点，不用数字。",
 +  "skillTraceStepSwipe": "在{screen}从 ({from}) 滑到 ({to})，用时 {ms}ms",
 +  "@skillTraceStepSwipe": {
 +    "placeholders": {
@@ -117307,7 +117398,7 @@ index 40aa7258..ea6c9bf6 100644
    "phoneSkillAskAfterSuccessHint": "默认关闭。此页可见时，新完成的任务会询问一次；也可随时手动选择。",
    "phoneSkillTask": "任务 {taskId} · {steps} 步",
    "@phoneSkillTask": {
-@@ -46,5 +131,20 @@
+@@ -46,5 +154,20 @@
    "phoneSkillSensitive": "编辑中包含敏感内容，请移除后再更新预览。",
    "phoneSkillInvalid": "编辑内容或步骤顺序不符合限制。请减少文字，至少保留一个步骤。",
    "phoneSkillWriteFailed": "未能写入。请核对本机运行环境和存储；修改并更新预览后才能再次确认保存。",
@@ -125390,10 +125481,10 @@ index 00000000..a7e2393a
 +}
 diff --git a/app/lib/ui/phone/skill_trace_page.dart b/app/lib/ui/phone/skill_trace_page.dart
 new file mode 100644
-index 00000000..69ef82dc
+index 00000000..ccdfe95d
 --- /dev/null
 +++ b/app/lib/ui/phone/skill_trace_page.dart
-@@ -0,0 +1,338 @@
+@@ -0,0 +1,352 @@
 +// 轨迹复现设置页：列出全部已保存的动作轨迹，可查看每一步、改坐标、删步骤、删整条轨迹并保存。
 +// 与 AI 的 skill_replay 共用同一份数据（~/.dsh/skill-traces），保存后回放立即用新值。
 +
@@ -125623,13 +125714,25 @@ index 00000000..69ef82dc
 +    });
 +  }
 +
++  /// 这一步是不是真有坐标。`(0,0)` 和缺失一律算没有——Mika 那套语义步：
++  /// 坐标没录到就按文字找节点，不拿 0 冒充坐标（旧版页面把缺失显示成 0，看着像坏了）。
++  bool _hasCoord(Map<String, Object?> step) {
++    final x = step['x'];
++    final y = step['y'];
++    return x is int && y is int && x > 0 && y > 0;
++  }
++
 +  String _describe(L10n l10n, Map<String, Object?> step) {
 +    final x = step['x'] ?? 0;
 +    final y = step['y'] ?? 0;
 +    final screen = step['s'] == 'B' ? l10n.skillTraceScreenVirtual : l10n.skillTraceScreenMain;
++    final label = (step['t'] as String?)?.trim() ?? '';
++    final byText = label.isEmpty ? l10n.skillTraceNoCoord : label;
 +    return switch (step['a']) {
-+      'T' => l10n.skillTraceStepTap(screen, '$x,$y'),
-+      'L' => l10n.skillTraceStepLong(screen, '$x,$y'),
++      'T' => _hasCoord(step) ? l10n.skillTraceStepTap(screen, '$x,$y') : l10n.skillTraceStepTapByText(screen, byText),
++      'L' => _hasCoord(step)
++          ? l10n.skillTraceStepLong(screen, '$x,$y')
++          : l10n.skillTraceStepLongByText(screen, byText),
 +      'S' => l10n.skillTraceStepSwipe(screen, '$x,$y', '${step['x2'] ?? x},${step['y2'] ?? y}', '${step['d'] ?? 400}'),
 +      'K' => l10n.skillTraceStepKey(screen, '${step['k'] ?? ''}'),
 +      'W' => '切到：${step['t'] ?? '（窗口）'}',
@@ -125673,12 +125776,14 @@ index 00000000..69ef82dc
 +              Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
 +                Expanded(
 +                  child: Wrap(spacing: 6, runSpacing: 6, children: [
-+                    if (_steps[i]['a'] != 'K') ...[
++                    if (_steps[i]['a'] == 'S' || _hasCoord(_steps[i])) ...[
 +                      _NumField(label: 'x', value: '${_steps[i]['x'] ?? 0}',
 +                          onChanged: (v) => _setNum(_steps[i], 'x', v)),
 +                      _NumField(label: 'y', value: '${_steps[i]['y'] ?? 0}',
 +                          onChanged: (v) => _setNum(_steps[i], 'y', v)),
-+                    ],
++                    ] else if (_steps[i]['a'] != 'K')
++                      // 语义步没有数字可填：明确告诉人这一步是"按文字找节点"。
++                      Text(l10n.skillTraceNoCoord, style: Theme.of(context).textTheme.bodySmall),
 +                    if (_steps[i]['a'] == 'S') ...[
 +                      _NumField(label: 'x2', value: '${_steps[i]['x2'] ?? 0}',
 +                          onChanged: (v) => _setNum(_steps[i], 'x2', v)),
