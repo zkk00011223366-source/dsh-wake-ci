@@ -1,9 +1,9 @@
 From: dsh <dsh@local>
-Date: Mon, 30 Nov 2026 11:23:21 +0800
-Subject: [PATCH] 空空: 技能自进化闭环(回放反馈+AI修轨迹)+AI轨迹工具+轨迹页标题标签+编辑器适配+步数60+真电话轮询+自动解锁点键+细条修复+触摸双协议+点球重试+AI键透明入口+开发者模式修复+僵尸通话自愈+无页面启动+熄屏亮屏+锁屏细条+规则来电细条+盲放轨迹+任务开始链+来电隐藏统一+静默细条+proactive_rules+助手指令+前置
+Date: Mon, 30 Nov 2026 12:18:52 +0800
+Subject: [PATCH] 空空: 删被动挂断+通知点开通话页+技能自进化闭环+AI轨迹工具+轨迹页标题标签+编辑器适配+步数60+自动解锁点键+细条修复+触摸双协议+点球重试+AI键透明入口+开发者模式修复+僵尸通话自愈+无页面启动+熄屏亮屏+锁屏细条+规则来电细条+盲放轨迹+任务开始链+来电隐藏统一+静默细条+proactive_rules+助手指令+前置
 
  tooling/build-wake-apk.sh                          |   68 +
- 463 files changed, 35475 insertions(+), 1635 deletions(-)
+ 463 files changed, 35445 insertions(+), 1635 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -416,7 +416,7 @@ index 1473ba24..62b110cc 100644
      <!-- Required to query activities that can process text, see:
           https://developer.android.com/training/package-visibility and
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt
-index f7f94904..a98fc57c 100644
+index f7f94904..55d2c007 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt
 @@ -8,6 +8,7 @@ import android.content.res.Configuration
@@ -440,7 +440,7 @@ index f7f94904..a98fc57c 100644
              engine.plugins.add(io.github.ccch1mneyyy.dsh_app.companion.CompanionWidgetPlugin())
              engine.dartExecutor.executeDartEntrypoint(DartExecutor.DartEntrypoint.createDefault())
              cache.put(ENGINE_ID, engine)
-@@ -93,7 +100,17 @@ class MainActivity : FlutterActivity() {
+@@ -93,7 +100,28 @@ class MainActivity : FlutterActivity() {
              intent.action = Intent.ACTION_MAIN
              intent.replaceExtras(Bundle())
          }
@@ -449,6 +449,17 @@ index f7f94904..a98fc57c 100644
 +        // does exactly that — the shortcut showed, and pressing it did nothing. MainActivity is
 +        // exported already, so the intent is rewritten into the entry the plugin already knows.
 +        io.github.ccch1mneyyy.dsh_app.wake.WakeTrace.log("main: onCreate action=${intent.action}")
++        // 通知「正在通话」点进来：走点球同一条 open 通道，Dart 端把通话页弹出来。
++        if (intent.action == ACTION_OPEN_CALL) {
++            io.github.ccch1mneyyy.dsh_app.wake.WakeTrace.log("main: open_call notification tapped")
++            intent.action = Intent.ACTION_MAIN
++            intent.replaceExtras(Bundle())
++            // 冷启动时 Flutter 引擎还没挂载，立刻发会丢：只做延迟一发（1500ms 后
++            // 引擎已挂载、Dart 的 handler 已注册），避免双发把页面又弹回去。
++            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
++                runCatching { io.github.ccch1mneyyy.dsh_app.call.CallOverlay.onAction?.invoke("open") }
++            }, 1500)
++        }
 +        // 唤醒隐藏（细条起步）：拉起后立刻退回后台，屏幕上不闪 App 界面。
 +        keepBackOnce = intent.getBooleanExtra(EXTRA_KEEP_BACK, false)
 +        intent.removeExtra(EXTRA_KEEP_BACK)
@@ -458,7 +469,7 @@ index f7f94904..a98fc57c 100644
          // Fully transparent system bars, no OEM scrim behind the gesture handle.
          window.statusBarColor = Color.TRANSPARENT
          window.navigationBarColor = Color.TRANSPARENT
-@@ -108,15 +125,61 @@ class MainActivity : FlutterActivity() {
+@@ -108,15 +136,67 @@ class MainActivity : FlutterActivity() {
          LaunchThemeSync.sync(this)
      }
  
@@ -468,6 +479,12 @@ index f7f94904..a98fc57c 100644
 +        // whatever chat it was showing. Same rewrite as a cold start, before Flutter's plugins
 +        // see the intent (they are NewIntentListeners on super.onNewIntent).
 +        io.github.ccch1mneyyy.dsh_app.wake.WakeTrace.log("main: onNewIntent action=${intent.action}")
++        if (intent.action == ACTION_OPEN_CALL) {
++            io.github.ccch1mneyyy.dsh_app.wake.WakeTrace.log("main: open_call notification tapped (new)")
++            intent.action = Intent.ACTION_MAIN
++            intent.replaceExtras(Bundle())
++            io.github.ccch1mneyyy.dsh_app.call.CallOverlay.onAction?.invoke("open")
++        }
 +        keepBackOnce = intent.getBooleanExtra(EXTRA_KEEP_BACK, false)
 +        intent.removeExtra(EXTRA_KEEP_BACK)
 +        routeVoiceCall(intent, "new")
@@ -520,7 +537,7 @@ index f7f94904..a98fc57c 100644
          inForeground = true
          // Coming back counts as activity: the first frames may not be scheduled yet.
          framesActive = true
-@@ -152,6 +215,7 @@ class MainActivity : FlutterActivity() {
+@@ -152,6 +232,7 @@ class MainActivity : FlutterActivity() {
      }
  
      override fun onPause() {
@@ -528,7 +545,7 @@ index f7f94904..a98fc57c 100644
          inForeground = false
          framesActive = false
          applyRefreshRate()
-@@ -188,10 +252,36 @@ class MainActivity : FlutterActivity() {
+@@ -188,10 +269,36 @@ class MainActivity : FlutterActivity() {
                      applyRefreshRate()
                      result.success(null)
                  }
@@ -566,7 +583,7 @@ index f7f94904..a98fc57c 100644
                      )
                      result.success(null)
                  }
-@@ -213,7 +303,54 @@ class MainActivity : FlutterActivity() {
+@@ -213,7 +320,57 @@ class MainActivity : FlutterActivity() {
      /** Flutter produced a frame recently (see RefreshRateService): auto mode follows it. */
      private var framesActive = true
  
@@ -618,15 +635,18 @@ index f7f94904..a98fc57c 100644
 +        /** 唤醒隐藏（细条起步）：MainActivity 被拉起后立刻退回后台，不闪界面。 */
 +        const val EXTRA_KEEP_BACK = "dsh.wake.keepBack"
 +
++        /** 通知「正在语音通话」点进来的跳转动作（打开通话页，同点球通道）。 */
++        const val ACTION_OPEN_CALL = "io.github.ccch1mneyyy.kongkong.action.OPEN_CALL"
++
          private const val ENGINE_ID = "dsh-main"
  
          /** 设置 › 性能 › 刷新率; the Flutter side owns the stored choice. */
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/CallForegroundService.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/CallForegroundService.kt
 new file mode 100644
-index 00000000..90a77cf0
+index 00000000..b27b4ac1
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/CallForegroundService.kt
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,97 @@
 +package io.github.ccch1mneyyy.dsh_app.call
 +
 +import android.app.Notification
@@ -671,10 +691,13 @@ index 00000000..90a77cf0
 +    }
 +
 +    private fun notification(context: Context): Notification {
++        // 点通知 = 打开通话页（和点球同一条「open」通道，Dart 侧 toggleView 弹回页面）。
 +        val open = PendingIntent.getActivity(
 +            context,
 +            0,
-+            Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
++            Intent(context, MainActivity::class.java)
++                .setAction("io.github.ccch1mneyyy.kongkong.action.OPEN_CALL")
++                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT),
 +            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
 +        )
 +        // minSdk is 26, so the channel-taking builder is always there.
@@ -7827,10 +7850,10 @@ index 00000000..5a1f7e8b
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/aicall/AiCallTelecom.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/aicall/AiCallTelecom.kt
 new file mode 100644
-index 00000000..53d39756
+index 00000000..5b0600a4
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/aicall/AiCallTelecom.kt
-@@ -0,0 +1,217 @@
+@@ -0,0 +1,214 @@
 +package io.github.ccch1mneyyy.dsh_app.phone.aicall
 +
 +import android.content.Context
@@ -7877,9 +7900,6 @@ index 00000000..53d39756
 +        "callState" to inCallService?.callState(),
 +        "callNumber" to inCallService?.callNumber(),
 +        "callDirection" to inCallService?.callDirection(),
-+        // 无权限可用的全局判断：任何真电话（来/拨）进行中都为 true，
-+        // 不依赖伴侣注册（用户自动接听关着时 InCallService 不绑、事件收不到）。
-+        "anyCall" to runCatching { telecom.isInCall }.getOrDefault(false),
 +    )
 +
 +    /** 自动接听开/关时维持或撤销电话伴侣注册（常驻，不随单通电话结束而撤销）。 */
@@ -117896,10 +117916,10 @@ index 49e128b9..f111beb5 100644
  // (ui/chat/render/markdown_body.dart); a link from outside the app arrives
 diff --git a/app/lib/phone/ai_call_channel.dart b/app/lib/phone/ai_call_channel.dart
 new file mode 100644
-index 00000000..0da2dfc8
+index 00000000..7a0f2263
 --- /dev/null
 +++ b/app/lib/phone/ai_call_channel.dart
-@@ -0,0 +1,177 @@
+@@ -0,0 +1,172 @@
 +// AI 电话（运营商通话的 AI 接管）的 `dsh/phone` 方法通道客户端与事件流。
 +// 原生侧是 PhonePlugin.kt 的 aiCall* 方法与 KongkongInCallService；引擎侧配套
 +// 见 ai_call_runtime.dart。原生模块不在时所有调用返回错误码而不是抛异常。
@@ -117934,7 +117954,6 @@ index 00000000..0da2dfc8
 +    this.callState,
 +    this.callNumber,
 +    this.callDirection,
-+    this.anyCall = false,
 +  });
 +
 +  final bool callPhoneGranted;
@@ -117948,9 +117967,6 @@ index 00000000..0da2dfc8
 +
 +  /// 1 = 来电, 2 = 拨出；null = 没有通话。
 +  final int? callDirection;
-+
-+  /// 任何真电话进行中（TelecomManager.isInCall，无需权限）。
-+  final bool anyCall;
 +
 +  bool get inCall => callState != null && callState != 7; // 7 = DISCONNECTED
 +
@@ -117968,7 +117984,6 @@ index 00000000..0da2dfc8
 +      callState: map['callState'] is num ? (map['callState']! as num).toInt() : null,
 +      callNumber: map['callNumber'] is String ? map['callNumber']! as String : null,
 +      callDirection: map['callDirection'] is num ? (map['callDirection']! as num).toInt() : null,
-+      anyCall: map['anyCall'] == true,
 +    );
 +  }
 +
@@ -127415,10 +127430,10 @@ index c782196c..0b00be16 100644
  ///
 diff --git a/app/lib/ui/shell/call_overlay_host.dart b/app/lib/ui/shell/call_overlay_host.dart
 new file mode 100644
-index 00000000..f027ed18
+index 00000000..cc64a4b3
 --- /dev/null
 +++ b/app/lib/ui/shell/call_overlay_host.dart
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,64 @@
 +import 'dart:async';
 +
 +import 'package:flutter/services.dart';
@@ -127428,7 +127443,6 @@ index 00000000..f027ed18
 +import '../../speech/call/active_call.dart';
 +import '../../speech/wake_reply.dart';
 +import '../../voice/wake_settings.dart';
-+import '../../phone/ai_call_channel.dart';
 +import '../../voice/wake_word.dart';
 +
 +/// 通话悬浮球的全局入口：挂在 HomeShell，任何时候（通话页开或收）都能处理球点按。
@@ -127443,37 +127457,10 @@ index 00000000..f027ed18
 +}
 +
 +class _CallOverlayHostState extends ConsumerState<CallOverlayHost> {
-+  StreamSubscription<Map<Object?, Object?>>? _aiSub;
-+  Timer? _pollTimer;
-+
-+  Future<void> _checkRealCall() async {
-+    if (!ActiveCall.instance.live) return;
-+    final st = await AiCallChannel().status();
-+    if (st.anyCall && ActiveCall.instance.live) {
-+      diagWake('real-call: killing voice call (telecom poll)');
-+      ActiveCall.instance.call?.hangUp();
-+    }
-+  }
-+
-+  void _onActiveChanged() {
-+    final live = ActiveCall.instance.live;
-+    if (live && (_pollTimer == null || !_pollTimer!.isActive)) {
-+      _pollTimer = Timer.periodic(const Duration(seconds: 2), (_) => _checkRealCall());
-+    } else if (!live) {
-+      _pollTimer?.cancel();
-+      _pollTimer = null;
-+    }
-+  }
-+
 +  @override
 +  void initState() {
 +    super.initState();
 +    const MethodChannel('dsh/call-overlay').setMethodCallHandler(_onCall);
-+    // 硬需求：真电话一有动静（来电铃响/拨出/接通），AI 语音通话立刻挂断——
-+    // 人要去跟真人说话，AI 不能插嘴（10:1x 用户明确）。
-+    _aiSub = AiCallChannel().events.listen(_onAiCallEvent);
-+    ActiveCall.instance.addListener(_onActiveChanged);
-+    _onActiveChanged();
 +    // App 起来就把唤醒回应预合成好（一次很小的请求），之后唤醒直接本地播。
 +    WidgetsBinding.instance.addPostFrameCallback((_) {
 +      if (!mounted) return;
@@ -127483,25 +127470,8 @@ index 00000000..f027ed18
 +
 +  @override
 +  void dispose() {
-+    _pollTimer?.cancel();
-+    _pollTimer = null;
-+    ActiveCall.instance.removeListener(_onActiveChanged);
-+    _aiSub?.cancel();
-+    _aiSub = null;
 +    const MethodChannel('dsh/call-overlay').setMethodCallHandler(null);
 +    super.dispose();
-+  }
-+
-+  void _onAiCallEvent(Map<Object?, Object?> event) {
-+    final state = AiCallStatus.from(event['state']);
-+    final st = state.callState;
-+    // 2=RINGING 3=DIALING 4=ACTIVE 8=CONNECTING；6/7=结束态，null=没通话。
-+    final realCallGoing = st != null && st != 7 && st != 6;
-+    if (!realCallGoing) return;
-+    final active = ActiveCall.instance;
-+    if (!active.live) return;
-+    diagWake('real-call: killing voice call state=' + st.toString());
-+    active.call!.hangUp();
 +  }
 +
 +  Future<void> _onCall(MethodCall call) async {
