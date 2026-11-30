@@ -1,9 +1,9 @@
 From: dsh <dsh@local>
-Date: Mon, 30 Nov 2026 12:25:37 +0800
-Subject: [PATCH] 空空: 根治细条消失页回不来+删被动挂断+通知点开通话页+技能自进化+AI轨迹工具+轨迹页标题+编辑器适配+步数60+自动解锁点键+触摸双协议+点球重试+AI键透明入口+开发者模式修复+僵尸通话自愈+无页面启动+熄屏亮屏+锁屏细条+规则来电细条+盲放轨迹+任务开始链+来电隐藏统一+静默细条+proactive_rules+助手指令+前置
+Date: Mon, 30 Nov 2026 12:34:39 +0800
+Subject: [PATCH] 空空: 后台推页不收条+挂断工具规则+解锁设置删PIN+根治细条消失+删被动挂断+通知点开通话页+技能自进化+AI轨迹工具+轨迹页标题+编辑器适配+步数60+自动解锁点键+触摸双协议+点球重试+AI键透明入口+开发者模式修复+僵尸通话自愈+无页面启动+熄屏亮屏+锁屏细条+规则来电细条+盲放轨迹+任务开始链+来电隐藏统一+静默细条+proactive_rules+助手指令+前置
 
  tooling/build-wake-apk.sh                          |   68 +
- 463 files changed, 35448 insertions(+), 1635 deletions(-)
+ 463 files changed, 35431 insertions(+), 1635 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -6882,7 +6882,7 @@ index a09015e7..f099f843 100644
          /** No confirmation surface is reachable, so this one action did not run. */
          // l10n:keep agent no-gate protocol
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
-index cbfb0de3..36b0a9a5 100644
+index cbfb0de3..44f1b0a9 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
 @@ -22,8 +22,24 @@ object PhoneToolCatalog {
@@ -7205,7 +7205,7 @@ index cbfb0de3..36b0a9a5 100644
 +        Tool(
 +            HANG_UP,
 +            // l10n:keep agent tool catalog
-+            "挂断当前正在进行的语音通话。是否在任务做完后挂断、还是保持通话等用户继续说话，由你自己判断：用户说了要挂、或者说的事情已经办完且对方没有再问，就调用它结束通话；通话中还会继续对话就不要调用。",
++            "挂断当前正在进行的语音通话。什么时候挂：用户说了要挂、事情办完对方没有再问、或帮用户拨打真实电话时——必须先等电话拨出（TelecomManager.placeCall 成功），再读屏确认屏幕出现正在拨号/正在响铃/正在通话且号码没错，确认之后才调用本工具结束自己的语音通话。绝对禁止：在查找联系人、打开拨号盘、拨号进行中（还没确认拨出成功）时调用本工具——提前挂断会把用户的细条、悬浮球、通知全收掉，用户就回不到通话页了。通话中还会继续对话时也不要调用。",
 +            linkedMapOf(
 +                // l10n:keep agent tool catalog
 +                "reason" to str("一句话说明为什么结束这次通话（会给用户看）"),
@@ -118524,10 +118524,10 @@ index 00000000..9fa03f25
 +}
 diff --git a/app/lib/phone/device_unlock.dart b/app/lib/phone/device_unlock.dart
 new file mode 100644
-index 00000000..166bab9c
+index 00000000..d7db2d60
 --- /dev/null
 +++ b/app/lib/phone/device_unlock.dart
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,92 @@
 +// 锁屏自动解锁：凭证存 flutter_secure_storage（系统级加密），只在需要时注入原生内存。
 +// 模型/AI 永远接触不到凭据：解锁是原生功能，不进对话上下文、不进工具参数、不进日志。
 +
@@ -118574,6 +118574,7 @@ index 00000000..166bab9c
 +    if (credential.trim().isEmpty) {
 +      await _secure.delete(key: _secureKey);
 +      await _invoke('deviceUnlockSetCredential', <String, Object?>{'kind': kind.wire, 'credential': null});
++      await _invoke('deviceUnlockSavePassword', <String, Object?>{'password': ''});
 +      return;
 +    }
 +    await _secure.write(key: _secureKey,
@@ -118582,6 +118583,8 @@ index 00000000..166bab9c
 +      'kind': kind.wire,
 +      'credential': credential.trim().codeUnits,
 +    });
++    // 用户拍板：密码 AI 要能读到（读屏敲键盘解锁用），存一份原生可读的副本。
++    await _invoke('deviceUnlockSavePassword', <String, Object?>{'password': credential.trim()});
 +  }
 +
 +  /// 已存的凭据是否与当前输入一致。
@@ -123056,10 +123059,10 @@ index 00000000..efac9517
 +}
 diff --git a/app/lib/ui/phone/device_unlock_page.dart b/app/lib/ui/phone/device_unlock_page.dart
 new file mode 100644
-index 00000000..3084915e
+index 00000000..b98a7e6b
 --- /dev/null
 +++ b/app/lib/ui/phone/device_unlock_page.dart
-@@ -0,0 +1,175 @@
+@@ -0,0 +1,151 @@
 +// 锁屏自动解锁设置页：开关 + 凭据（PIN/密码）输入。
 +// 凭据存系统级加密存储，只注入原生内存；AI 模型永远接触不到。
 +
@@ -123104,8 +123107,8 @@ index 00000000..3084915e
 +
 +  Future<void> _editCredential() async {
 +    final l10n = context.l10n;
-+    final kind = await _pickKind();
-+    if (kind == null || !mounted) return;
++    // 只留数字密码（用户拍板：PIN 项去掉）。
++    final kind = DeviceUnlockKind.password;
 +    final controller = TextEditingController(text: _saved);
 +    unawaited(showDialog<void>(
 +      context: context,
@@ -123121,13 +123124,9 @@ index 00000000..3084915e
 +            TextField(
 +              controller: controller,
 +              obscureText: true,
-+              keyboardType: kind == DeviceUnlockKind.pin
-+                  ? TextInputType.number
-+                  : TextInputType.visiblePassword,
++              keyboardType: TextInputType.number,
 +              decoration: InputDecoration(
-+                labelText: kind == DeviceUnlockKind.pin
-+                    ? l10n.deviceUnlockPinLabel
-+                    : l10n.deviceUnlockPasswordLabel,
++                labelText: l10n.deviceUnlockPasswordLabel,
 +                border: const OutlineInputBorder(),
 +              ),
 +            ),
@@ -123153,26 +123152,6 @@ index 00000000..3084915e
 +        ],
 +      ),
 +    ));
-+  }
-+
-+  Future<DeviceUnlockKind?> _pickKind() async {
-+    final l10n = context.l10n;
-+    return showDialog<DeviceUnlockKind>(
-+      context: context,
-+      builder: (context) => SimpleDialog(
-+        title: Text(l10n.deviceUnlockKindTitle),
-+        children: [
-+          SimpleDialogOption(
-+            onPressed: () => Navigator.pop(context, DeviceUnlockKind.pin),
-+            child: Text(l10n.deviceUnlockPinLabel),
-+          ),
-+          SimpleDialogOption(
-+            onPressed: () => Navigator.pop(context, DeviceUnlockKind.password),
-+            child: Text(l10n.deviceUnlockPasswordLabel),
-+          ),
-+        ],
-+      ),
-+    );
 +  }
 +
 +  Future<void> _tryNow() async {
@@ -127748,7 +127727,7 @@ index 172e773b..dab87134 100644
          // The microphone opens only for an app on screen; the shortcut's
          // intent can arrive a beat before Flutter hears it is resumed.
 diff --git a/app/lib/ui/speech/voice_call_page.dart b/app/lib/ui/speech/voice_call_page.dart
-index 2f99689f..05f3c03b 100644
+index 2f99689f..91d6475c 100644
 --- a/app/lib/ui/speech/voice_call_page.dart
 +++ b/app/lib/ui/speech/voice_call_page.dart
 @@ -13,10 +13,13 @@ import 'dart:math' as math;
@@ -128016,7 +127995,7 @@ index 2f99689f..05f3c03b 100644
    @override
    ConsumerState<VoiceCallPage> createState() => _VoiceCallPageState();
  }
-@@ -118,35 +311,70 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -118,35 +311,74 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
    /// and the page comes in without its staggered rise.
    bool _still = false;
  
@@ -128068,7 +128047,11 @@ index 2f99689f..05f3c03b 100644
 +      _since = active.startedAt;
 +      _reuse = true;
 +      active.attachView();
-+      unawaited(const MethodChannel('dsh/call-overlay').invokeMethod<void>('hide'));
++      // 只有页面真会显示（App 在前台）才收条：后台被推的页把条收了，用户就
++      // 既没条也没页，但通话还活着（12:2x 实测的"UI 没了通话还在"）。
++      if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
++        unawaited(const MethodChannel('dsh/call-overlay').invokeMethod<void>('hide'));
++      }
 +    } else {
 +      _call = VoiceCallController(
        audio: audio,
@@ -128100,7 +128083,7 @@ index 2f99689f..05f3c03b 100644
        ),
        // The saved ones, not the defaults shown while they load (a first call after launch).
        choices: () async {
-@@ -165,6 +393,9 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -165,6 +397,9 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
          if ((await callSettings.ready()).cue && _call.cueStill) await playThinkingCue(audio);
        },
      )..addListener(_changed);
@@ -128110,7 +128093,7 @@ index 2f99689f..05f3c03b 100644
      // Changed in 通话设置 (or anywhere) during the call: from the next sentence on.
      ref.listenManual(speechVoiceSettingsProvider, (_, _) => unawaited(_settleVoice()));
      ref.listenManual(voiceSettingsProvider, (_, _) => unawaited(_call.refreshRecognizer()));
-@@ -172,7 +403,49 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -172,7 +407,49 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
      ref.listenManual(callSettingsProvider.select((s) => s.pause), (_, pause) => _call.setPause(pause));
      HapticFeedback.mediumImpact();
      _enter.forward();
@@ -128160,7 +128143,7 @@ index 2f99689f..05f3c03b 100644
    }
  
    /// Live captions, once the call listens, when the streaming model is on the phone.
-@@ -209,25 +482,59 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -209,25 +486,59 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
  
    int _settling = 0;
  
@@ -128232,7 +128215,7 @@ index 2f99689f..05f3c03b 100644
      } on Object {
        // Without live captions the call goes on as before.
        _live = null;
-@@ -265,6 +572,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -265,6 +576,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
      switch (phase) {
        case CallPhase.listening when _since == null:
          _since = DateTime.now();
@@ -128240,7 +128223,7 @@ index 2f99689f..05f3c03b 100644
          HapticFeedback.lightImpact();
          // Anonymous usage statistics: a call got through (the microphone is on).
          ref.read(usageStatsProvider.notifier).count(UsageCount.call);
-@@ -313,22 +621,111 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -313,22 +625,111 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
  
    @override
    void didChangeAppLifecycleState(AppLifecycleState state) {
@@ -128357,7 +128340,7 @@ index 2f99689f..05f3c03b 100644
    void _hangUp() {
      HapticFeedback.heavyImpact();
      _call.hangUp();
-@@ -459,6 +856,8 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -459,6 +860,8 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
  
    @override
    Widget build(BuildContext context) {
@@ -128366,7 +128349,7 @@ index 2f99689f..05f3c03b 100644
      final l10n = context.l10n;
      final theme = Theme.of(context);
      _still = AppMotion.reduced(context);
-@@ -645,6 +1044,17 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -645,6 +1048,17 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
                          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                          crossAxisAlignment: CrossAxisAlignment.end,
                          children: [
@@ -128384,7 +128367,7 @@ index 2f99689f..05f3c03b 100644
                            _rise(
                              0.4,
                              CallKey(
-@@ -658,7 +1068,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -658,7 +1072,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
                              distance: 28,
                            ),
                            _rise(
