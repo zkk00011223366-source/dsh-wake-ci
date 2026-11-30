@@ -1,6 +1,6 @@
 From: dsh <dsh@local>
-Date: Mon, 30 Nov 2026 22:56:03 +0800
-Subject: [PATCH] swap id sources + shell lock + call ring (tested)
+Date: Mon, 30 Nov 2026 23:29:40 +0800
+Subject: [PATCH] fix crash loop
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
@@ -1627,10 +1627,10 @@ index 00000000..cfb6ad31
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveKeepAlive.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveKeepAlive.kt
 new file mode 100644
-index 00000000..d0cb6706
+index 00000000..5a4d7a13
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveKeepAlive.kt
-@@ -0,0 +1,87 @@
+@@ -0,0 +1,94 @@
 +package io.github.ccch1mneyyy.dsh_app.companion
 +
 +import android.app.Notification
@@ -1656,7 +1656,9 @@ index 00000000..d0cb6706
 +    override fun onBind(intent: Intent?): IBinder? = null
 +
 +    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-+        runCatching {
++        // 必须在几秒内进前台，否则系统会直接杀进程（用户 23:2x 的闪退就是这个）。
++        // 任何失败都当场 stopSelf，绝不留着等被杀。
++        val entered = runCatching {
 +            val id = NOTIFY_ID
 +            val n = notification()
 +            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -1664,6 +1666,11 @@ index 00000000..d0cb6706
 +            } else {
 +                startForeground(id, n)
 +            }
++            true
++        }.getOrDefault(false)
++        if (!entered) {
++            stopSelf()
++            return START_NOT_STICKY
 +        }
 +        // 官方同款：前台服务 + PARTIAL_WAKE_LOCK。锁屏后 CPU 不被挂起，
 +        // Shizuku 用户服务和 shell 连接才不会被系统冻掉。
@@ -5541,7 +5548,7 @@ index 6c701851..67deb7e5 100644
          private val WRITES = setOf(FOCUS_TEXT, PhoneToolCatalog.TAP, PhoneToolCatalog.TYPE, PhoneToolCatalog.TAP_XY, PhoneToolCatalog.OPEN)
          /** An uncertain effect call tightens draft eligibility; it does not prove input was dispatched. */
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
-index 4a76535f..f04dade6 100644
+index 4a76535f..8935d8a1 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 @@ -1,8 +1,20 @@
@@ -5607,7 +5614,7 @@ index 4a76535f..f04dade6 100644
      private lateinit var control: PhoneControl
      private var activity: ActivityPluginBinding? = null
      private var sink: ((Map<String, Any?>) -> Unit)? = null
-@@ -67,18 +91,395 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -67,18 +91,388 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          val choices: List<PhoneSkillReplayApps.Choice>)
      private var skillInspection: SkillInspection? = null
      private var skillSelectionRequest = Any()
@@ -5625,13 +5632,6 @@ index 4a76535f..f04dade6 100644
          promptOwner = Any()
          attached = true
          control.background.restoreKeptChannel()
-+        // 每次启动都按需拉起常驻保活：光靠"切开关时启动"会漏——
-+        // 装包/重启后没人再切开关，服务没起来，锁屏就冻进程、shell 跟着断。
-+        runCatching {
-+            val shellOn = control.shell.status()["enabled"] == true
-+            val rules = PhoneRegistry.proactive?.rules()?.isNotEmpty() == true
-+            ProactiveKeepAliveService.sync(appContext, shellOn || rules)
-+        }
 +        // 悬浮窗开关：窗口开着时占住虚拟屏，别让一次任务收尾把屏销毁（A 方案）。
 +        PhoneRegistry.handBackToMain = {
 +            runCatching {
@@ -6003,7 +6003,7 @@ index 4a76535f..f04dade6 100644
          previewEvents = EventChannel(binding.binaryMessenger, "dsh/phone/preview").also { channel ->
              channel.setStreamHandler(object : EventChannel.StreamHandler {
                  override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
-@@ -103,9 +504,98 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -103,9 +497,98 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          }
      }
  
@@ -6102,7 +6102,7 @@ index 4a76535f..f04dade6 100644
          skillSelectionRequest = Any()
          skillInspection = null
          skillClient?.let { control.skillReplaySelections.retireClient(it); control.skillDrafts.retireClient(it) }
-@@ -123,6 +613,11 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -123,6 +606,11 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          events.setStreamHandler(null)
          sink?.let { control.removeSink(it) }
          sink = null
@@ -6114,7 +6114,7 @@ index 4a76535f..f04dade6 100644
      }
  
      override fun onAttachedToActivity(binding: ActivityPluginBinding) {
-@@ -167,6 +662,29 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -167,6 +655,29 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          }
      }
  
@@ -6144,7 +6144,7 @@ index 4a76535f..f04dade6 100644
      /** Both async control work and the status capture lane finish on the original main handler. */
      private fun complete(result: MethodChannel.Result, value: Result<Any?>) {
          main.post {
-@@ -199,7 +717,16 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -199,7 +710,16 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                      result.success(mapOf("ok" to false, "errorCode" to "invalidArguments"))
                  } else if (enabled && !control.isEnabled()) {
                      result.success(mapOf("ok" to false, "errorCode" to "disabled"))
@@ -6162,7 +6162,7 @@ index 4a76535f..f04dade6 100644
              }
              "androidShellRequestPermission" -> async(result) { control.shell.requestShizukuPermission() }
              "androidShellStartPairing" -> async(result) { control.shell.startAdbPairing() }
-@@ -219,6 +746,173 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -219,6 +739,173 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  else async(result) { control.shell.connect(port) }
              }
              "androidShellStop" -> { control.shell.cancelAll(); result.success(true) }
@@ -6336,7 +6336,7 @@ index 4a76535f..f04dade6 100644
              "acknowledgeTaskInterruption" -> async(result) {
                  (call.argument<Any?>("batchToken") as? String)?.let(control::acknowledgeTaskInterruption) == true
              }
-@@ -237,9 +931,112 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -237,9 +924,112 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  if (enabled == null) result.success(false)
                  else async(result, shortControl = true) { control.setSkillSavePrompt(enabled) }
              }
@@ -6449,7 +6449,7 @@ index 4a76535f..f04dade6 100644
              "discardSkillReplay" -> {
                  val args = call.arguments as? Map<*, *>
                  val id = args?.get("invocation") as? String
-@@ -249,6 +1046,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -249,6 +1039,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  result.success(if (removed) mapOf("kind" to "discarded") else replayRejected("stale"))
              }
              "setBackgroundPreview" -> result.success(control.preview.setEnabled(call.argument<Boolean>("enabled") == true))
@@ -6553,7 +6553,7 @@ index 4a76535f..f04dade6 100644
              "setBackgroundKeep" -> {
                  val selected = call.argument<String>("mode").orEmpty()
                  val enabled = call.argument<Boolean>("enabled") == true
-@@ -388,6 +1282,165 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -388,6 +1275,165 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          control.skillDrafts.clientCurrent(value.client) && control.skillDrafts.currentEpoch() == value.epoch &&
          value.origin.runtime.phoneSkillOriginCurrent(value.origin)
  
