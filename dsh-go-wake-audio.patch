@@ -1,9 +1,9 @@
 From: dsh <dsh@local>
-Date: Mon, 30 Nov 2026 08:53:04 +0800
-Subject: [PATCH] 空空: 点球弹页重试+通话前台服务顺序+AI键透明入口+开发者模式解码修复+僵尸通话自愈+隐藏通话无页面启动+熄屏亮屏+锁屏细条+规则来电原生细条+隐藏唤醒零拉起+触摸扫描修复+盲放轨迹地基+任务开始链+来电隐藏统一+静默细条+proactive_rules+助手指令+前置
+Date: Mon, 30 Nov 2026 09:21:22 +0800
+Subject: [PATCH] 空空: App内手动通话亮细条+viewOpen修复防黑屏+点球弹页重试+通话前台服务顺序+AI键透明入口+开发者模式解码修复+僵尸通话自愈+隐藏通话无页面启动+熄屏亮屏+锁屏细条+规则来电原生细条+隐藏唤醒零拉起+触摸扫描修复+盲放轨迹地基+任务开始链+来电隐藏统一+静默细条+proactive_rules+助手指令+前置
 
  tooling/build-wake-apk.sh                          |   68 +
- 463 files changed, 35019 insertions(+), 1635 deletions(-)
+ 463 files changed, 35026 insertions(+), 1635 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -119494,10 +119494,10 @@ index 00000000..adcf1544
 +}
 diff --git a/app/lib/speech/call/active_call.dart b/app/lib/speech/call/active_call.dart
 new file mode 100644
-index 00000000..f8d667ed
+index 00000000..67e204d0
 --- /dev/null
 +++ b/app/lib/speech/call/active_call.dart
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,119 @@
 +import 'package:flutter/foundation.dart';
 +
 +import '../../app_navigator.dart';
@@ -119554,12 +119554,13 @@ index 00000000..f8d667ed
 +  void Function()? onEnded;
 +
 +  /// 新建通话后注册（通话页创建控制器时调用）。[reopen] 由 openChatCall 先挂好。
-+  void attach(VoiceCallController controller, {required DateTime start, CallConversation? conv}) {
++  void attach(VoiceCallController controller, {required DateTime start, CallConversation? conv, bool open = true}) {
 +    _call = controller;
 +    since = start;
 +    conversation = conv;
-+    // 新建时通话页正在被 push：视图是开着的。
-+    viewOpen = true;
++    // 页面路径新建时通话页正在被 push：视图开着；无页面启动（细条路）没有页，
++    // 必须 false——否则点球走 pop 分支，永远弹不出通话页（09:17 实测）。
++    viewOpen = open;
 +    // 自己盯结束：收起态下挂断时页面已死，没人能再收尾。
 +    controller.addListener(_watchEnd);
 +    notifyListeners();
@@ -119606,7 +119607,9 @@ index 00000000..f8d667ed
 +    _lastToggle = now;
 +    if (!live) return;
 +    if (viewOpen) {
-+      appNavigatorKey.currentState?.pop();
++      // 护栏：只剩根页面就别弹了——弹掉根就是黑屏（09:2x 实测）。
++      final nav = appNavigatorKey.currentState;
++      if (nav != null && nav.canPop()) nav.pop();
 +    } else {
 +      final open = reopen;
 +      if (open == null) return;
@@ -127333,7 +127336,7 @@ index 172e773b..0a3c1546 100644
          // The microphone opens only for an app on screen; the shortcut's
          // intent can arrive a beat before Flutter hears it is resumed.
 diff --git a/app/lib/ui/speech/voice_call_page.dart b/app/lib/ui/speech/voice_call_page.dart
-index 2f99689f..c1c78131 100644
+index 2f99689f..3d22b0c4 100644
 --- a/app/lib/ui/speech/voice_call_page.dart
 +++ b/app/lib/ui/speech/voice_call_page.dart
 @@ -13,10 +13,13 @@ import 'dart:math' as math;
@@ -127375,7 +127378,7 @@ index 2f99689f..c1c78131 100644
  
  /// Opens a call with the main chat's conversation. [session] gives its id,
  /// creating it for a new chat; [title] heads the page.
-@@ -59,16 +67,181 @@ Future<void> openChatCall(
+@@ -59,16 +67,185 @@ Future<void> openChatCall(
    BuildContext context, {
    required String title,
    required Future<String?> Function() session,
@@ -127415,6 +127418,10 @@ index 2f99689f..c1c78131 100644
 +  if (startMinimized) {
 +    // 隐藏细条起步：后台不出帧、页面不构建，通话必须脱离页面启动——
 +    // 不然招呼、麦克风全卡在页面 initState 里，等用户开 App 才动（07:45 实测）。
++    // 先亮原生细条：唤醒/规则/AI 键入口自己亮过（幂等），App 内手动点通话没别的
++    // 入口亮它——不亮就"点了没反应"（09:3x 实测）。
++    unawaited(const MethodChannel('dsh/call-overlay').invokeMethod<bool>(
++      'show', <String, Object?>{'startedAtElapsedMs': 0, 'collapsed': true}));
 +    await startCallHeadless(container, conversation,
 +        firstWords: firstWords, proactiveSilenceSeconds: proactiveSilenceSeconds);
 +    return;
@@ -127492,7 +127499,7 @@ index 2f99689f..c1c78131 100644
 +      }
 +    },
 +  );
-+  ActiveCall.instance.attach(call, start: DateTime.now(), conv: conversation);
++  ActiveCall.instance.attach(call, start: DateTime.now(), conv: conversation, open: false);
 +  wakeCallActive = () => call.phase != CallPhase.ended;
 +  // 通话 keepAlive：收起/后台也不被系统收走麦克风与音频会话。
 +  unawaited(const MethodChannel('dsh/call-overlay').invokeMethod<void>('keepAlive', {'active': true}));
@@ -127561,7 +127568,7 @@ index 2f99689f..c1c78131 100644
        transitionsBuilder: (_, animation, _, child) {
          final curve = CurvedAnimation(parent: animation, curve: AppMotion.enter, reverseCurve: AppMotion.exit);
          // Opening: the page rises out of the dark.
-@@ -79,16 +252,25 @@ Future<void> openChatCall(
+@@ -79,16 +256,25 @@ Future<void> openChatCall(
        },
      ),
    );
@@ -127590,7 +127597,7 @@ index 2f99689f..c1c78131 100644
    @override
    ConsumerState<VoiceCallPage> createState() => _VoiceCallPageState();
  }
-@@ -118,35 +300,70 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -118,35 +304,70 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
    /// and the page comes in without its staggered rise.
    bool _still = false;
  
@@ -127674,7 +127681,7 @@ index 2f99689f..c1c78131 100644
        ),
        // The saved ones, not the defaults shown while they load (a first call after launch).
        choices: () async {
-@@ -165,6 +382,9 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -165,6 +386,9 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
          if ((await callSettings.ready()).cue && _call.cueStill) await playThinkingCue(audio);
        },
      )..addListener(_changed);
@@ -127684,7 +127691,7 @@ index 2f99689f..c1c78131 100644
      // Changed in 通话设置 (or anywhere) during the call: from the next sentence on.
      ref.listenManual(speechVoiceSettingsProvider, (_, _) => unawaited(_settleVoice()));
      ref.listenManual(voiceSettingsProvider, (_, _) => unawaited(_call.refreshRecognizer()));
-@@ -172,7 +392,49 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -172,7 +396,49 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
      ref.listenManual(callSettingsProvider.select((s) => s.pause), (_, pause) => _call.setPause(pause));
      HapticFeedback.mediumImpact();
      _enter.forward();
@@ -127734,7 +127741,7 @@ index 2f99689f..c1c78131 100644
    }
  
    /// Live captions, once the call listens, when the streaming model is on the phone.
-@@ -209,25 +471,59 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -209,25 +475,59 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
  
    int _settling = 0;
  
@@ -127806,7 +127813,7 @@ index 2f99689f..c1c78131 100644
      } on Object {
        // Without live captions the call goes on as before.
        _live = null;
-@@ -265,6 +561,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -265,6 +565,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
      switch (phase) {
        case CallPhase.listening when _since == null:
          _since = DateTime.now();
@@ -127814,7 +127821,7 @@ index 2f99689f..c1c78131 100644
          HapticFeedback.lightImpact();
          // Anonymous usage statistics: a call got through (the microphone is on).
          ref.read(usageStatsProvider.notifier).count(UsageCount.call);
-@@ -313,22 +610,108 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -313,22 +614,108 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
  
    @override
    void didChangeAppLifecycleState(AppLifecycleState state) {
@@ -127928,7 +127935,7 @@ index 2f99689f..c1c78131 100644
    void _hangUp() {
      HapticFeedback.heavyImpact();
      _call.hangUp();
-@@ -459,6 +842,8 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -459,6 +846,8 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
  
    @override
    Widget build(BuildContext context) {
@@ -127937,7 +127944,7 @@ index 2f99689f..c1c78131 100644
      final l10n = context.l10n;
      final theme = Theme.of(context);
      _still = AppMotion.reduced(context);
-@@ -645,6 +1030,17 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -645,6 +1034,17 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
                          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                          crossAxisAlignment: CrossAxisAlignment.end,
                          children: [
@@ -127955,7 +127962,7 @@ index 2f99689f..c1c78131 100644
                            _rise(
                              0.4,
                              CallKey(
-@@ -658,7 +1054,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -658,7 +1058,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
                              distance: 28,
                            ),
                            _rise(
