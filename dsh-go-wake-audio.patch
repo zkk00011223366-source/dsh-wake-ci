@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Mon, 30 Nov 2026 19:59:39 +0800
-Subject: [PATCH] unlock single shell route
+Date: Mon, 30 Nov 2026 20:01:24 +0800
+Subject: [PATCH] model-driven unlock
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 466 files changed, 36685 insertions(+), 1633 deletions(-)
+ 466 files changed, 36673 insertions(+), 1633 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -2776,7 +2776,7 @@ index 612f94d1..7fece7e8 100644
  }
  
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
-index 2fc7cd59..15edda60 100644
+index 2fc7cd59..a617e86d 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
 @@ -52,6 +52,8 @@ import java.util.concurrent.TimeUnit
@@ -3024,7 +3024,7 @@ index 2fc7cd59..15edda60 100644
              "a11yKeeper" to keeperStatus(),
              "task" to tasks.snapshot().toMap(),
              "taskInterruption" to taskJournal.status(),
-@@ -943,16 +1036,641 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -943,16 +1036,628 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
      override fun shownControls(): TaskControls? =
          displaySelection.controls { task, owner, reason -> stopOwner(task, owner, reason) }
  
@@ -3043,31 +3043,18 @@ index 2fc7cd59..15edda60 100644
 -    override fun onTaskStarted(owner: PhoneTasks.Owner) = skillLifecycle.started(owner)
 +    override fun onTaskStarted(owner: PhoneTasks.Owner) {
 +        skillLifecycle.started(owner)
-+        // 锁屏操作总开关：关 = 锁屏/熄屏下什么都不做（隐秘优先），连屏都不点亮。
-+        // 开 = 任务开始点亮屏幕并自动解锁（点亮→上滑→点数字键，全在 App 侧完成）；
-+        // 模型只在解不开时收到失败原因，不再自己敲密码。
++        // 锁屏操作总开关：关 = 锁屏/熄屏下什么都不做（隐秘优先）。
 +        if (!lockScreenOpsOn()) {
 +            log.add("任务开始", null, "锁屏操作已关闭", "不点亮、不解锁")
 +            return
 +        }
-+        // 完整链：查电源 → 唤醒 → 等一秒（荣耀熄屏冻结虚拟屏，显示通道要时间解冻）→
-+        // 按目标屏查通道（主屏=无障碍连接，虚拟屏=会话存活）。结果落到「最近操作」。
++        // 解锁不再由 App 做：锁屏时 PhoneCore 会把实测步骤交给模型，让它用 shell 自己解。
++        // 这里只记录开局状态（点亮与上滑都在模型那一步里做）。
 +        core.worker.run(15_000, 25_000) {
-+            runCatching { deviceUnlock.wakeScreen() }
-+            Thread.sleep(1000)
-+            // 锁着就本地快速解锁（触摸点键，约 2 秒）：虚拟屏任务解了也无害，主屏任务解了才能干活。
-+            val locked = runCatching { deviceUnlock.status()["keyguardLocked"] == true }.getOrDefault(false)
-+            val unlockRes: Map<String, Any?> = if (locked) {
-+                runCatching { deviceUnlock.fastUnlock() }.getOrElse {
-+                    mapOf("ok" to false, "unlocked" to false, "reason" to "exception:${it.javaClass.simpleName}")
-+                }
-+            } else {
-+                mapOf("ok" to true, "unlocked" to true, "reason" to "alreadyUnlocked")
-+            }
 +            val bgAlive = runCatching { background.sessionAlive() }.getOrDefault(false)
 +            val mainOk = PhoneRegistry.mainDriver?.availability()?.ok == true
 +            val state = runCatching { deviceUnlock.status() }.getOrElse { emptyMap() }
-+            val summary = "任务开始唤醒 · 交互=${state["interactive"]} 锁屏=${state["keyguardLocked"]} 解锁=${if (unlockRes["unlocked"] == true) "成功" else unlockRes["reason"]}" +
++            val summary = "任务开始 · 交互=${state["interactive"]} 锁屏=${state["keyguardLocked"]} 自动解锁=关(App不插手)" +
 +                " · 主屏通道=${if (mainOk) "在" else "断"} 虚拟屏会话=${when (bgAlive) { true -> "活"; false -> "死"; null -> "无" }}"
 +            log.add("任务开始", null, summary, if (mainOk) "可操作" else "主屏通道断")
 +        }
@@ -3668,7 +3655,7 @@ index 2fc7cd59..15edda60 100644
      override fun isLocked(): Boolean {
          val km = app.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
          val power = app.getSystemService(Context.POWER_SERVICE) as PowerManager
-@@ -990,7 +1708,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -990,7 +1695,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
          if (screen != PhoneScreen.BACKGROUND) return null
          background.endTask(owner.taskId)
          // l10n:keep agent stop reason
@@ -3677,7 +3664,7 @@ index 2fc7cd59..15edda60 100644
      }
  
      override fun a11yState(): A11yState = when {
-@@ -999,18 +1717,121 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -999,18 +1704,121 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
          else -> A11yState.DISABLED
      }
  
@@ -3733,13 +3720,13 @@ index 2fc7cd59..15edda60 100644
          // l10n:keep agent stop reason
 -        return "不打扰模式（后台屏）用不了$reason。只能在主屏操作；要用后台屏请用户到 设置 → 手机操控 → 不打扰模式 开通。"
 +        return "虚拟屏用不了$reason。这轮请在主屏操作（background:false），或请用户到 设置 → 手机操控 → 不打扰模式 授权 Shizuku / ADB 后再用虚拟屏。"
-+    }
-+
+     }
+ 
 +    /** 【4ou】通用自愈：open 失败后的全量重置（新身份+清账+断旧通道）。 */
 +    override fun resetVscreenForReopen() {
 +        runCatching { background.resetForReopen() }
-     }
- 
++    }
++
 +    /** 【4oy】上一任务"停止"的中断收尾是否还在进行：进行中新任务 open 应等它走完，不硬拒。 */
 +    override fun vscreenInterruptInProgress(): Boolean = background.interruptInProgress()
 +
@@ -3801,7 +3788,7 @@ index 2fc7cd59..15edda60 100644
  
      override fun notifyFix(kind: String) = notifyFixFor(tasks, kind)
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt
-index 6c701851..0e2d7d0d 100644
+index 6c701851..78f5d457 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt
 @@ -1,9 +1,12 @@
@@ -5025,7 +5012,7 @@ index 6c701851..0e2d7d0d 100644
      }
  
      /** Consent may wait; recheck the fixed request's app rules at start admission. */
-@@ -803,6 +1737,22 @@ class PhoneCore(
+@@ -803,6 +1737,23 @@ class PhoneCore(
  
      /** The driver for [screen], or the sentence explaining why there is none. */
      private fun driverFor(screen: PhoneScreen, owner: PhoneTasks.Owner): Either<String, PhoneDriver> {
@@ -5034,21 +5021,22 @@ index 6c701851..0e2d7d0d 100644
 +                // l10n:keep agent tool result
 +                return Either.Left("用户关闭了「锁屏操作」：手机锁着时不做任何操作。请提示用户先解锁手机。")
 +            }
-+            // 先走本地快速解锁（触摸点键，约 2 秒）；成功就直接继续，不再让模型多轮往返。
-+            val fast = runCatching { PhoneRegistry.deviceUnlock?.fastUnlock() }.getOrNull()
-+            if (fast?.get("unlocked") == true) {
-+                // 已解开，往下取驱动。
-+            } else {
-+                // l10n:keep agent tool result
-+                return Either.Left("主屏还锁着：解锁由 App 自己做（密码存在 设置 → 手机操控 → 锁屏自动解锁）。你不要自己解锁、也不要要密码，稍等几秒重试一次；" +
-+                    "按它返回的步骤读屏点数字键盘解锁，解开后重做这一步。" +
-+                    "如果这个任务在虚拟屏也能完成，也可以先 open 到虚拟屏（b 开头屏号）继续。")
-+            }
++            // 解锁交给模型自己做（用户拍板：App 侧那套走不通）。
++            // l10n:keep agent tool result
++            return Either.Left(
++                "主屏还锁着，你自己解（密码在你记忆里，用户存过）：\n" +
++                    "1. android_shell: input keyevent 224，然后等 2 秒（不等的话键盘还没出来）。\n" +
++                    "2. input swipe 屏宽一半 屏高90% 屏宽一半 屏高35% 300，等 0.8 秒。\n" +
++                    "3. 逐位敲：KEYCODE_0..9 = 7,8,9,10,11,12,13,14,15,16，每位之后 sleep 0.3。\n" +
++                    "4. 千万别补回车：输完六位等 2 秒，系统自己弹开。\n" +
++                    "5. 复查 KeyguardShowing=false 就是解开了，解开后重做这一步。\n" +
++                    "连着两次没解开就停手，如实告诉机主卡在哪一步。",
++            )
 +        }
          val d = env.driver(screen, owner) ?: return Either.Left(unavailable(screen))
          val av = try {
              d.availability()
-@@ -816,8 +1766,210 @@ class PhoneCore(
+@@ -816,8 +1767,210 @@ class PhoneCore(
          return Either.Right(d)
      }
  
@@ -5259,7 +5247,7 @@ index 6c701851..0e2d7d0d 100644
      /** Admission uses the same argument coercion and routing as the actual tool body. */
      fun requiredScreens(name: String, args: Map<String, Any?>): Either<String, List<PhoneScreen>> {
          return requiredScreens(name, Args(args))
-@@ -825,10 +1977,11 @@ class PhoneCore(
+@@ -825,10 +1978,11 @@ class PhoneCore(
  
      private fun requiredScreens(name: String, a: Args): Either<String, List<PhoneScreen>> {
          return when (name) {
@@ -5274,7 +5262,7 @@ index 6c701851..0e2d7d0d 100644
              // Arbitrary system commands take the main/global unknown-app lease, without reading a screen.
              PhoneToolCatalog.INTENT, PhoneToolCatalog.ANDROID_SHELL -> Either.Right(listOf(PhoneScreen.MAIN))
              PhoneToolCatalog.HANDOFF -> Either.Right(if (lastScreen == PhoneScreen.BACKGROUND)
-@@ -852,13 +2005,9 @@ class PhoneCore(
+@@ -852,13 +2006,9 @@ class PhoneCore(
          if (id == null) return Either.Left("缺少 $parameterName（屏幕号，如 s7）。先调用 screen 拿到屏幕号。")
          return PhoneScreen.ofScreenId(id)?.let { Either.Right(it) }
              // l10n:keep agent tool result
@@ -5289,7 +5277,7 @@ index 6c701851..0e2d7d0d 100644
      /** Every returned observation passes the final read policy before a driver candidate is
       * committed. This also covers post-action and stale-refresh frames, not just screen(). */
      private fun returnedScreen(driver: PhoneDriver, snapshot: ScreenSnapshot, owner: PhoneTasks.Owner,
-@@ -871,21 +2020,60 @@ class PhoneCore(
+@@ -871,21 +2021,60 @@ class PhoneCore(
  
      private fun screen(a: Args, owner: PhoneTasks.Owner): Out {
          if (!current(owner)) return stoppedOut("screen")
@@ -5359,7 +5347,7 @@ index 6c701851..0e2d7d0d 100644
          return Out(
              // l10n:keep agent tool result
              if (refused) "没有读取这个屏幕的内容。" else "",
-@@ -897,6 +2085,40 @@ class PhoneCore(
+@@ -897,6 +2086,40 @@ class PhoneCore(
          )
      }
  
@@ -5400,7 +5388,7 @@ index 6c701851..0e2d7d0d 100644
      private fun collect(a: Args, owner: PhoneTasks.Owner): Out {
          if (!current(owner)) return stoppedOut("collect")
          val sid = a.str("screen")
-@@ -912,7 +2134,6 @@ class PhoneCore(
+@@ -912,7 +2135,6 @@ class PhoneCore(
              is Either.Left -> return Out(d.value, error = true, summary = summary, decision = "unavailable")
              is Either.Right -> d.value
          }
@@ -5408,7 +5396,7 @@ index 6c701851..0e2d7d0d 100644
          lastScreen = which
          val pkg = driver.foregroundPackage()
          safety.checkRead(pkg, null)?.let { return Out(it.message, error = true, app = pkg, summary = summary, decision = "refused:${it.rule}") }
-@@ -993,7 +2214,6 @@ class PhoneCore(
+@@ -993,7 +2215,6 @@ class PhoneCore(
              is Either.Right -> route.value
          }
          if (!current(owner)) return stoppedOut(summary)
@@ -5416,7 +5404,7 @@ index 6c701851..0e2d7d0d 100644
          val driver = when (val d = driverFor(which, owner)) {
              is Either.Left -> return Out(d.value, error = true, summary = summary, decision = "unavailable")
              is Either.Right -> d.value
-@@ -1027,7 +2247,7 @@ class PhoneCore(
+@@ -1027,7 +2248,7 @@ class PhoneCore(
              }
              val failure = AtomicReference<SafetyGate.Verdict.Refuse?>(null)
              fun allowed(): Boolean {
@@ -5425,7 +5413,7 @@ index 6c701851..0e2d7d0d 100644
                  if (failure.get() != null) return false
                  (verdict() as? SafetyGate.Verdict.Refuse)?.let { failure.compareAndSet(null, it) }
                  return failure.get() == null
-@@ -1129,7 +2349,6 @@ class PhoneCore(
+@@ -1129,7 +2350,6 @@ class PhoneCore(
              is Either.Left -> return Out(d.value, error = true, summary = summary, decision = "unavailable")
              is Either.Right -> d.value
          }
@@ -5433,7 +5421,7 @@ index 6c701851..0e2d7d0d 100644
          lastScreen = which
          val visual = (action as? PhoneAction.TapXY)?.let { driver.coordinateTarget(it) }
          val target: TargetInfo? = if (id != null && kind != WriteKind.TAP_XY) {
-@@ -1235,14 +2454,14 @@ class PhoneCore(
+@@ -1235,14 +2455,14 @@ class PhoneCore(
      /** The element no longer matches its snapshot: refuse and show the screen as it is now. */
      private fun stale(driver: PhoneDriver, sid: String, summary: String, owner: PhoneTasks.Owner, refusal: String? = null): Out {
          val now = try {
@@ -5451,7 +5439,7 @@ index 6c701851..0e2d7d0d 100644
                      else returnedScreen(driver, observed, owner)
                  }
              }
-@@ -1270,8 +2489,13 @@ class PhoneCore(
+@@ -1270,8 +2490,13 @@ class PhoneCore(
              "home" -> PhoneAction.GlobalKey.HOME
              "recents" -> PhoneAction.GlobalKey.RECENTS
              "notifications" -> PhoneAction.GlobalKey.NOTIFICATIONS
@@ -5466,7 +5454,7 @@ index 6c701851..0e2d7d0d 100644
          }
          val sid = a.str("screen")
          val which = if (sid == null) {
-@@ -1287,13 +2511,22 @@ class PhoneCore(
+@@ -1287,13 +2512,22 @@ class PhoneCore(
              is Either.Left -> return Out(d.value, error = true, summary = summary, decision = "unavailable")
              is Either.Right -> d.value
          }
@@ -5490,7 +5478,7 @@ index 6c701851..0e2d7d0d 100644
          }))
          if (!current(owner)) return stoppedOut(summary)
          val action = PhoneAction.Key(sid ?: "${which.prefix}0", key)
-@@ -1314,6 +2547,22 @@ class PhoneCore(
+@@ -1314,6 +2548,22 @@ class PhoneCore(
          } catch (e: Throwable) { skillTrace.fail(ticket); throw e }
      }
  
@@ -5513,7 +5501,7 @@ index 6c701851..0e2d7d0d 100644
      private fun handoff(a: Args, scope: SerialWorker.Scope, owner: PhoneTasks.Owner): Out {
          if (!current(owner)) return stoppedOut("handoff")
          // l10n:keep agent tool result
-@@ -1362,6 +2611,7 @@ class PhoneCore(
+@@ -1362,6 +2612,7 @@ class PhoneCore(
          summary = summary, decision = "stopped")
  
      companion object {
@@ -5521,7 +5509,7 @@ index 6c701851..0e2d7d0d 100644
          internal const val REPLAY = "replay"
          internal const val FOCUS_TEXT = "focus_text"
  
-@@ -1370,6 +2620,9 @@ class PhoneCore(
+@@ -1370,6 +2621,9 @@ class PhoneCore(
          const val PAUSE_WAIT_MS = 600_000L
          const val HANDOFF_MS = 600_000L
  
@@ -7045,7 +7033,7 @@ index a09015e7..f099f843 100644
          /** No confirmation surface is reachable, so this one action did not run. */
          // l10n:keep agent no-gate protocol
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
-index cbfb0de3..713d0b48 100644
+index cbfb0de3..a33bd85e 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
 @@ -22,8 +22,26 @@ object PhoneToolCatalog {
@@ -7157,7 +7145,7 @@ index cbfb0de3..713d0b48 100644
              SCREEN,
              // l10n:keep agent tool catalog
 -            "读当前屏幕：每行一个元素，[编号] 只在本屏有效。detail:true 附坐标，结果可能截断；image:true 请求截图，安全或能力限制时可能不附图（主屏可带编号，后台图不带编号）；background:true 读后台屏。元素少或为空不表示页面安全；本机文字识别不可用时按回话提示处理，无法核对目标就 handoff。",
-+            "读当前屏幕：每行一个元素，[编号] 只在本屏有效。detail:true 附坐标，结果可能截断；image:true 请求截图，安全或能力限制时可能不附图（主屏可带编号，后台图不带编号）；读哪块屏由系统按设置决定，**你不需要也不许自己决定**。元素少或为空不表示页面安全；本机文字识别不可用时按回话提示处理；无法核对目标就截图看画面、按截图坐标继续操作。**读不到文字 ≠ 没打开**：网页、银行等页面常是敏感视图或网页树，读屏 0 项不代表应用没落屏；打开是否成功以打开回包为准，不要据此切换屏幕或重新打开。**截图报“没有可用坐标凭据”≠操作失败**：那是画面被浮动层（键盘、粘贴菜单、弹窗）遮挡，发 key back 收起浮动层（键盘弹出收键盘、菜单弹出收菜单），再 screen(image:true) 取新凭据继续操作；不要 handoff、不要停下来。自绘窗口流程中点输入框后键盘必然弹起：这一步不要截图，直接 key paste；粘贴完发 key back 收起键盘再截图核对。**读屏连续两次都没有图时停止读屏**：先核对 open 结果（开成没开成），或稍等几秒再读一次；仍然空就带着猜测询问用户，禁止无限读屏。**锁屏时**：解锁由 App 自己在任务开始时完成（点亮→上滑→点数字键），密码存在 设置 → 手机操控 → 锁屏自动解锁。你不要自己解锁、不要要密码、不要一步步点键盘；解不开就如实告诉机主请他手动解锁。纯虚拟屏任务不需要解锁。",
++            "读当前屏幕：每行一个元素，[编号] 只在本屏有效。detail:true 附坐标，结果可能截断；image:true 请求截图，安全或能力限制时可能不附图（主屏可带编号，后台图不带编号）；读哪块屏由系统按设置决定，**你不需要也不许自己决定**。元素少或为空不表示页面安全；本机文字识别不可用时按回话提示处理；无法核对目标就截图看画面、按截图坐标继续操作。**读不到文字 ≠ 没打开**：网页、银行等页面常是敏感视图或网页树，读屏 0 项不代表应用没落屏；打开是否成功以打开回包为准，不要据此切换屏幕或重新打开。**截图报“没有可用坐标凭据”≠操作失败**：那是画面被浮动层（键盘、粘贴菜单、弹窗）遮挡，发 key back 收起浮动层（键盘弹出收键盘、菜单弹出收菜单），再 screen(image:true) 取新凭据继续操作；不要 handoff、不要停下来。自绘窗口流程中点输入框后键盘必然弹起：这一步不要截图，直接 key paste；粘贴完发 key back 收起键盘再截图核对。**读屏连续两次都没有图时停止读屏**：先核对 open 结果（开成没开成），或稍等几秒再读一次；仍然空就带着猜测询问用户，禁止无限读屏。**锁屏时**：你自己解——密码在你记忆里（机主存过）。步骤：input keyevent 224 点亮 → 等 2 秒 → input swipe 上滑 → 逐位 input keyevent（0~9 = 7~16，每位 sleep 0.3）→ 不补回车，等 2 秒自己开 → 查 KeyguardShowing。连着两次没解开就停手，告诉机主卡在哪。纯虚拟屏任务不需要解锁。",
              linkedMapOf(
                  // l10n:keep agent tool catalog
                  "detail" to bool("附上已返回元素的坐标，不保证完整页面"),
