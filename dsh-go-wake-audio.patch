@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Mon, 30 Nov 2026 18:57:47 +0800
-Subject: [PATCH] gesture unlock final
+Date: Mon, 30 Nov 2026 19:09:14 +0800
+Subject: [PATCH] gesture unlock + speak-anyway
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 466 files changed, 36679 insertions(+), 1632 deletions(-)
+ 466 files changed, 36691 insertions(+), 1633 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -120925,7 +120925,7 @@ index a361bf55..a7f48c05 100644
    await audio.end(id);
  }
 diff --git a/app/lib/speech/call/voice_call.dart b/app/lib/speech/call/voice_call.dart
-index d97ef1a0..66ad5f0c 100644
+index d97ef1a0..6aebac2e 100644
 --- a/app/lib/speech/call/voice_call.dart
 +++ b/app/lib/speech/call/voice_call.dart
 @@ -20,7 +20,9 @@ import 'dart:async';
@@ -121014,7 +121014,7 @@ index d97ef1a0..66ad5f0c 100644
      _turns.add(CallTurn(_heard));
      _reply = '';
      _said = '';
-@@ -432,13 +454,76 @@ class VoiceCallController extends ChangeNotifier {
+@@ -432,13 +454,87 @@ class VoiceCallController extends ChangeNotifier {
      }
    }
  
@@ -121057,7 +121057,19 @@ index d97ef1a0..66ad5f0c 100644
 +  }
 +
    void _onReply(CallReply reply) {
-     if (_phase == CallPhase.ended || _replyDone) return;
+-    if (_phase == CallPhase.ended || _replyDone) return;
++    if (_phase == CallPhase.ended) return;
++    if (_replyDone) {
++      // 这一轮被标成"不念"（跳过、插话取消、或上轮已收尾），但文字还在来：
++      // 以前这里直接 return，结果就是"屏幕上出字、耳机里没声"，连日志都没有。
++      // 现在改成文字来了就念——宁可多念一句，也不要让机主以为通话坏了。
++      final text = reply.text.trim();
++      if (reply.done || text.isEmpty) return;
++      diagWake('call#$id: reply was hushed, speaking anyway (${reply.text.length} chars)');
++      _replyDone = false;
++      _spoken = 0;
++      _reply = '';
++    }
 +    if (reply.fresh) {
 +      // 新的一步：**还没开口**的旧内容作废，正在念的这一句说完——
 +      // 以前这里直接 _stopVoice()，每步都掐一次，结果每句只念出半句（用户 17:5x 报的）。
@@ -121094,7 +121106,7 @@ index d97ef1a0..66ad5f0c 100644
        _spoken = text.length;
        _reply = text;
        if (_turns.isNotEmpty) _turns.last = CallTurn(_turns.last.you, her: text);
-@@ -496,8 +581,11 @@ class VoiceCallController extends ChangeNotifier {
+@@ -496,8 +592,11 @@ class VoiceCallController extends ChangeNotifier {
      unawaited(thinkingCue?.call());
    }
  
@@ -121106,7 +121118,7 @@ index d97ef1a0..66ad5f0c 100644
      final turn = _turn;
      _outSub = out.events.listen((event) {
        if (!identical(_out, out) || _phase == CallPhase.ended) return;
-@@ -505,6 +593,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -505,6 +604,7 @@ class VoiceCallController extends ChangeNotifier {
          case SpeechOutStarted():
            _voiced = true;
            _cueTimer?.cancel();
@@ -121114,7 +121126,7 @@ index d97ef1a0..66ad5f0c 100644
            if (_phase == CallPhase.thinking || _phase == CallPhase.listening) _set(CallPhase.speaking);
          case SpeechOutLevel(:final value):
            _voiceLevel = value;
-@@ -587,6 +676,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -587,6 +687,7 @@ class VoiceCallController extends ChangeNotifier {
        if (ready != null) {
          _initialSpeaker = null;
          _set(CallPhase.listening);
@@ -121122,7 +121134,7 @@ index d97ef1a0..66ad5f0c 100644
          ready.complete();
          return;
        }
-@@ -628,6 +718,8 @@ class VoiceCallController extends ChangeNotifier {
+@@ -628,6 +729,8 @@ class VoiceCallController extends ChangeNotifier {
    }
  
    void _end(CallEnd why) {
@@ -121131,7 +121143,7 @@ index d97ef1a0..66ad5f0c 100644
      if (_phase == CallPhase.ended) return;
      if (audio.requiresSpeakerAck) _speakerRequest++;
      unawaited(const DiagnosticsChannel().recordVoiceStage('call_ended', code: why.index));
-@@ -649,6 +741,12 @@ class VoiceCallController extends ChangeNotifier {
+@@ -649,6 +752,12 @@ class VoiceCallController extends ChangeNotifier {
        unawaited(const DiagnosticsChannel().recordVoiceStage('listening'));
      }
      _phase = phase;
