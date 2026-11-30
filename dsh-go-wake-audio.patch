@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Mon, 30 Nov 2026 22:13:58 +0800
-Subject: [PATCH] swap key sticky + proactive call fix
+Date: Mon, 30 Nov 2026 22:33:40 +0800
+Subject: [PATCH] shell survives lock + proactive call ring + swap sticky
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 469 files changed, 36805 insertions(+), 1659 deletions(-)
+ 469 files changed, 36762 insertions(+), 1659 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -1243,10 +1243,10 @@ index 00000000..f85ed1c6
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt
 new file mode 100644
-index 00000000..a6bcb3ab
+index 00000000..cfb6ad31
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt
-@@ -0,0 +1,433 @@
+@@ -0,0 +1,378 @@
 +package io.github.ccch1mneyyy.dsh_app.companion
 +
 +
@@ -1540,63 +1540,8 @@ index 00000000..a6bcb3ab
 +    private fun voiceCall(rule: Rule) {
 +        // 记呼叫任务：跟踪这通的结果，未回复状态会随评估消息带给模型。
 +        callTasks.getOrPut(rule.id) { CallTask(rule) }
-+        if (hiddenPref()) {
-+            // 隐藏开关打开：不弹全屏响铃，只发一条点开去通话页的通知，
-+            // 通话由 Dart 端监听事件后台拉起，屏幕上只有细条。
-+            runCatching {
-+                nm.createNotificationChannel(NotificationChannel(CHANNEL, "空空的陪伴", NotificationManager.IMPORTANCE_HIGH))
-+                val intent = Intent(context, MainActivity::class.java)
-+                    .setAction("io.github.ccch1mneyyy.kongkong.action.VOICE_CALL")
-+                    .putExtra(io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_TEXT, rule.text)
-+                    .putExtra(io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_SILENCE, silenceSeconds().toInt())
-+                    .putExtra(io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_FROM_RULE, true)
-+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-+                val pending = PendingIntent.getActivity(
-+                    context, Random.nextInt(1000, 2000), intent,
-+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-+                )
-+                nm.notify(NOTIFY_ID + Random.nextInt(20, 40),
-+                    Notification.Builder(context, CHANNEL)
-+                        .setSmallIcon(android.R.drawable.ic_dialog_email)
-+                        .setContentTitle("空空来电")
-+                        .setContentText(rule.text)
-+                        .setContentIntent(pending)
-+                        .setAutoCancel(true)
-+                        .build())
-+                // Dart 事件有人接 → 由它后台起通话；没人接（引擎没活着）→
-+                // 退回全屏意图通知，至少能把通话页唤起来，而不是只留一条普通通知。
-+                val sink = callEvents
-+                if (sink != null) {
-+                    sink.success(mapOf("text" to rule.text, "silence" to silenceSeconds()))
-+                } else {
-+                    runCatching {
-+                        val full = Intent(context, MainActivity::class.java)
-+                            .setAction("io.github.ccch1mneyyy.kongkong.action.VOICE_CALL")
-+                            .putExtra(io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_TEXT, rule.text)
-+                            .putExtra(io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_SILENCE, silenceSeconds().toInt())
-+                            .putExtra(io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_FROM_RULE, true)
-+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-+                        val p2 = PendingIntent.getActivity(
-+                            context, Random.nextInt(2000, 3000), full,
-+                            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-+                        )
-+                        nm.notify(NOTIFY_ID + Random.nextInt(40, 60),
-+                            Notification.Builder(context, CHANNEL)
-+                                .setSmallIcon(android.R.drawable.ic_dialog_email)
-+                                .setContentTitle("空空来电")
-+                                .setContentText(rule.text)
-+                                .setFullScreenIntent(p2, true)
-+                                .setAutoCancel(true)
-+                                .build())
-+                    }
-+                }
-+                // 原生即时细条（不等 Dart 800ms；后台也一样出来）。
-+                runCatching {
-+                    io.github.ccch1mneyyy.dsh_app.call.CallOverlay.show(context, 0, startCollapsed = true)
-+                }
-+            }
-+            return
-+        }
++        // 主动来电不再受「默认隐藏」开关限制（用户 22:2x：隐藏下实测多次根本不来电，
++        // 明确授权给主动来电开特例）。隐藏开关只影响机主自己发起的通话。
 +        // 主动语音通话：以「语音通话」入口拉起空空（响铃式全屏通话页）；拉起失败退回通知。
 +        val launched = runCatching {
 +            val intent = Intent(context, MainActivity::class.java)
@@ -2825,7 +2770,7 @@ index 612f94d1..636c22e4 100644
  }
  
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
-index 2fc7cd59..dc87c0ad 100644
+index 2fc7cd59..325dd3ec 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
 @@ -52,6 +52,8 @@ import java.util.concurrent.TimeUnit
@@ -3054,15 +2999,16 @@ index 2fc7cd59..dc87c0ad 100644
              "a11yKeeper" to keeperStatus(),
              "task" to tasks.snapshot().toMap(),
              "taskInterruption" to taskJournal.status(),
-@@ -943,16 +1017,651 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -943,16 +1017,652 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
      override fun shownControls(): TaskControls? =
          displaySelection.controls { task, owner, reason -> stopOwner(task, owner, reason) }
  
 -    override fun onStopAllRequested(reason: String, source: PhoneTasks.StopSource) { shell.cancelAll(); selfCheck.stop(); sessions.stopAll(reason, source) }
 +    override fun onStopAllRequested(reason: String, source: PhoneTasks.StopSource) {
-+        shell.cancelAll(); selfCheck.stop()
-+        // 熄屏不停任何任务（主屏任务由解锁原语唤醒后继续）；其余来源照停。
++        // 熄屏：不停任务，也**不许拆 shell**。以前 cancelAll 写在这行 return 之前，
++        // 锁屏广播一来就先断连接 —— 这就是"一锁屏 shell 就断"的真凶（用户 22:3x）。
 +        if (source == PhoneTasks.StopSource.SCREEN_OFF) return
++        shell.cancelAll(); selfCheck.stop()
 +        sessions.stopAll(reason, source)
 +    }
  
@@ -3708,7 +3654,7 @@ index 2fc7cd59..dc87c0ad 100644
      override fun isLocked(): Boolean {
          val km = app.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
          val power = app.getSystemService(Context.POWER_SERVICE) as PowerManager
-@@ -990,7 +1699,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -990,7 +1700,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
          if (screen != PhoneScreen.BACKGROUND) return null
          background.endTask(owner.taskId)
          // l10n:keep agent stop reason
@@ -3717,7 +3663,7 @@ index 2fc7cd59..dc87c0ad 100644
      }
  
      override fun a11yState(): A11yState = when {
-@@ -999,18 +1708,121 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -999,18 +1709,121 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
          else -> A11yState.DISABLED
      }
  
@@ -5591,7 +5537,7 @@ index 6c701851..857f1496 100644
          private val WRITES = setOf(FOCUS_TEXT, PhoneToolCatalog.TAP, PhoneToolCatalog.TYPE, PhoneToolCatalog.TAP_XY, PhoneToolCatalog.OPEN)
          /** An uncertain effect call tightens draft eligibility; it does not prove input was dispatched. */
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
-index 4a76535f..552f87a2 100644
+index 4a76535f..af950f7d 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 @@ -1,8 +1,20 @@
@@ -5657,7 +5603,7 @@ index 4a76535f..552f87a2 100644
      private lateinit var control: PhoneControl
      private var activity: ActivityPluginBinding? = null
      private var sink: ((Map<String, Any?>) -> Unit)? = null
-@@ -67,18 +91,394 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -67,18 +91,401 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          val choices: List<PhoneSkillReplayApps.Choice>)
      private var skillInspection: SkillInspection? = null
      private var skillSelectionRequest = Any()
@@ -5675,6 +5621,13 @@ index 4a76535f..552f87a2 100644
          promptOwner = Any()
          attached = true
          control.background.restoreKeptChannel()
++        // 每次启动都按需拉起常驻保活：光靠"切开关时启动"会漏——
++        // 装包/重启后没人再切开关，服务没起来，锁屏就冻进程、shell 跟着断。
++        runCatching {
++            val shellOn = control.shell.status()["enabled"] == true
++            val rules = PhoneRegistry.proactive?.rules()?.isNotEmpty() == true
++            ProactiveKeepAliveService.sync(appContext, shellOn || rules)
++        }
 +        // 悬浮窗开关：窗口开着时占住虚拟屏，别让一次任务收尾把屏销毁（A 方案）。
 +        PhoneRegistry.handBackToMain = {
 +            runCatching {
@@ -6052,7 +6005,7 @@ index 4a76535f..552f87a2 100644
          previewEvents = EventChannel(binding.binaryMessenger, "dsh/phone/preview").also { channel ->
              channel.setStreamHandler(object : EventChannel.StreamHandler {
                  override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
-@@ -103,9 +503,99 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -103,9 +510,99 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          }
      }
  
@@ -6152,7 +6105,7 @@ index 4a76535f..552f87a2 100644
          skillSelectionRequest = Any()
          skillInspection = null
          skillClient?.let { control.skillReplaySelections.retireClient(it); control.skillDrafts.retireClient(it) }
-@@ -123,6 +613,11 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -123,6 +620,11 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          events.setStreamHandler(null)
          sink?.let { control.removeSink(it) }
          sink = null
@@ -6164,7 +6117,7 @@ index 4a76535f..552f87a2 100644
      }
  
      override fun onAttachedToActivity(binding: ActivityPluginBinding) {
-@@ -167,6 +662,29 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -167,6 +669,29 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          }
      }
  
@@ -6194,7 +6147,7 @@ index 4a76535f..552f87a2 100644
      /** Both async control work and the status capture lane finish on the original main handler. */
      private fun complete(result: MethodChannel.Result, value: Result<Any?>) {
          main.post {
-@@ -199,7 +717,16 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -199,7 +724,16 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                      result.success(mapOf("ok" to false, "errorCode" to "invalidArguments"))
                  } else if (enabled && !control.isEnabled()) {
                      result.success(mapOf("ok" to false, "errorCode" to "disabled"))
@@ -6212,7 +6165,7 @@ index 4a76535f..552f87a2 100644
              }
              "androidShellRequestPermission" -> async(result) { control.shell.requestShizukuPermission() }
              "androidShellStartPairing" -> async(result) { control.shell.startAdbPairing() }
-@@ -219,6 +746,173 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -219,6 +753,173 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  else async(result) { control.shell.connect(port) }
              }
              "androidShellStop" -> { control.shell.cancelAll(); result.success(true) }
@@ -6386,7 +6339,7 @@ index 4a76535f..552f87a2 100644
              "acknowledgeTaskInterruption" -> async(result) {
                  (call.argument<Any?>("batchToken") as? String)?.let(control::acknowledgeTaskInterruption) == true
              }
-@@ -237,9 +931,112 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -237,9 +938,112 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  if (enabled == null) result.success(false)
                  else async(result, shortControl = true) { control.setSkillSavePrompt(enabled) }
              }
@@ -6499,7 +6452,7 @@ index 4a76535f..552f87a2 100644
              "discardSkillReplay" -> {
                  val args = call.arguments as? Map<*, *>
                  val id = args?.get("invocation") as? String
-@@ -249,6 +1046,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -249,6 +1053,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  result.success(if (removed) mapOf("kind" to "discarded") else replayRejected("stale"))
              }
              "setBackgroundPreview" -> result.success(control.preview.setEnabled(call.argument<Boolean>("enabled") == true))
@@ -6603,7 +6556,7 @@ index 4a76535f..552f87a2 100644
              "setBackgroundKeep" -> {
                  val selected = call.argument<String>("mode").orEmpty()
                  val enabled = call.argument<Boolean>("enabled") == true
-@@ -388,6 +1282,165 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -388,6 +1289,165 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          control.skillDrafts.clientCurrent(value.client) && control.skillDrafts.currentEpoch() == value.epoch &&
          value.origin.runtime.phoneSkillOriginCurrent(value.origin)
  
@@ -129235,7 +129188,7 @@ index 216e55cc..5a8ae0d1 100644
                        ),
                        // 模式 and 网页模式, quietly: the one solid element stays 新对话.
 diff --git a/app/lib/ui/shell/system_entry_host.dart b/app/lib/ui/shell/system_entry_host.dart
-index 172e773b..dab87134 100644
+index 172e773b..048668a7 100644
 --- a/app/lib/ui/shell/system_entry_host.dart
 +++ b/app/lib/ui/shell/system_entry_host.dart
 @@ -37,9 +37,18 @@ import '../../state/compose_inbox.dart';
@@ -129289,7 +129242,7 @@ index 172e773b..dab87134 100644
      _offFiles?.call();
      super.dispose();
    }
-@@ -138,8 +158,72 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
+@@ -138,8 +158,76 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
      return totalAttachmentBytes(draft?.attachments ?? const []);
    }
  
@@ -129323,7 +129276,11 @@ index 172e773b..dab87134 100644
 +        }
 +        // 用户规矩：隐藏开关打开时所有语音通话（规则来电、AI 键）都以细条起步；
 +        // 关掉才是完整通话页。AI 键不再被拉后台，界面保持在前台、通话落成细条。
-+        final startHidden = (await ref.read(callSettingsProvider.notifier).ready()).hidden;
++        // 主动来电（规则/模型发起）一律走响铃页：不受「默认隐藏」开关影响（用户 22:2x 定的特例）。
++        // 隐藏开关只管机主自己发起的通话（唤醒 / AI 键 / 手动）。
++        final startHidden = entry.fromRule
++            ? false
++            : (await ref.read(callSettingsProvider.notifier).ready()).hidden;
 +        String? id;
 +        if (entry.fromRule) {
 +          // 规则发起的通话：接在规则专用的那条对话上，不新建（手动通话不受影响）。
