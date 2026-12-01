@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Tue, 01 Dec 2026 11:11:48 +0800
+Date: Tue, 01 Dec 2026 11:24:50 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 474 files changed, 37060 insertions(+), 1669 deletions(-)
+ 475 files changed, 37106 insertions(+), 1670 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -249,7 +249,7 @@ index f2d6b7e7..640fafa4 100644
      }
  
 diff --git a/app/android/app/src/main/AndroidManifest.xml b/app/android/app/src/main/AndroidManifest.xml
-index 1473ba24..56306b4a 100644
+index 1473ba24..b2cc6fee 100644
 --- a/app/android/app/src/main/AndroidManifest.xml
 +++ b/app/android/app/src/main/AndroidManifest.xml
 @@ -6,6 +6,8 @@
@@ -261,7 +261,7 @@ index 1473ba24..56306b4a 100644
      <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
      <!-- The live activity (notify/LiveActivity.kt): Android 16 QPR1+ promotes it to a Live Update.
           Normal, granted at install; older systems skip a permission they don't define. -->
-@@ -43,6 +45,20 @@
+@@ -43,16 +45,31 @@
      <!-- libadb-android declares no targetSdk, so the merger implies READ_PHONE_STATE ("读取手机状态");
           nothing here reads it. -->
      <uses-permission android:name="android.permission.READ_PHONE_STATE" tools:node="remove" />
@@ -282,7 +282,11 @@ index 1473ba24..56306b4a 100644
      <!-- flutter_webrtc's AudioSwitch asks for these; DSH Remote is data only and must not
           manage system audio routing. Its native audio module uses media attributes (webrtc_peer.dart). -->
      <uses-permission android:name="android.permission.BLUETOOTH" tools:node="remove" />
-@@ -52,7 +68,7 @@
+-    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" tools:node="remove" />
++    <!-- 空空自己拨出去的电话：接通即开免提（机主手动拨号不经过）。 -->
++    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+ 
+     <!-- The rootfs contains plaintext credentials; exclude it from Android backup.
           TODO(targetSdk >= 31): also configure dataExtractionRules. -->
      <application
          android:allowBackup="false"
@@ -291,7 +295,7 @@ index 1473ba24..56306b4a 100644
          android:name="${applicationName}"
          android:icon="@mipmap/ic_launcher"
          android:roundIcon="@mipmap/ic_launcher_round"
-@@ -82,6 +98,16 @@
+@@ -82,6 +99,16 @@
                   (MainActivity.getMetaData reads the meta-data above whichever alias opened it.) -->
          </activity>
  
@@ -308,7 +312,7 @@ index 1473ba24..56306b4a 100644
          <!-- 桌面图标 (icons/LauncherIcons.kt): one launcher entry per icon, all opening MainActivity;
               exactly one is enabled. Each carries the long-press shortcuts (新对话, 语音输入;
               recent conversations are moved over by shortcuts/ShortcutsPlugin.rebind).
-@@ -234,6 +260,14 @@
+@@ -234,6 +261,14 @@
              android:theme="@android:style/Theme.Material.Light.NoActionBar" />
  
          <!-- Quick Settings tile 「新对话」 (tile/NewChatTileService.kt). -->
@@ -323,7 +327,7 @@ index 1473ba24..56306b4a 100644
          <service
              android:name=".tile.NewChatTileService"
              android:exported="true"
-@@ -256,6 +290,24 @@
+@@ -256,6 +291,24 @@
                  android:value="Runs the user's local DeepSeek Harness agent server" />
          </service>
  
@@ -348,7 +352,7 @@ index 1473ba24..56306b4a 100644
          <!-- Keeps the floating pet's process up when only remote hosts are used (pet/PetOverlayService.kt). -->
          <service
              android:name=".pet.PetOverlayService"
-@@ -294,7 +346,7 @@
+@@ -294,7 +347,7 @@
              android:name=".phone.background.AdbPairingNotification$Receiver"
              android:exported="false">
              <intent-filter>
@@ -357,7 +361,7 @@ index 1473ba24..56306b4a 100644
              </intent-filter>
          </receiver>
  
-@@ -327,6 +379,14 @@
+@@ -327,6 +380,14 @@
          </receiver>
          <service android:name=".phone.background.PrivilegedKeepJob" android:permission="android.permission.BIND_JOB_SERVICE" android:exported="false" />
  
@@ -372,7 +376,7 @@ index 1473ba24..56306b4a 100644
          <!-- Chat artifacts: hands one file at a time to the app that opens it (files/FilesPlugin.kt). -->
          <provider
              android:name="androidx.core.content.FileProvider"
-@@ -348,6 +408,44 @@
+@@ -348,6 +409,44 @@
              android:name="com.google.mlkit.common.internal.MlKitInitProvider"
              android:authorities="${applicationId}.mlkitinitprovider"
              tools:node="remove" />
@@ -2086,6 +2090,54 @@ index 00000000..80cb8f58
 +        return result
 +    }
 +}
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/DialSpeaker.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/DialSpeaker.kt
+new file mode 100644
+index 00000000..2803a2ce
+--- /dev/null
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/DialSpeaker.kt
+@@ -0,0 +1,42 @@
++package io.github.ccch1mneyyy.dsh_app.phone
++
++import android.content.Context
++import android.media.AudioManager
++import android.os.Handler
++import android.os.Looper
++import io.github.ccch1mneyyy.dsh_app.wake.WakeTrace
++
++/**
++ * 空空自己拨出去的电话：接通就把音频切到免提。
++ *
++ * 只从 [PhoneControl.dialPhone] 里武装，机主手动拨号不经过这里，所以不受影响。
++ * 免提靠 AudioManager（需要 MODIFY_AUDIO_SETTINGS）。有的机型在 MODE_IN_CALL 下允许，
++ * 有的会忽略：无论结果如何都写一行日志（`dial: speaker on=…`），忽略时仍可读屏点免提。
++ */
++object DialSpeaker {
++    private val main = Handler(Looper.getMainLooper())
++    private var token = 0
++
++    /** 拨出后调用：最多等 90 秒接通，接通后开一次免提。 */
++    fun arm(context: Context) {
++        val app = context.applicationContext
++        val my = ++token
++        var ticks = 0
++        fun step() {
++            if (my != token) return
++            ticks++
++            val am = runCatching { app.getSystemService(AudioManager::class.java) }.getOrNull()
++            val inCall = runCatching { am?.mode == AudioManager.MODE_IN_CALL }.getOrDefault(false)
++            if (inCall) {
++                val ok = runCatching {
++                    am?.isSpeakerphoneOn = true
++                    am?.isSpeakerphoneOn == true
++                }.getOrDefault(false)
++                WakeTrace.log("dial: speaker on=$ok")
++                return
++            }
++            if (ticks < 180) main.postDelayed({ step() }, 500)
++        }
++        main.postDelayed({ step() }, 500)
++    }
++}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/McpServer.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/McpServer.kt
 index dd57c71b..9cbafcee 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/McpServer.kt
@@ -2811,7 +2863,7 @@ index 612f94d1..34f0079c 100644
  }
  
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
-index 2fc7cd59..15b978bf 100644
+index 2fc7cd59..7a01438d 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
 @@ -52,6 +52,8 @@ import java.util.concurrent.TimeUnit
@@ -3040,7 +3092,7 @@ index 2fc7cd59..15b978bf 100644
              "a11yKeeper" to keeperStatus(),
              "task" to tasks.snapshot().toMap(),
              "taskInterruption" to taskJournal.status(),
-@@ -943,16 +1017,663 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -943,16 +1017,665 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
      override fun shownControls(): TaskControls? =
          displaySelection.controls { task, owner, reason -> stopOwner(task, owner, reason) }
  
@@ -3210,6 +3262,8 @@ index 2fc7cd59..15b978bf 100644
 +    override fun dialPhone(number: String, done: (Map<String, Any?>) -> Unit) {
 +        val res = io.github.ccch1mneyyy.dsh_app.phone.PhoneRegistry.aicall?.dial(number)
 +            ?: mapOf("ok" to false, "errorCode" to "unavailable")
++        // 空空自己拨的号：接通即开免提（机主手动拨号不经过这里）。
++        if (res["ok"] == true) io.github.ccch1mneyyy.dsh_app.phone.DialSpeaker.arm(app)
 +        if (res["ok"] != true && res["errorCode"] == "missingPermission") {
 +            // 没电话权限：自动跳系统授权页。
 +            runCatching {
@@ -3706,7 +3760,7 @@ index 2fc7cd59..15b978bf 100644
      override fun isLocked(): Boolean {
          val km = app.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
          val power = app.getSystemService(Context.POWER_SERVICE) as PowerManager
-@@ -990,7 +1711,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -990,7 +1713,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
          if (screen != PhoneScreen.BACKGROUND) return null
          background.endTask(owner.taskId)
          // l10n:keep agent stop reason
@@ -3715,7 +3769,7 @@ index 2fc7cd59..15b978bf 100644
      }
  
      override fun a11yState(): A11yState = when {
-@@ -999,18 +1720,121 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -999,18 +1722,121 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
          else -> A11yState.DISABLED
      }
  
