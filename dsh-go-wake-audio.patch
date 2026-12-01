@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Tue, 01 Dec 2026 09:19:53 +0800
+Date: Tue, 01 Dec 2026 09:59:17 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 474 files changed, 36998 insertions(+), 1661 deletions(-)
+ 474 files changed, 36974 insertions(+), 1661 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -1260,10 +1260,10 @@ index 00000000..76593883
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt
 new file mode 100644
-index 00000000..58d3aff6
+index 00000000..1a20bb10
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt
-@@ -0,0 +1,414 @@
+@@ -0,0 +1,377 @@
 +package io.github.ccch1mneyyy.dsh_app.companion
 +
 +
@@ -1365,9 +1365,8 @@ index 00000000..58d3aff6
 +    fun start() {
 +        if (ticking) return
 +        ticking = true
-+        // 有规则就常驻前台保活：12 小时空窗里检查循环也得活着。
++        // 有规则就常驻前台保活：巡检没按时也得活着（巡检本身由 Dart 按机主设的频率驱动）。
 +        syncKeepAlive()
-+        tick()
 +    }
 +
 +    private fun syncKeepAlive() {
@@ -1379,13 +1378,6 @@ index 00000000..58d3aff6
 +        main.removeCallbacksAndMessages(null)
 +    }
 +
-+    private fun tick() {
-+        if (!ticking) return
-+        runCatching { evaluate() }
-+        // 对齐到下一个整分钟：定点规则只认那一分钟，2 分钟漂移会整天漏掉（08:24 实测没响）。
-+        val now = System.currentTimeMillis()
-+        main.postDelayed({ tick() }, 60_000L - now % 60_000L)
-+    }
 +
 +    fun rules(): List<Rule> = runCatching {
 +        decode(prefs.getString(K_RULES, "[]").orEmpty())
@@ -1431,10 +1423,10 @@ index 00000000..58d3aff6
 +    }
 +
 +    /** 检查频率（分钟），机主直接填数字。 */
-+    fun intervalMinutes(): Long = prefs.getLong(K_INTERVAL, 10L).coerceIn(1, 1440)
++    fun intervalMinutes(): Long = prefs.getLong(K_INTERVAL, 0L).coerceIn(0, 1440)
 +
 +    fun setIntervalMinutes(minutes: Long): Map<String, Any?> {
-+        if (minutes !in 1..1440) return mapOf("ok" to false, "reason" to "invalid")
++        if (minutes !in 0..1440) return mapOf("ok" to false, "reason" to "invalid")
 +        prefs.edit().putLong(K_INTERVAL, minutes).apply()
 +        return mapOf("ok" to true)
 +    }
@@ -1443,7 +1435,7 @@ index 00000000..58d3aff6
 +     * 主动来电里机主沉默几秒后 AI 继续说话（0~60，默认 8；用户 08:5x 要一两秒）。
 +     * 0 = 不要主动搭话，只在你开口后回话。
 +     */
-+    fun silenceSeconds(): Long = prefs.getLong(K_SILENCE, 8L).coerceIn(0, 60)
++    fun silenceSeconds(): Long = prefs.getLong(K_SILENCE, 0L).coerceIn(0, 60)
 +
 +    fun setSilenceSeconds(seconds: Long): Map<String, Any?> {
 +        if (seconds !in 0..60) return mapOf("ok" to false, "reason" to "invalid")
@@ -1468,18 +1460,6 @@ index 00000000..58d3aff6
 +            AppOpsManager.MODE_ALLOWED
 +    }.getOrDefault(false)
 +
-+    private fun evaluate() {
-+        for (rule in rules()) {
-+            if (rule.condition == "free") continue // 大白话规则交给模型的评估循环判断。
-+            val matched = when (rule.condition) {
-+                "screenMinutes" -> screenMinutes() >= rule.param
-+                "idleHours" -> idleHours() >= rule.param
-+                "dailyAt" -> dailyAtNow(rule.param)
-+                else -> false
-+            }
-+            if (matched) act(rule)
-+        }
-+    }
 +
 +    /** 近 [WINDOW_MS] 的真实前台时长（UsageEvents 逐事件，不含空空自己）。 */
 +    private fun screenMinutes(): Long {
@@ -1498,24 +1478,7 @@ index 00000000..58d3aff6
 +        return (System.currentTimeMillis() - last) / 3_600_000L
 +    }
 +
-+    private fun dailyAtNow(hhmm: Long): Boolean {
-+        val cal = Calendar.getInstance()
-+        val now = cal.get(Calendar.HOUR_OF_DAY) * 100L + cal.get(Calendar.MINUTE)
-+        // 只认那一分钟，过去就不补（用户 09:1x 定）。tick 每分钟对齐一次，保证这一分钟一定被看到。
-+        if (now != hhmm) return false
-+        val key = "fired:${hhmm}:${cal.get(Calendar.YEAR)}-${cal.get(Calendar.DAY_OF_YEAR)}"
-+        if (prefs.getBoolean(key, false)) return false
-+        prefs.edit().putBoolean(key, true).apply()
-+        return true
-+    }
 +
-+    private fun act(rule: Rule) {
-+        when (rule.action) {
-+            "popup" -> popup(rule)
-+            "voiceCall" -> voiceCall(rule)
-+            else -> notify(rule)
-+        }
-+    }
 +
 +    /** 通话事件（Dart 侧 ActiveCall.eventSink 转发过来）：跟踪接通/回复，按规则重拨。 */
 +    fun onCallEvent(event: String) {
@@ -111038,7 +111001,7 @@ index ec1a316d..4060da8f 100644
      "placeholders": {
        "version": {
 diff --git a/app/lib/l10n/gen/app_localizations.dart b/app/lib/l10n/gen/app_localizations.dart
-index 05ad2de7..07201875 100644
+index 05ad2de7..46d83ebd 100644
 --- a/app/lib/l10n/gen/app_localizations.dart
 +++ b/app/lib/l10n/gen/app_localizations.dart
 @@ -113,13 +113,13 @@ abstract class L10n {
@@ -112696,7 +112659,7 @@ index 05ad2de7..07201875 100644
 +  /// No description provided for @proactiveIntervalLabel.
 +  ///
 +  /// In zh, this message translates to:
-+  /// **'每多少分钟检查一次规则（1-1440）'**
++  /// **'每多少分钟检查一次规则（0-1440，0 = 不检查）'**
 +  String get proactiveIntervalLabel;
 +
 +  /// No description provided for @proactiveIntervalSub.
@@ -113675,7 +113638,7 @@ index 05ad2de7..07201875 100644
  
    /// No description provided for @workshopInstalledVersion.
 diff --git a/app/lib/l10n/gen/app_localizations_en.dart b/app/lib/l10n/gen/app_localizations_en.dart
-index 546fef86..3d51ac57 100644
+index 546fef86..64477b77 100644
 --- a/app/lib/l10n/gen/app_localizations_en.dart
 +++ b/app/lib/l10n/gen/app_localizations_en.dart
 @@ -1707,6 +1707,321 @@ class L10nEn extends L10n {
@@ -114624,7 +114587,7 @@ index 546fef86..3d51ac57 100644
 +  String get proactiveIntervalTitle => 'Check interval';
 +
 +  @override
-+  String get proactiveIntervalLabel => 'Check rules every N minutes (1-1440)';
++  String get proactiveIntervalLabel => 'Check rules every N minutes (0-1440, 0 = off)';
 +
 +  @override
 +  String proactiveIntervalSub(int n) {
@@ -114947,7 +114910,7 @@ index 546fef86..3d51ac57 100644
    String get wallpaperReplace => 'Replace picture';
  
 diff --git a/app/lib/l10n/gen/app_localizations_zh.dart b/app/lib/l10n/gen/app_localizations_zh.dart
-index c66b20de..6718e7ce 100644
+index c66b20de..efeea7e6 100644
 --- a/app/lib/l10n/gen/app_localizations_zh.dart
 +++ b/app/lib/l10n/gen/app_localizations_zh.dart
 @@ -19,10 +19,10 @@ class L10nZh extends L10n {
@@ -116241,7 +116204,7 @@ index c66b20de..6718e7ce 100644
  
    @override
 -  String get phoneIosReturnHint => '任务完成后回到当前对话，并停止手机操控服务。';
-+  String get proactiveIntervalLabel => '每多少分钟检查一次规则（1-1440）';
++  String get proactiveIntervalLabel => '每多少分钟检查一次规则（0-1440，0 = 不检查）';
  
    @override
 -  String get phoneIosNeedsSetup => '运行器尚未就绪，请确认本机引擎和开发者环境已配置。';
@@ -117567,7 +117530,7 @@ index b1175369..0c5f743b 100644
 +  "phonePrivilegedRootRiskBody": "root 管理器（Magisk、KernelSU 或 APatch）会弹窗问你。允许后，空空 以 root 运行自己的后台服务；只有打开「保持 root 通道」，断开或重启后才会自己再去申请。"
  }
 diff --git a/app/lib/l10n/parts/phone_en.arb b/app/lib/l10n/parts/phone_en.arb
-index 47d0cdf6..2a653d3e 100644
+index 47d0cdf6..ff8a774f 100644
 --- a/app/lib/l10n/parts/phone_en.arb
 +++ b/app/lib/l10n/parts/phone_en.arb
 @@ -253,6 +253,9 @@
@@ -117760,7 +117723,7 @@ index 47d0cdf6..2a653d3e 100644
 +    }
 +  },
 +  "proactiveIntervalTitle": "Check interval",
-+  "proactiveIntervalLabel": "Check rules every N minutes (1-1440)",
++  "proactiveIntervalLabel": "Check rules every N minutes (0-1440, 0 = off)",
 +  "proactiveIntervalSub": "Checks rules every {n} minutes",
 +  "@proactiveIntervalSub": {
 +    "placeholders": {
@@ -118070,7 +118033,7 @@ index 40aa7258..bf846b4c 100644
 +  "phoneSkillSaveFailed": "保存失败，请重试"
  }
 diff --git a/app/lib/l10n/parts/phone_zh.arb b/app/lib/l10n/parts/phone_zh.arb
-index 4d61a2d3..78050b9f 100644
+index 4d61a2d3..c1359343 100644
 --- a/app/lib/l10n/parts/phone_zh.arb
 +++ b/app/lib/l10n/parts/phone_zh.arb
 @@ -131,7 +131,7 @@
@@ -118402,7 +118365,7 @@ index 4d61a2d3..78050b9f 100644
 +    }
 +  },
 +  "proactiveIntervalTitle": "检查频率",
-+  "proactiveIntervalLabel": "每多少分钟检查一次规则（1-1440）",
++  "proactiveIntervalLabel": "每多少分钟检查一次规则（0-1440，0 = 不检查）",
 +  "proactiveIntervalSub": "每 {n} 分钟检查一次规则",
 +  "@proactiveIntervalSub": {
 +    "placeholders": {
@@ -120353,7 +120316,7 @@ index f7b0da28..fcb9d2fd 100644
  
 diff --git a/app/lib/phone/proactive_channel.dart b/app/lib/phone/proactive_channel.dart
 new file mode 100644
-index 00000000..9c2f1b7b
+index 00000000..9ae8d602
 --- /dev/null
 +++ b/app/lib/phone/proactive_channel.dart
 @@ -0,0 +1,140 @@
@@ -120478,7 +120441,7 @@ index 00000000..9c2f1b7b
 +
 +  Future<int> intervalMinutes() async {
 +    final status = await this.status();
-+    return (status['intervalMinutes'] as num?)?.toInt() ?? 10;
++    return (status['intervalMinutes'] as num?)?.toInt() ?? 0;
 +  }
 +
 +  Future<Map<Object?, Object?>> setIntervalMinutes(int minutes) async {
@@ -120499,10 +120462,10 @@ index 00000000..9c2f1b7b
 +}
 diff --git a/app/lib/phone/proactive_scheduler.dart b/app/lib/phone/proactive_scheduler.dart
 new file mode 100644
-index 00000000..046b90a2
+index 00000000..d3bd6a92
 --- /dev/null
 +++ b/app/lib/phone/proactive_scheduler.dart
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,111 @@
 +// 主动规则的定时评估循环：每隔一段时间把「规则清单 + 当前状况」发给空空（模型），
 +// 由它自己逐条判断该不该行动、并调用工具执行。判断与动作完全交给模型，
 +// 原生只提供事实数据（时间、屏幕使用、最后互动）与工具。
@@ -120536,8 +120499,8 @@ index 00000000..046b90a2
 +    _timer?.cancel();
 +    _timer = Timer(Duration(minutes: 1), () async {
 +      final minutes = await _channel.intervalMinutes();
-+      final due = await _channel.nextCheckDue(minutes);
-+      if (due) await _evaluate();
++      // 0 = 不巡检（用户 09:5x：一切交给 AI，只看我设的频率）。
++      if (minutes > 0 && await _channel.nextCheckDue(minutes)) await _evaluate();
 +      _scheduleNext();
 +    });
 +  }
@@ -120549,6 +120512,7 @@ index 00000000..046b90a2
 +  }
 +
 +  Future<void> _evaluate() async {
++    if (await _channel.intervalMinutes() <= 0) return;
 +    final rules = await _channel.rules();
 +    if (rules.isEmpty) return;
 +    // 规则巡检和规则动作都在同一条专用对话里执行：不复用你正在聊的会话，
@@ -120565,9 +120529,9 @@ index 00000000..046b90a2
 +      (status['unrepliedCalls'] as List?)?.isNotEmpty == true
 +          ? '最近的语音来电机主没有回应，规则文案是：${(status['unrepliedCalls'] as List).join('；')}。是否重拨、多久后重拨，按规则文案自己判断（可用 schedule_action 安排）。'
 +          : '最近没有未回应的来电。',
-+      '你的主动规则清单：',
++      '你的主动规则清单（括号里是触发条件，自己看表现在几点）：',
 +      for (var i = 0; i < rules.length; i++)
-+        '${i + 1}. ${rules[i].text}',
++        '${i + 1}. ${_ruleLine(rules[i])}',
 +      '逐条判断：条件满足的规则，立刻执行它要求的动作（可用的工具：语音来电 voice_call、通知 notify、打开应用 open、发消息、设闹钟 intent、设定来电沉默续话秒数 set_proactive_silence 等；规则里写了大白话的等待时长，先按它调 set_proactive_silence 再 voice_call）；',
 +      '条件不满足就跳过。全部不满足时只回复「无」。执行了就回复「已执行：第X条」。',
 +    ];
@@ -120586,6 +120550,18 @@ index 00000000..046b90a2
 +            mode: SendMode.queue,
 +          );
 +    }
++  }
++
++  /// 一条规则给模型看的样子：条件说清楚，AI 才知道几点该动手。
++  String _ruleLine(ProactiveRule r) {
++    final when = switch (r.condition) {
++      'dailyAt' => '每天 ${(r.param ~/ 100).toString().padLeft(2, '0')}:'
++          '${(r.param % 100).toString().padLeft(2, '0')}',
++      'screenMinutes' => '近 3 小时屏幕使用累计 ≥ ${r.param} 分钟',
++      'idleHours' => '机主 ≥ ${r.param} 小时没出现',
++      _ => '按文案自己判断时机',
++    };
++    return '${r.text}（条件：$when）';
 +  }
 +
 +  /// 规则专用的那一条对话；没有就建一条并记下（与规则来电共用，见 RuleSession）。
@@ -126192,7 +126168,7 @@ index 00000000..d492a5bd
 +}
 diff --git a/app/lib/ui/phone/proactive_page.dart b/app/lib/ui/phone/proactive_page.dart
 new file mode 100644
-index 00000000..a7e2393a
+index 00000000..f0d62c0a
 --- /dev/null
 +++ b/app/lib/ui/phone/proactive_page.dart
 @@ -0,0 +1,223 @@
@@ -126241,13 +126217,13 @@ index 00000000..a7e2393a
 +    setState(() {
 +      _rules = rules;
 +      _usageAccess = status['usageAccess'] == true;
-+      _intervalMinutes = (status['intervalMinutes'] as num?)?.toInt() ?? 10;
++      _intervalMinutes = (status['intervalMinutes'] as num?)?.toInt() ?? 0;
 +    });
 +  }
 +
 +  Future<void> _editInterval() async {
 +    final l10n = context.l10n;
-+    final controller = TextEditingController(text: '${_intervalMinutes ?? 10}');
++    final controller = TextEditingController(text: '${_intervalMinutes ?? 0}');
 +    final ok = await showDialog<bool>(
 +      context: context,
 +      builder: (context) => AlertDialog(
@@ -126274,7 +126250,7 @@ index 00000000..a7e2393a
 +    );
 +    if (ok != true || !mounted) return;
 +    final minutes = int.tryParse(controller.text.trim());
-+    if (minutes == null || minutes < 1 || minutes > 1440) return;
++    if (minutes == null || minutes < 0 || minutes > 1440) return;
 +    await channel.setIntervalMinutes(minutes);
 +    _applyNow();
 +    await _refresh();
@@ -126374,7 +126350,7 @@ index 00000000..a7e2393a
 +            ListPageRow(
 +              icon: AppIcons.time,
 +              title: l10n.proactiveIntervalTitle,
-+              subtitle: l10n.proactiveIntervalSub(_intervalMinutes ?? 10),
++              subtitle: l10n.proactiveIntervalSub(_intervalMinutes ?? 0),
 +              onTap: _editInterval,
 +            ),
 +            ListPageRow(
