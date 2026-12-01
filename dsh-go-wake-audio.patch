@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Tue, 01 Dec 2026 13:43:44 +0800
+Date: Tue, 01 Dec 2026 14:51:48 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 477 files changed, 37248 insertions(+), 1671 deletions(-)
+ 478 files changed, 37377 insertions(+), 1671 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -120645,10 +120645,10 @@ index 00000000..1c12b5dc
 +}
 diff --git a/app/lib/phone/proactive_scheduler.dart b/app/lib/phone/proactive_scheduler.dart
 new file mode 100644
-index 00000000..9cf52971
+index 00000000..5242c8b1
 --- /dev/null
 +++ b/app/lib/phone/proactive_scheduler.dart
-@@ -0,0 +1,166 @@
+@@ -0,0 +1,242 @@
 +// 主动规则的定时评估循环：每隔一段时间把「规则清单 + 当前状况」发给空空（模型），
 +// 由它自己逐条判断该不该行动、并调用工具执行。判断与动作完全交给模型，
 +// 原生只提供事实数据（时间、屏幕使用、最后互动）与工具。
@@ -120660,6 +120660,7 @@ index 00000000..9cf52971
 +import 'package:flutter_riverpod/flutter_riverpod.dart';
 +
 +import '../state/chat_state.dart';
++import '../state/connection_state.dart';
 +import '../state/sessions_state.dart';
 +import '../voice/wake_word.dart' show diagWake;
 +import 'proactive_channel.dart';
@@ -120673,6 +120674,9 @@ index 00000000..9cf52971
 +  static final _channel = ProactiveChannel();
 +
 +  Timer? _timer;
++
++  /// 连续发送失败次数：用来兜底“会话半删”的情况——连续 3 轮都发不出去才重建一次。
++  int _sendFailures = 0;
 +
 +  @override
 +  bool build() {
@@ -120698,16 +120702,29 @@ index 00000000..9cf52971
 +  }
 +
 +  Future<void> _evaluate() async {
++    try {
++      await _evaluateOnce();
++    } catch (e) {
++      // 任何异常都不许把定时链弄断：记一笔，下一轮继续。
++      diagWake('rule-inspect: threw ${e.runtimeType}');
++    }
++  }
++
++  Future<void> _evaluateOnce() async {
 +    if (await _channel.intervalMinutes() <= 0) return;
 +    final rules = await _channel.rules();
 +    if (rules.isEmpty) return;
-+    // 规则巡检和规则动作都在同一条专用对话里执行：不复用你正在聊的会话，
-+    // 也不会每十分钟建一条新的。
-+    var sessionId = await _ruleSession();
-+    if (sessionId == null) return; // 主机没连上，下轮再说。
-+    // 规则产生的通话也写进这条对话：巡检先把它告诉原生。
++    final conn = ref.read(activeConnectionProvider).value;
++    if (conn == null) return;
++
++    // 规则对话只有一条：记录里的能用就用；不能用了先按名字把同一条找回来；
++    // 都找不到才新建。这样无论 id 丢了还是残留多条，最后都收敛到同一条。
++    final sessionId = await _ensureRuleSession(conn);
++    if (sessionId == null) return;
++
 +    await _channel.setRuleSession(sessionId);
 +    diagWake('rule-inspect: session=$sessionId');
++
 +    final status = await _channel.status();
 +    final lastRuns = await RuleRunLog.all();
 +    final now = DateTime.now();
@@ -120723,29 +120740,84 @@ index 00000000..9cf52971
 +      '已经执行过的（见括号里的上次执行时间），除非规则自己写了要重复/多打，今天不要再执行一次。',
 +      '条件不满足就跳过。全部不满足时只回复「无」。执行了就回复「已执行：第X条」。',
 +    ];
-+    var sent = await ref.read(chatProvider(sessionId).notifier).send(
-+          lines.join('\n'),
-+          mode: SendMode.queue,
-+        );
-+    if (sent) {
-+      // 这一轮巡检跑完（含它中途打的那通电话）就把标记清掉：
-+      // 之后机主自己让它打电话，仍然走普通通话，不并进规则对话。
++    final text = lines.join('\n');
++
++    // 发送与等待期间给这条会话挂监听：chatProvider 是 autoDispose，
++    // 没有监听者会被销毁，send 会误判失败（上一次多出第二条对话的根源之一）。
++    final keep = ref.listen(chatProvider(sessionId), (_, _) {});
++    try {
++      var sent = await _sendInspection(sessionId, text);
++      if (!sent) {
++        // 控制权没就绪：等一拍再试，仍失败就放弃这一轮——绝不新建会话。
++        await Future<void>.delayed(const Duration(seconds: 2));
++        sent = await _sendInspection(sessionId, text);
++      }
++      if (!sent) {
++        _sendFailures++;
++        diagWake('rule-inspect: send failed #$_sendFailures, keep session');
++        // 半删的会话：引擎还说在、但永远发不出去。连续 3 轮才重建一次，重建也有上限。
++        if (_sendFailures >= 3) {
++          _sendFailures = 0;
++          diagWake('rule-inspect: 3 failures, rebuild once');
++          await _forgetRuleSession();
++          final fresh = await _newRuleSession();
++          if (fresh != null) await _channel.setRuleSession(fresh);
++        }
++        return;
++      }
++      _sendFailures = 0;
 +      await _waitTurnDone(sessionId);
 +      await _recordExecuted(sessionId, rules);
 +      // 引擎会按首条消息自动起名，这里每轮重新确认一次名字。
 +      await ref.read(sessionsProvider.notifier).rename(sessionId, ruleSessionName);
 +      await _channel.setRuleSession('');
++    } finally {
++      keep.close();
 +    }
-+    if (!sent) {
-+      // 那条专用对话被删了/失效了：清掉记录，重建一条再发一次。
-+      await _forgetRuleSession();
-+      final fresh = await _newRuleSession();
-+      if (fresh == null) return;
-+      sessionId = fresh;
-+      sent = await ref.read(chatProvider(sessionId).notifier).send(
-+            lines.join('\n'),
-+            mode: SendMode.queue,
-+          );
++  }
++
++  /// 保证“只有一条规则对话”。
++  Future<String?> _ensureRuleSession(HostConnection conn) async {
++    final stored = await _ruleSession();
++    if (stored != null && await _sessionAlive(conn, stored)) return stored;
++
++    // 按名字找回同一条（只复用，不新建）。
++    try {
++      final list = await ref.read(sessionsProvider.future);
++      final named = list
++          .where((s) => (s.title ?? '').trim() == ruleSessionName && !s.blank)
++          .toList()
++        ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
++      if (named.isNotEmpty) {
++        final id = named.first.sessionId;
++        diagWake('rule-inspect: adopt existing $id');
++        await RuleSession.remember(id);
++        return id;
++      }
++    } catch (_) {}
++
++    if (stored != null) await _forgetRuleSession();
++    final fresh = await _newRuleSession();
++    if (fresh != null) await RuleSession.remember(fresh);
++    return fresh;
++  }
++
++  Future<bool> _sendInspection(String sessionId, String text) async {
++    try {
++      return await ref.read(chatProvider(sessionId).notifier).send(text, mode: SendMode.queue);
++    } catch (_) {
++      return false;
++    }
++  }
++
++  /// 引擎侧这条会话还在不在（未知会话返回 null）。查询本身失败时按“在”处理，
++  /// 免得把网络抖动当成删除、平白重建一条。
++  Future<bool> _sessionAlive(HostConnection conn, String sessionId) async {
++    try {
++      final p = await conn.client.projections(sessionId);
++      return p != null;
++    } catch (_) {
++      return true;
 +    }
 +  }
 +
@@ -120804,13 +120876,17 @@ index 00000000..9cf52971
 +  Future<String?> _ruleSession() => RuleSession.resolve(create: _newRuleSession);
 +
 +  Future<String?> _newRuleSession() async {
++    final String id;
 +    try {
-+      final id = await ref.read(sessionsProvider.notifier).create(autoApprove: true);
-+      await ref.read(sessionsProvider.notifier).rename(id, ruleSessionName);
-+      return id;
++      id = await ref.read(sessionsProvider.notifier).create(autoApprove: true);
 +    } catch (_) {
 +      return null;
 +    }
++    // 改名失败不能把 id 丢了：会话已经建好，名字下一轮再补。
++    try {
++      await ref.read(sessionsProvider.notifier).rename(id, ruleSessionName);
++    } catch (_) {}
++    return id;
 +  }
 +
 +  Future<void> _forgetRuleSession() => RuleSession.forget();
@@ -120858,10 +120934,10 @@ index 00000000..0140e772
 +}
 diff --git a/app/lib/phone/rule_session.dart b/app/lib/phone/rule_session.dart
 new file mode 100644
-index 00000000..bd942e18
+index 00000000..99ca6e2e
 --- /dev/null
 +++ b/app/lib/phone/rule_session.dart
-@@ -0,0 +1,29 @@
+@@ -0,0 +1,43 @@
 +import 'package:shared_preferences/shared_preferences.dart';
 +
 +/// 主动规则专用的一条对话：文字评估和规则发起的语音通话都用这一条，
@@ -120889,6 +120965,20 @@ index 00000000..bd942e18
 +  static Future<void> forget() async {
 +    final prefs = await SharedPreferences.getInstance();
 +    await prefs.remove(prefKey);
++  }
++
++  /// 认下这条就是规则对话（比如按名字找回来的）。
++  static Future<void> remember(String sessionId) async {
++    if (sessionId.isEmpty) return;
++    final prefs = await SharedPreferences.getInstance();
++    await prefs.setString(prefKey, sessionId);
++  }
++
++  /// 机主删掉的正好是规则对话：把记着的 id 一起清掉，别让巡检再去碰它。
++  static Future<void> forgetIf(String sessionId) async {
++    if (sessionId.isEmpty) return;
++    final prefs = await SharedPreferences.getInstance();
++    if (prefs.getString(prefKey) == sessionId) await prefs.remove(prefKey);
 +  }
 +}
 diff --git a/app/lib/phone/teach_channel.dart b/app/lib/phone/teach_channel.dart
@@ -129594,6 +129684,27 @@ index 00000000..e20d0b0e
 +/// 统一口径（用户 00:4x 定稿）：**所有**语音通话都服从「默认隐藏」开关——
 +/// 开 = 只出绿条、不弹响铃页；关 = 正常响铃页。主动来电不再有例外。
 +bool callStartsHidden({required bool fromRule, required bool hiddenSetting}) => hiddenSetting;
+diff --git a/app/lib/ui/shell/drawer/session_deletion.dart b/app/lib/ui/shell/drawer/session_deletion.dart
+index 90689c1a..db333605 100644
+--- a/app/lib/ui/shell/drawer/session_deletion.dart
++++ b/app/lib/ui/shell/drawer/session_deletion.dart
+@@ -1,4 +1,5 @@
+ // Permanent deletion is separate from archive and never has an undo window.
++import '../../../phone/rule_session.dart';
+ import 'dart:async';
+ 
+ import 'package:dsh_client/dsh_client.dart' show SessionSummary;
+@@ -210,6 +211,10 @@ Future<void> deleteSessionsFlow(
+     // Remove only our own route, never a host switcher's or another dialog.
+     if (navigator.mounted && progress.isActive) navigator.removeRoute(progress);
+   }
++  // 删掉的如果就是规则对话，把记录一起清掉（否则巡检还会往死会话发一轮）。
++  for (final id in deleted) {
++    await RuleSession.forgetIf(id);
++  }
+   if (!context.mounted || !owner.isCurrent(ref)) return;
+   if (selection != null) {
+     if (!identical(ref.read(drawerSelectionProvider), selection)) return;
 diff --git a/app/lib/ui/shell/home_shell.dart b/app/lib/ui/shell/home_shell.dart
 index 9a236c71..ece36539 100644
 --- a/app/lib/ui/shell/home_shell.dart
@@ -129716,12 +129827,14 @@ index 216e55cc..5a8ae0d1 100644
                        ),
                        // 模式 and 网页模式, quietly: the one solid element stays 新对话.
 diff --git a/app/lib/ui/shell/system_entry_host.dart b/app/lib/ui/shell/system_entry_host.dart
-index 172e773b..1e6d472e 100644
+index 172e773b..98625391 100644
 --- a/app/lib/ui/shell/system_entry_host.dart
 +++ b/app/lib/ui/shell/system_entry_host.dart
-@@ -37,9 +37,19 @@ import '../../state/compose_inbox.dart';
+@@ -36,10 +36,21 @@ import '../../state/attachments.dart';
+ import '../../state/compose_inbox.dart';
  import '../../state/draft_store.dart';
  import '../../state/hosts_state.dart';
++import '../../state/connection_state.dart';
  import '../../state/sessions_state.dart';
 +import '../../state/chat_state.dart';
 +import '../../voice/wake_settings.dart';
@@ -129739,7 +129852,7 @@ index 172e773b..1e6d472e 100644
  
  /// Draws nothing. Put it once in the home shell's stack, next to [LinkHost].
  class SystemEntryHost extends ConsumerStatefulWidget {
-@@ -55,6 +65,7 @@ class SystemEntryHost extends ConsumerStatefulWidget {
+@@ -55,6 +66,7 @@ class SystemEntryHost extends ConsumerStatefulWidget {
  class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
    StreamSubscription<IncomingShare>? _shares;
    StreamSubscription<LauncherEntry>? _entries;
@@ -129747,7 +129860,7 @@ index 172e773b..1e6d472e 100644
    VoidCallback? _offFiles;
  
    @override
-@@ -62,6 +73,17 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
+@@ -62,6 +74,17 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
      super.initState();
      _shares = ref.read(shareIntakeProvider).shares.listen((share) => unawaited(_onShare(share)));
      _entries = ref.read(launcherBridgeProvider).entries.listen((entry) => unawaited(_onEntry(entry)));
@@ -129765,7 +129878,7 @@ index 172e773b..1e6d472e 100644
      _offFiles = ref.read(linkRouterProvider).registerFileFallback(_onFile);
      ref.listenManual(recentShortcutsProvider, (_, recents) {
        if (recents != null) {
-@@ -74,6 +96,7 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
+@@ -74,6 +97,7 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
    void dispose() {
      unawaited(_shares?.cancel());
      unawaited(_entries?.cancel());
@@ -129773,7 +129886,7 @@ index 172e773b..1e6d472e 100644
      _offFiles?.call();
      super.dispose();
    }
-@@ -138,8 +161,96 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
+@@ -138,8 +162,129 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
      return totalAttachmentBytes(draft?.attachments ?? const []);
    }
  
@@ -129821,15 +129934,48 @@ index 172e773b..1e6d472e 100644
 +        );
 +        String? id;
 +        Future<String?> openRuleSession() async {
-+          final created = await ref.read(sessionsProvider.notifier).create(autoApprove: true);
-+          await ref.read(sessionsProvider.notifier).rename(created, ruleSessionName);
++          final String created;
++          try {
++            created = await ref.read(sessionsProvider.notifier).create(autoApprove: true);
++          } catch (_) {
++            return null;
++          }
++          try {
++            await ref.read(sessionsProvider.notifier).rename(created, ruleSessionName);
++          } catch (_) {}
 +          return created;
 +        }
 +        if (entry.fromRule) {
 +          // 规则发起的通话：优先用巡检正在跑的那条对话（一切规则内容都在一个窗口里）。
-+          id = entry.session.isNotEmpty
-+              ? entry.session
-+              : await RuleSession.resolve(create: openRuleSession);
++          // 但这条会话必须真的还在：绑到失效会话上，通话就没有聊天框可写。
++          var candidate = entry.session.isNotEmpty ? entry.session : await RuleSession.resolve(create: openRuleSession);
++          final conn = ref.read(activeConnectionProvider).value;
++          if (candidate != null && conn != null) {
++            var alive = true;
++            try {
++              alive = await conn.client.projections(candidate) != null;
++            } catch (_) {}
++            if (!alive) {
++              await RuleSession.forget();
++              // 先按名字把同一条找回来，找不到才新建——规则对话永远只有一条。
++              String? adopted;
++              try {
++                final list = await ref.read(sessionsProvider.future);
++                final named = list
++                    .where((s) => (s.title ?? '').trim() == ruleSessionName && !s.blank)
++                    .toList()
++                  ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
++                if (named.isNotEmpty) adopted = named.first.sessionId;
++              } catch (_) {}
++              if (adopted != null) {
++                await RuleSession.remember(adopted);
++                candidate = adopted;
++              } else {
++                candidate = await RuleSession.resolve(create: openRuleSession);
++              }
++            }
++          }
++          id = candidate;
 +          // 不在这里查“对话还在不在”：列表没同步上时会误判成被删，白白重建一条
 +          // （12:07 实测：一条规则变出两条对话）。真被删了，发送会失败，巡检那边
 +          // 会 forget + 重建，走那条路才准。
