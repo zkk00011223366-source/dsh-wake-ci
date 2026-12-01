@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Tue, 01 Dec 2026 13:10:36 +0800
+Date: Tue, 01 Dec 2026 13:29:50 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 476 files changed, 37167 insertions(+), 1671 deletions(-)
+ 477 files changed, 37241 insertions(+), 1671 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -120645,10 +120645,10 @@ index 00000000..1c12b5dc
 +}
 diff --git a/app/lib/phone/proactive_scheduler.dart b/app/lib/phone/proactive_scheduler.dart
 new file mode 100644
-index 00000000..4f976842
+index 00000000..ad3d0c76
 --- /dev/null
 +++ b/app/lib/phone/proactive_scheduler.dart
-@@ -0,0 +1,126 @@
+@@ -0,0 +1,159 @@
 +// 主动规则的定时评估循环：每隔一段时间把「规则清单 + 当前状况」发给空空（模型），
 +// 由它自己逐条判断该不该行动、并调用工具执行。判断与动作完全交给模型，
 +// 原生只提供事实数据（时间、屏幕使用、最后互动）与工具。
@@ -120656,12 +120656,14 @@ index 00000000..4f976842
 +
 +import 'dart:async';
 +
++import 'package:dsh_client/dsh_client.dart';
 +import 'package:flutter_riverpod/flutter_riverpod.dart';
 +
 +import '../state/chat_state.dart';
 +import '../state/sessions_state.dart';
 +import '../voice/wake_word.dart' show diagWake;
 +import 'proactive_channel.dart';
++import 'rule_run_log.dart';
 +import 'rule_session.dart';
 +
 +final proactiveSchedulerProvider =
@@ -120707,6 +120709,7 @@ index 00000000..4f976842
 +    await _channel.setRuleSession(sessionId);
 +    diagWake('rule-inspect: session=$sessionId');
 +    final status = await _channel.status();
++    final lastRuns = await RuleRunLog.all();
 +    final now = DateTime.now();
 +    final lines = [
 +      '【主动规则后台检查，不要当成用户消息回复】',
@@ -120715,8 +120718,9 @@ index 00000000..4f976842
 +      '屏幕近 3 小时使用：${status['screenMinutes'] ?? '未知'} 分钟。',
 +      '你的主动规则清单（括号里是触发条件，自己看表现在几点）：',
 +      for (var i = 0; i < rules.length; i++)
-+        '${i + 1}. ${_ruleLine(rules[i])}',
++        '${i + 1}. ${_ruleLine(rules[i], lastRuns[rules[i].id])}',
 +      '逐条判断：条件满足的规则，立刻执行它要求的动作（可用的工具：语音来电 voice_call、通知 notify、打开应用 open、发消息、设闹钟 intent、设定来电沉默续话秒数 set_proactive_silence 等；规则里写了大白话的等待时长，先按它调 set_proactive_silence 再 voice_call）；',
++      '已经执行过的（见括号里的上次执行时间），除非规则自己写了要重复/多打，今天不要再执行一次。',
 +      '条件不满足就跳过。全部不满足时只回复「无」。执行了就回复「已执行：第X条」。',
 +    ];
 +    var sent = await ref.read(chatProvider(sessionId).notifier).send(
@@ -120727,6 +120731,7 @@ index 00000000..4f976842
 +      // 这一轮巡检跑完（含它中途打的那通电话）就把标记清掉：
 +      // 之后机主自己让它打电话，仍然走普通通话，不并进规则对话。
 +      await _waitTurnDone(sessionId);
++      await _recordExecuted(sessionId);
 +      await _channel.setRuleSession('');
 +    }
 +    if (!sent) {
@@ -120742,6 +120747,29 @@ index 00000000..4f976842
 +    }
 +  }
 +
++  /// 把「已执行：第X条」记进账本：下一轮巡检就有事实，不用猜。
++  Future<void> _recordExecuted(String sessionId) async {
++    try {
++      final items = ref.read(chatProvider(sessionId)).items;
++      AssistantChatItem? last;
++      for (final item in items) {
++        if (item is AssistantChatItem && item.text.trim().isNotEmpty) last = item;
++      }
++      final text = last?.text ?? '';
++      final match = RegExp(r'已执行：第(\d+)条').firstMatch(text);
++      if (match == null) return;
++      final index = int.parse(match.group(1)!) - 1;
++      final rules = await _channel.rules();
++      if (index < 0 || index >= rules.length) return;
++      await RuleRunLog.mark(rules[index].id);
++    } catch (_) {
++      // 记账失败不影响巡检本身，下一轮靠历史再判断。
++    }
++  }
++
++  String _stamp(DateTime t) => '${t.month}月${t.day}日 ${t.hour.toString().padLeft(2, '0')}:'
++      '${t.minute.toString().padLeft(2, '0')}';
++
 +  /// 等这一轮巡检跑完（回合结束或最多两分钟）。
 +  Future<void> _waitTurnDone(String sessionId) async {
 +    for (var i = 0; i < 120; i++) {
@@ -120751,7 +120779,7 @@ index 00000000..4f976842
 +  }
 +
 +  /// 一条规则给模型看的样子：条件说清楚，AI 才知道几点该动手。
-+  String _ruleLine(ProactiveRule r) {
++  String _ruleLine(ProactiveRule r, int? lastRun) {
 +    final when = switch (r.condition) {
 +      'dailyAt' => '每天 ${(r.param ~/ 100).toString().padLeft(2, '0')}:'
 +          '${(r.param % 100).toString().padLeft(2, '0')}',
@@ -120759,7 +120787,10 @@ index 00000000..4f976842
 +      'idleHours' => '机主 ≥ ${r.param} 小时没出现',
 +      _ => '按文案自己判断时机',
 +    };
-+    return '${r.text}（条件：$when）';
++    final last = lastRun == null
++        ? '还没执行过'
++        : '上次执行 ${_stamp(DateTime.fromMillisecondsSinceEpoch(lastRun))}';
++    return '${r.text}（条件：$when；$last）';
 +  }
 +
 +  /// 规则专用的那一条对话；没有就建一条并记下（与规则来电共用，见 RuleSession）。
@@ -120767,7 +120798,9 @@ index 00000000..4f976842
 +
 +  Future<String?> _newRuleSession() async {
 +    try {
-+      return await ref.read(sessionsProvider.notifier).create(autoApprove: true);
++      final id = await ref.read(sessionsProvider.notifier).create(autoApprove: true);
++      await ref.read(sessionsProvider.notifier).rename(id, ruleSessionName);
++      return id;
 +    } catch (_) {
 +      return null;
 +    }
@@ -120775,16 +120808,60 @@ index 00000000..4f976842
 +
 +  Future<void> _forgetRuleSession() => RuleSession.forget();
 +}
+diff --git a/app/lib/phone/rule_run_log.dart b/app/lib/phone/rule_run_log.dart
+new file mode 100644
+index 00000000..0140e772
+--- /dev/null
++++ b/app/lib/phone/rule_run_log.dart
+@@ -0,0 +1,35 @@
++// 每条主动规则的执行账本：上一次是什么时候真的执行过。
++// 巡检每轮把它带进提示词，模型不用靠对话历史去猜「这通打过没有」。
++import 'package:shared_preferences/shared_preferences.dart';
++
++class RuleRunLog {
++  const RuleRunLog._();
++
++  static const _key = 'proactiveRuleLastRun';
++
++  /// 规则 id → 上次执行时间的毫秒。
++  static Future<Map<String, int>> all() async {
++    final prefs = await SharedPreferences.getInstance();
++    final raw = prefs.getString(_key) ?? '';
++    final out = <String, int>{};
++    if (raw.isEmpty) return out;
++    for (final part in raw.split(';')) {
++      final cut = part.indexOf('=');
++      if (cut <= 0) continue;
++      final at = int.tryParse(part.substring(cut + 1));
++      if (at != null) out[part.substring(0, cut)] = at;
++    }
++    return out;
++  }
++
++  static Future<void> mark(String ruleId) async {
++    if (ruleId.isEmpty) return;
++    final prefs = await SharedPreferences.getInstance();
++    final next = await all();
++    next[ruleId] = DateTime.now().millisecondsSinceEpoch;
++    await prefs.setString(
++      _key,
++      next.entries.map((e) => '${e.key}=${e.value}').join(';'),
++    );
++  }
++}
 diff --git a/app/lib/phone/rule_session.dart b/app/lib/phone/rule_session.dart
 new file mode 100644
-index 00000000..423e41bc
+index 00000000..bd942e18
 --- /dev/null
 +++ b/app/lib/phone/rule_session.dart
-@@ -0,0 +1,26 @@
+@@ -0,0 +1,29 @@
 +import 'package:shared_preferences/shared_preferences.dart';
 +
 +/// 主动规则专用的一条对话：文字评估和规则发起的语音通话都用这一条，
 +/// 不再每条规则/每通电话新建。手动语音通话不受影响（走「唤醒后开新对话」设置）。
++/// 规则专用对话的固定名字：新建时就用它。
++const String ruleSessionName = '主动规则执行过程';
++
 +class RuleSession {
 +  const RuleSession._();
 +
@@ -129632,7 +129709,7 @@ index 216e55cc..5a8ae0d1 100644
                        ),
                        // 模式 and 网页模式, quietly: the one solid element stays 新对话.
 diff --git a/app/lib/ui/shell/system_entry_host.dart b/app/lib/ui/shell/system_entry_host.dart
-index 172e773b..db53179b 100644
+index 172e773b..1e6d472e 100644
 --- a/app/lib/ui/shell/system_entry_host.dart
 +++ b/app/lib/ui/shell/system_entry_host.dart
 @@ -37,9 +37,19 @@ import '../../state/compose_inbox.dart';
@@ -129689,7 +129766,7 @@ index 172e773b..db53179b 100644
      _offFiles?.call();
      super.dispose();
    }
-@@ -138,8 +161,93 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
+@@ -138,8 +161,96 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
      return totalAttachmentBytes(draft?.attachments ?? const []);
    }
  
@@ -129736,8 +129813,11 @@ index 172e773b..db53179b 100644
 +          hiddenSetting: (await ref.read(callSettingsProvider.notifier).ready()).hidden,
 +        );
 +        String? id;
-+        Future<String?> openRuleSession() =>
-+            ref.read(sessionsProvider.notifier).create(autoApprove: true);
++        Future<String?> openRuleSession() async {
++          final created = await ref.read(sessionsProvider.notifier).create(autoApprove: true);
++          await ref.read(sessionsProvider.notifier).rename(created, ruleSessionName);
++          return created;
++        }
 +        if (entry.fromRule) {
 +          // 规则发起的通话：优先用巡检正在跑的那条对话（一切规则内容都在一个窗口里）。
 +          id = entry.session.isNotEmpty
