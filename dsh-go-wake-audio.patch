@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Wed, 02 Dec 2026 07:21:40 +0800
+Date: Wed, 02 Dec 2026 07:30:48 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 477 files changed, 37786 insertions(+), 1663 deletions(-)
+ 478 files changed, 37814 insertions(+), 1669 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -21789,6 +21789,77 @@ index ed18339a..a705bf44 100644
  
          fun wav(pcm: ByteArray): ByteArray {
              val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/speech/SpeechPlugin.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/speech/SpeechPlugin.kt
+index f5a0b8ad..07ecd48f 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/speech/SpeechPlugin.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/speech/SpeechPlugin.kt
+@@ -1,5 +1,7 @@
+ package io.github.ccch1mneyyy.dsh_app.speech
+ 
++import io.github.ccch1mneyyy.dsh_app.wake.WakeTrace
++
+ import android.Manifest
+ import android.content.Context
+ import android.content.pm.PackageManager
+@@ -160,10 +162,15 @@ class SpeechPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandl
+         val levels = call.argument<Boolean>("levels") == true
+         stream?.stop()
+         val s = PcmStream(id, rate, forCall, levels, main, streamListener)
+-        if (!s.open()) return false
++        if (!s.open()) {
++            WakeTrace.log("speech: open failed id=$id")
++            return false
++        }
+         stream = s
+         if (!forCall && !requestFocus()) {
++            // 焦点没拿到：提示音和朗读都会没声，以前这里静默返回，现场看不出原因。
+             s.stop()
++            WakeTrace.log("speech: open denied id=$id (audio focus)")
+             return false
+         }
+         return true
+@@ -195,7 +202,21 @@ class SpeechPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandl
+ 
+     private fun requestFocus(): Boolean {
+         val am = audio ?: return true
+-        val request = focus ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
++        val duck = focus ?: buildFocusRequest(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK).also { focus = it }
++        if (am.requestAudioFocus(duck) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return true
++        // 被别的应用占着时 duck 拿不到（时好时坏就是这个）：换更强的 transient 只再要一次。
++        abandonFocus()
++        val strong = buildFocusRequest(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT).also { focus = it }
++        val granted = am.requestAudioFocus(strong) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
++        if (!granted) {
++            abandonFocus()
++            WakeTrace.log("speech: focus denied (duck + transient)")
++        }
++        return granted
++    }
++
++    private fun buildFocusRequest(gain: Int): AudioFocusRequest =
++        AudioFocusRequest.Builder(gain)
+             .setAudioAttributes(
+                 AudioAttributes.Builder()
+                     .setUsage(AudioAttributes.USAGE_MEDIA)
+@@ -204,13 +225,14 @@ class SpeechPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandl
+             )
+             .setOnAudioFocusChangeListener { change ->
+                 if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+-                    main.post { stream?.takeIf { !it.call }?.stop() }
++                    main.post {
++                        stream?.takeIf { !it.call }?.stop()
++                        // 焦点被抢走就把请求对象作废：没在放音时不清的话，下一个 open 会一直拿旧请求去要。
++                        abandonFocus()
++                    }
+                 }
+             }
+             .build()
+-            .also { focus = it }
+-        return am.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+-    }
+ 
+     private fun abandonFocus() {
+         val request = focus ?: return
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/update/privileged/SelfUpdateInstallerService.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/update/privileged/SelfUpdateInstallerService.kt
 index 7a1feec1..6b7c2c02 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/update/privileged/SelfUpdateInstallerService.kt
