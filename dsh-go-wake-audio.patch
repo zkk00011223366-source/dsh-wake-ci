@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Tue, 01 Dec 2026 10:47:48 +0800
+Date: Tue, 01 Dec 2026 11:00:49 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 474 files changed, 36979 insertions(+), 1665 deletions(-)
+ 474 files changed, 37041 insertions(+), 1669 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -1260,10 +1260,10 @@ index 00000000..76593883
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt
 new file mode 100644
-index 00000000..1a20bb10
+index 00000000..7b66f5f9
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt
-@@ -0,0 +1,377 @@
+@@ -0,0 +1,392 @@
 +package io.github.ccch1mneyyy.dsh_app.companion
 +
 +
@@ -1328,6 +1328,13 @@ index 00000000..1a20bb10
 +    /** Kotlin→Dart：隐藏模式下让通话后台拉起（不出全屏响铃，只落细条）。 */
 +    private var callEvents: io.flutter.plugin.common.EventChannel.EventSink? = null
 +
++    /** 正在巡检的那条规则对话：模型在它里面调 voice_call，通话就落在这条对话里。 */
++    @Volatile private var ruleSessionId: String? = null
++
++    fun setRuleSession(id: String?) {
++        ruleSessionId = id?.takeIf { it.isNotBlank() }
++    }
++
 +    init {
 +        messenger?.let { m ->
 +            io.flutter.plugin.common.EventChannel(m, "dsh/proactive/call-events").setStreamHandler(
@@ -1348,7 +1355,14 @@ index 00000000..1a20bb10
 +     */
 +    fun emitCall(text: String, silence: Int, fromRule: Boolean): Boolean {
 +        val sink = callEvents ?: return false
-+        sink.success(mapOf("text" to text, "silence" to silence, "fromRule" to fromRule))
++        sink.success(
++            mapOf(
++                "text" to text,
++                "silence" to silence,
++                "fromRule" to fromRule,
++                "session" to (ruleSessionId ?: ""),
++            ),
++        )
 +        return true
 +    }
 +
@@ -1559,6 +1573,7 @@ index 00000000..1a20bb10
 +                    if (fromRule) silenceSeconds().toInt() else 0,
 +                )
 +                .putExtra(io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_FROM_RULE, fromRule)
++                .putExtra(io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_SESSION, ruleSessionId)
 +                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 +            context.startActivity(intent)
 +            true
@@ -5576,7 +5591,7 @@ index 6c701851..3f472a27 100644
          private val WRITES = setOf(FOCUS_TEXT, PhoneToolCatalog.TAP, PhoneToolCatalog.TYPE, PhoneToolCatalog.TAP_XY, PhoneToolCatalog.OPEN)
          /** An uncertain effect call tightens draft eligibility; it does not prove input was dispatched. */
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
-index 4a76535f..8935d8a1 100644
+index 4a76535f..f72654fd 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 @@ -1,8 +1,20 @@
@@ -6190,7 +6205,7 @@ index 4a76535f..8935d8a1 100644
              }
              "androidShellRequestPermission" -> async(result) { control.shell.requestShizukuPermission() }
              "androidShellStartPairing" -> async(result) { control.shell.startAdbPairing() }
-@@ -219,6 +739,173 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -219,6 +739,178 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  else async(result) { control.shell.connect(port) }
              }
              "androidShellStop" -> { control.shell.cancelAll(); result.success(true) }
@@ -6265,6 +6280,11 @@ index 4a76535f..8935d8a1 100644
 +                val id = (call.arguments as? Map<*, *>)?.get("id") as? String
 +                if (id == null) { result.success(false); return }
 +                PhoneRegistry.proactive?.removeRule(id)
++                result.success(true)
++            }
++            "proactiveSetSession" -> {
++                val id = (call.arguments as? Map<*, *>)?.get("id") as? String
++                PhoneRegistry.proactive?.setRuleSession(id)
 +                result.success(true)
 +            }
 +            "callEvent" -> {
@@ -6364,7 +6384,7 @@ index 4a76535f..8935d8a1 100644
              "acknowledgeTaskInterruption" -> async(result) {
                  (call.argument<Any?>("batchToken") as? String)?.let(control::acknowledgeTaskInterruption) == true
              }
-@@ -237,9 +924,112 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -237,9 +929,112 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  if (enabled == null) result.success(false)
                  else async(result, shortControl = true) { control.setSkillSavePrompt(enabled) }
              }
@@ -6477,7 +6497,7 @@ index 4a76535f..8935d8a1 100644
              "discardSkillReplay" -> {
                  val args = call.arguments as? Map<*, *>
                  val id = args?.get("invocation") as? String
-@@ -249,6 +1039,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -249,6 +1044,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  result.success(if (removed) mapOf("kind" to "discarded") else replayRejected("stale"))
              }
              "setBackgroundPreview" -> result.success(control.preview.setEnabled(call.argument<Boolean>("enabled") == true))
@@ -6581,7 +6601,7 @@ index 4a76535f..8935d8a1 100644
              "setBackgroundKeep" -> {
                  val selected = call.argument<String>("mode").orEmpty()
                  val enabled = call.argument<Boolean>("enabled") == true
-@@ -388,6 +1275,165 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -388,6 +1280,165 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          control.skillDrafts.clientCurrent(value.client) && control.skillDrafts.currentEpoch() == value.epoch &&
          value.origin.runtime.phoneSkillOriginCurrent(value.origin)
  
@@ -118964,10 +118984,10 @@ index 7190dae5..91d2bbfa 100644
      "placeholders": {
        "version": {
 diff --git a/app/lib/links/launcher_entries.dart b/app/lib/links/launcher_entries.dart
-index d0e32a53..3b3f420c 100644
+index d0e32a53..3a7f54db 100644
 --- a/app/lib/links/launcher_entries.dart
 +++ b/app/lib/links/launcher_entries.dart
-@@ -31,6 +31,12 @@ sealed class LauncherEntry {
+@@ -31,6 +31,13 @@ sealed class LauncherEntry {
      return switch (raw['kind']) {
        'new' => NewChatEntry(text: text),
        'voice' => NewChatEntry(voice: true, text: text),
@@ -118976,16 +118996,24 @@ index d0e32a53..3b3f420c 100644
 +      // silence 是机主沉默几秒后继续说话的间隔（0=没带，取默认）。
 +      'call' => NewChatEntry(call: true, text: text,
 +          silenceSeconds: (raw['silence'] as num?)?.toInt() ?? 0,
-+          fromRule: raw['fromRule'] == true),
++          fromRule: raw['fromRule'] == true,
++          session: sessionId is String ? sessionId : ''),
        'screenshot' when path is String && path.startsWith('/') && !path.contains('\u0000') => ScreenshotEntry(path),
        'chat' when sessionId is String && sessionId.isNotEmpty => OpenChatEntry(
          HostRef.decode(host is String ? host : null),
-@@ -43,10 +49,19 @@ sealed class LauncherEntry {
+@@ -43,10 +50,29 @@ sealed class LauncherEntry {
  
  /// A new conversation; [voice] starts dictation in its composer.
  class NewChatEntry extends LauncherEntry {
 -  const NewChatEntry({this.voice = false, this.text = ''});
-+  const NewChatEntry({this.voice = false, this.call = false, this.text = '', this.silenceSeconds = 0, this.fromRule = false});
++  const NewChatEntry({
++    this.voice = false,
++    this.call = false,
++    this.text = '',
++    this.silenceSeconds = 0,
++    this.fromRule = false,
++    this.session = '',
++  });
 +
 +  /// 语音通话: open the call itself, not just the composer (the AI key's shortcut).
 +  final bool call;
@@ -118997,6 +119025,9 @@ index d0e32a53..3b3f420c 100644
 +
 +  /// 主动规则打来的电话：默认以细条出现，且走规则专用会话。
 +  final bool fromRule;
++
++  /// 规则巡检时正在用的那条对话：通话就落在这里，不另开（空=按旧规则挑）。
++  final String session;
 +
    final bool voice;
  }
@@ -120338,10 +120369,10 @@ index f7b0da28..fcb9d2fd 100644
  
 diff --git a/app/lib/phone/proactive_channel.dart b/app/lib/phone/proactive_channel.dart
 new file mode 100644
-index 00000000..9ae8d602
+index 00000000..1c12b5dc
 --- /dev/null
 +++ b/app/lib/phone/proactive_channel.dart
-@@ -0,0 +1,140 @@
+@@ -0,0 +1,144 @@
 +// 主动陪伴的通道封装：规则列表/添加/删除 + 使用情况访问状态。
 +
 +import 'package:flutter/services.dart';
@@ -120442,6 +120473,10 @@ index 00000000..9ae8d602
 +
 +  Future<void> touchInteraction() => _invoke('touchInteraction');
 +
++  /// 告诉原生：这次巡检用的是哪条规则对话；模型接着调 voice_call 就落在这条对话里。
++  Future<void> setRuleSession(String id) =>
++      _invoke('proactiveSetSession', <String, Object?>{'id': id});
++
 +
 +  static DateTime? _lastCheck;
 +
@@ -120484,10 +120519,10 @@ index 00000000..9ae8d602
 +}
 diff --git a/app/lib/phone/proactive_scheduler.dart b/app/lib/phone/proactive_scheduler.dart
 new file mode 100644
-index 00000000..28f7749f
+index 00000000..788186a7
 --- /dev/null
 +++ b/app/lib/phone/proactive_scheduler.dart
-@@ -0,0 +1,108 @@
+@@ -0,0 +1,110 @@
 +// 主动规则的定时评估循环：每隔一段时间把「规则清单 + 当前状况」发给空空（模型），
 +// 由它自己逐条判断该不该行动、并调用工具执行。判断与动作完全交给模型，
 +// 原生只提供事实数据（时间、屏幕使用、最后互动）与工具。
@@ -120541,6 +120576,8 @@ index 00000000..28f7749f
 +    // 也不会每十分钟建一条新的。
 +    var sessionId = await _ruleSession();
 +    if (sessionId == null) return; // 主机没连上，下轮再说。
++    // 规则产生的通话也写进这条对话：巡检先把它告诉原生。
++    await _channel.setRuleSession(sessionId);
 +    final status = await _channel.status();
 +    final now = DateTime.now();
 +    final lines = [
@@ -121212,7 +121249,7 @@ index 00000000..67e204d0
 +  }
 +}
 diff --git a/app/lib/speech/call/chat_call.dart b/app/lib/speech/call/chat_call.dart
-index b9b8ffab..e5ac214e 100644
+index b9b8ffab..9dea05b2 100644
 --- a/app/lib/speech/call/chat_call.dart
 +++ b/app/lib/speech/call/chat_call.dart
 @@ -9,6 +9,7 @@ import 'package:dsh_client/dsh_client.dart';
@@ -121281,23 +121318,48 @@ index b9b8ffab..e5ac214e 100644
      }
      if (!ok) {
        _tracking = false;
-@@ -95,20 +120,35 @@ class ChatCallConversation implements CallConversation {
+@@ -92,23 +117,56 @@ class ChatCallConversation implements CallConversation {
+     return true;
+   }
+ 
++  /// 巡检消息的抬头：它引出的回复是后台结论，不是对机主说的话，不念。
++  static const _inspectionMark = '【主动规则后台检查';
++
    void _changed(ChatState state) {
      if (!_tracking) return;
      if (state.running) _sawRunning = true;
+-    final steps = [
+-      for (final item in state.items)
+-        if (item is AssistantChatItem && !_before.contains(item.key) && item.text.trim().isNotEmpty) item.text.trim(),
+-    ];
+-    final text = steps.join('\n');
+-    if (text != _last && text.length >= _last.length) {
 +    // 通话中机主自己打字发了新话/新指令：正在念的立刻作废，按新的来。
-+    final users = state.items.whereType<UserChatItem>().length;
++    // 巡检消息不算机主说话，否则每轮后台检查都会打断通话朗读。
++    var users = 0;
++    var inspection = false;
++    for (final item in state.items) {
++      if (item is UserChatItem) {
++        inspection = item.text.trimLeft().startsWith(_inspectionMark);
++        if (!inspection) users++;
++      }
++    }
 +    if (users > _userCount) {
 +      _userCount = users;
 +      diagWake('call-chat: user spoke in chat -> drop what is being read');
 +      if (!_replies.isClosed) _replies.add(const CallReply('', done: false, fresh: true));
 +    }
-     final steps = [
-       for (final item in state.items)
-         if (item is AssistantChatItem && !_before.contains(item.key) && item.text.trim().isNotEmpty) item.text.trim(),
-     ];
--    final text = steps.join('\n');
--    if (text != _last && text.length >= _last.length) {
++    final steps = <String>[];
++    inspection = false;
++    for (final item in state.items) {
++      if (item is UserChatItem) {
++        inspection = item.text.trimLeft().startsWith(_inspectionMark);
++      } else if (item is AssistantChatItem && !inspection) {
++        if (_before.contains(item.key)) continue;
++        final text = item.text.trim();
++        if (text.isNotEmpty) steps.add(text);
++      }
++    }
 +    // 一步一段：新的 assistant 步骤一来，上一步没念完的作废，只念当前这一步。
 +    // 以前把本轮所有步骤 join 成一整段往 TTS 队列里追，队列只加不清 → 嘴跟不上手。
 +    final fresh = steps.length != _lastSteps;
@@ -129428,7 +129490,7 @@ index 216e55cc..5a8ae0d1 100644
                        ),
                        // 模式 and 网页模式, quietly: the one solid element stays 新对话.
 diff --git a/app/lib/ui/shell/system_entry_host.dart b/app/lib/ui/shell/system_entry_host.dart
-index 172e773b..87109289 100644
+index 172e773b..c97165bc 100644
 --- a/app/lib/ui/shell/system_entry_host.dart
 +++ b/app/lib/ui/shell/system_entry_host.dart
 @@ -37,9 +37,19 @@ import '../../state/compose_inbox.dart';
@@ -129459,7 +129521,7 @@ index 172e773b..87109289 100644
    VoidCallback? _offFiles;
  
    @override
-@@ -62,6 +73,16 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
+@@ -62,6 +73,17 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
      super.initState();
      _shares = ref.read(shareIntakeProvider).shares.listen((share) => unawaited(_onShare(share)));
      _entries = ref.read(launcherBridgeProvider).entries.listen((entry) => unawaited(_onEntry(entry)));
@@ -129471,12 +129533,13 @@ index 172e773b..87109289 100644
 +        silenceSeconds: (m['silence'] as num?)?.toInt() ?? 0,
 +        // 来源由原生带过来：AI 键 = 机主自己发起，规则来电 = 规则专用会话。
 +        fromRule: (m['fromRule'] as bool?) ?? false,
++        session: (m['session'] as String?) ?? '',
 +      )));
 +    });
      _offFiles = ref.read(linkRouterProvider).registerFileFallback(_onFile);
      ref.listenManual(recentShortcutsProvider, (_, recents) {
        if (recents != null) {
-@@ -74,6 +95,7 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
+@@ -74,6 +96,7 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
    void dispose() {
      unawaited(_shares?.cancel());
      unawaited(_entries?.cancel());
@@ -129484,7 +129547,7 @@ index 172e773b..87109289 100644
      _offFiles?.call();
      super.dispose();
    }
-@@ -138,8 +160,87 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
+@@ -138,8 +161,89 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
      return totalAttachmentBytes(draft?.attachments ?? const []);
    }
  
@@ -129529,11 +129592,13 @@ index 172e773b..87109289 100644
 +          hiddenSetting: (await ref.read(callSettingsProvider.notifier).ready()).hidden,
 +        );
 +        String? id;
++        Future<String?> openRuleSession() =>
++            ref.read(sessionsProvider.notifier).create(autoApprove: true);
 +        if (entry.fromRule) {
-+          // 规则发起的通话：接在规则专用的那条对话上，不新建（手动通话不受影响）。
-+          Future<String?> openRuleSession() =>
-+              ref.read(sessionsProvider.notifier).create(autoApprove: true);
-+          id = await RuleSession.resolve(create: openRuleSession);
++          // 规则发起的通话：优先用巡检正在跑的那条对话（一切规则内容都在一个窗口里）。
++          id = entry.session.isNotEmpty
++              ? entry.session
++              : await RuleSession.resolve(create: openRuleSession);
 +          // 那条被机主删掉了：忘掉记着的 id，重建一条（用户 08:5x 要求）。
 +          final live = ref.read(sessionsProvider).value?.any((s) => s.sessionId == id) ?? true;
 +          if (id != null && !live) {
