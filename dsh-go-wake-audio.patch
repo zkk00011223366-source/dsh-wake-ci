@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Tue, 01 Dec 2026 20:03:28 +0800
+Date: Tue, 01 Dec 2026 21:11:01 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 476 files changed, 37368 insertions(+), 1669 deletions(-)
+ 476 files changed, 37447 insertions(+), 1669 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -129191,7 +129191,7 @@ index 205afab5..d9d8302f 100644
      return anchorSpot(
        spot,
 diff --git a/app/lib/ui/settings/voice_settings_page.dart b/app/lib/ui/settings/voice_settings_page.dart
-index 38418e6a..f2cbde14 100644
+index 38418e6a..dffad374 100644
 --- a/app/lib/ui/settings/voice_settings_page.dart
 +++ b/app/lib/ui/settings/voice_settings_page.dart
 @@ -13,6 +13,9 @@ import '../../state/streaming_asr_state.dart' show SystemAsrReadiness, ohosStrea
@@ -129306,7 +129306,7 @@ index 38418e6a..f2cbde14 100644
              SettingsSwitchTile(
                key: const ValueKey('speech-call-cue'),
                title: l10n.speechCallCue,
-@@ -254,6 +338,80 @@ class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
+@@ -254,6 +338,108 @@ class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
              ),
            ],
          ),
@@ -129343,7 +129343,8 @@ index 38418e6a..f2cbde14 100644
 +                children: [
 +                  Text('唤醒灵敏度（能量门槛）', style: Theme.of(context).textTheme.bodyLarge),
 +                  Text(
-+                    '越低越灵敏 · 当前 ${wake.energyDb.round()} dB（嘈杂环境建议 -55 ~ -60）',
++                    '越低越灵敏 · 当前 ${wake.energyDb.round()} dB（嘈杂环境建议 -55 ~ -60）\n'
++                    '灵敏度越高，响应越慢；灵敏度越低，响应越快。',
 +                    style: Theme.of(context).textTheme.bodySmall,
 +                  ),
 +                  Slider(
@@ -129360,6 +129361,33 @@ index 38418e6a..f2cbde14 100644
 +                ],
 +              ),
 +            ),
++            SettingsSwitchTile(
++              key: const ValueKey('speech-wake-auto'),
++              title: '自动调节灵敏度',
++              subtitle: '门槛跟着环境底噪走，不再用固定 dB',
++              value: wake.autoSensitivity,
++              onChanged: (on) => unawaited(ref
++                  .read(wakeSettingsProvider.notifier)
++                  .edit((saved) => saved.copyWith(autoSensitivity: on))),
++            ),
++            if (wake.autoSensitivity)
++              SettingsSwitchTile(
++                key: const ValueKey('speech-wake-auto-sensitive'),
++                title: '时刻保持最灵敏',
++                subtitle: '小声也能喊；环境很吵时可能被环境声拖慢',
++                value: wake.preferSensitive,
++                onChanged: (on) => unawaited(ref.read(wakeSettingsProvider.notifier).edit(
++                    (saved) => saved.copyWith(preferSensitive: on, preferFast: on ? false : saved.preferFast))),
++              ),
++            if (wake.autoSensitivity)
++              SettingsSwitchTile(
++                key: const ValueKey('speech-wake-auto-fast'),
++                title: '时刻保持最快响应',
++                subtitle: '只有大声喊才触发；环境声不占转写通道，响应最快',
++                value: wake.preferFast,
++                onChanged: (on) => unawaited(ref.read(wakeSettingsProvider.notifier).edit(
++                    (saved) => saved.copyWith(preferFast: on, preferSensitive: on ? false : saved.preferSensitive))),
++              ),
 +            SettingsSwitchTile(
 +              key: const ValueKey('speech-wake-chime'),
 +              title: l10n.speechWakeChime,
@@ -131186,10 +131214,10 @@ index 00000000..8a882710
 +}
 diff --git a/app/lib/voice/wake_settings.dart b/app/lib/voice/wake_settings.dart
 new file mode 100644
-index 00000000..8710c6ec
+index 00000000..e20f592d
 --- /dev/null
 +++ b/app/lib/voice/wake_settings.dart
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,163 @@
 +// 语音唤醒的开关与偏好（设置 › 语音 › 语音唤醒）。
 +//
 +// What listening does lives in voice/wake_word.dart; this file only holds what the person
@@ -131209,6 +131237,9 @@ index 00000000..8710c6ec
 +    this.freshChat = false,
 +    this.reply = defaultReply,
 +    this.energyDb = defaultEnergyDb,
++    this.autoSensitivity = false,
++    this.preferSensitive = false,
++    this.preferFast = false,
 +  });
 +
 +  /// 小空: what the phone answers to until the person types another phrase.
@@ -131242,7 +131273,27 @@ index 00000000..8710c6ec
 +  /// 能量门槛：只在"靠能量判断有没有人说话"时使用，越低越灵敏。
 +  final double energyDb;
 +
-+  WakeSettings copyWith({bool? enabled, String? keyword, bool? chime, bool? vibrate, bool? freshChat, String? reply, double? energyDb}) =>
++  /// 自动调节：门槛跟着环境底噪走，不再用固定 dB。
++  final bool autoSensitivity;
++
++  /// 自动模式：时刻保持最灵敏（门槛贴近底噪）。
++  final bool preferSensitive;
++
++  /// 自动模式：时刻保持响应最快（门槛抬高，环境声不占转写通道）。
++  final bool preferFast;
++
++  WakeSettings copyWith({
++    bool? enabled,
++    String? keyword,
++    bool? chime,
++    bool? vibrate,
++    bool? freshChat,
++    String? reply,
++    double? energyDb,
++    bool? autoSensitivity,
++    bool? preferSensitive,
++    bool? preferFast,
++  }) =>
 +      WakeSettings(
 +        enabled: enabled ?? this.enabled,
 +        keyword: keyword ?? this.keyword,
@@ -131251,6 +131302,9 @@ index 00000000..8710c6ec
 +        freshChat: freshChat ?? this.freshChat,
 +        reply: reply ?? this.reply,
 +        energyDb: energyDb ?? this.energyDb,
++        autoSensitivity: autoSensitivity ?? this.autoSensitivity,
++        preferSensitive: preferSensitive ?? this.preferSensitive,
++        preferFast: preferFast ?? this.preferFast,
 +      );
 +}
 +
@@ -131284,6 +131338,9 @@ index 00000000..8710c6ec
 +        energyDb: json['energyDb'] is num
 +            ? (json['energyDb'] as num).toDouble().clamp(-70.0, -20.0)
 +            : WakeSettings.defaultEnergyDb,
++        autoSensitivity: json['autoSensitivity'] == true,
++        preferSensitive: json['preferSensitive'] == true,
++        preferFast: json['preferFast'] == true,
 +      );
 +    } on Object {
 +      // Defaults for this run.
@@ -131315,6 +131372,9 @@ index 00000000..8710c6ec
 +        'freshChat': next.freshChat,
 +        'reply': next.reply,
 +        'energyDb': next.energyDb,
++        'autoSensitivity': next.autoSensitivity,
++        'preferSensitive': next.preferSensitive,
++        'preferFast': next.preferFast,
 +      }),
 +    );
 +  }
@@ -131323,10 +131383,10 @@ index 00000000..8710c6ec
 +final wakeSettingsProvider = NotifierProvider<WakeSettingsController, WakeSettings>(WakeSettingsController.new);
 diff --git a/app/lib/voice/wake_word.dart b/app/lib/voice/wake_word.dart
 new file mode 100644
-index 00000000..c1e8a9b0
+index 00000000..c1eaa0f8
 --- /dev/null
 +++ b/app/lib/voice/wake_word.dart
-@@ -0,0 +1,869 @@
+@@ -0,0 +1,888 @@
 +// 语音唤醒（常驻监听）: the switch, the recognizer and what a wake word does.
 +//
 +// Where each piece runs:
@@ -131631,6 +131691,9 @@ index 00000000..c1e8a9b0
 +  int _quietSamples = 0;
 +  double _lastLevel = 0;
 +
++  /// 当前环境底噪（引擎每帧给），自动调节模式拿它当基准。
++  double _floorDb = -60;
++
 +  /// 小安语音助手's numbers on this phone: 5x into the model, one decode per 200 ms.
 +  static const _gain = 5.0;
 +  static const _decodeEvery = 3200;
@@ -131697,6 +131760,8 @@ index 00000000..c1e8a9b0
 +          _keepSample(bytes);
 +          final level = event['level'];
 +          if (level is num) _lastLevel = level.toDouble();
++          final floorNow = event['floor'];
++          if (floorNow is num) _floorDb = floorNow.toDouble();
 +          if (_pcmCount % 50 == 1) {
 +            final floor = event['floor'];
 +            _dbg(
@@ -131760,8 +131825,8 @@ index 00000000..c1e8a9b0
 +    // has never matched), and it is held to a strict rule below so a conversation that
 +    // merely mentions 小安小安 no longer opens a call.
 +    if (spotter != null && stream != null) _feedSpotter(spotter, stream, bytes);
-+    // 能量门槛可调：嘈杂环境调低更灵敏（设置 › 语音 › 语音唤醒）。
-+    if (_lastLevel > ref.read(wakeSettingsProvider).energyDb) {
++    // 能量门槛：固定 dB，或者自动模式跟随底噪（设置 › 语音 › 语音唤醒）。
++    if (_lastLevel > _gate(ref.read(wakeSettingsProvider))) {
 +      _inSpeech = true;
 +      _quietSamples = 0;
 +      _utterance.add(bytes);
@@ -131775,6 +131840,20 @@ index 00000000..c1e8a9b0
 +    _quietSamples += bytes.length;
 +    if (_quietSamples < 9600) return; // 0.6 s of quiet ends what was said
 +    _closeUtterance();
++  }
++
++  /// 当前该用的能量门槛：自动模式下贴着实测底噪走。
++  double _gate(WakeSettings settings) {
++    if (!settings.autoSensitivity) return settings.energyDb;
++    final margin = settings.preferFast
++        ? 14.0
++        : settings.preferSensitive
++            ? 6.0
++            : 10.0;
++    final floor = _floorDb;
++    // 底噪还没量到或明显异常：退回固定门槛。
++    if (floor.isNaN || floor >= 0 || floor < -90) return settings.energyDb;
++    return (floor + margin).clamp(-70.0, -20.0);
 +  }
 +
 +  /// 收口一段话：太短当敲击丢掉，否则送去识别。
