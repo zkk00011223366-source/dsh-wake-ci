@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Tue, 01 Dec 2026 13:29:50 +0800
+Date: Tue, 01 Dec 2026 13:43:44 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 477 files changed, 37241 insertions(+), 1671 deletions(-)
+ 477 files changed, 37248 insertions(+), 1671 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -120645,10 +120645,10 @@ index 00000000..1c12b5dc
 +}
 diff --git a/app/lib/phone/proactive_scheduler.dart b/app/lib/phone/proactive_scheduler.dart
 new file mode 100644
-index 00000000..ad3d0c76
+index 00000000..9cf52971
 --- /dev/null
 +++ b/app/lib/phone/proactive_scheduler.dart
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,166 @@
 +// 主动规则的定时评估循环：每隔一段时间把「规则清单 + 当前状况」发给空空（模型），
 +// 由它自己逐条判断该不该行动、并调用工具执行。判断与动作完全交给模型，
 +// 原生只提供事实数据（时间、屏幕使用、最后互动）与工具。
@@ -120731,7 +120731,9 @@ index 00000000..ad3d0c76
 +      // 这一轮巡检跑完（含它中途打的那通电话）就把标记清掉：
 +      // 之后机主自己让它打电话，仍然走普通通话，不并进规则对话。
 +      await _waitTurnDone(sessionId);
-+      await _recordExecuted(sessionId);
++      await _recordExecuted(sessionId, rules);
++      // 引擎会按首条消息自动起名，这里每轮重新确认一次名字。
++      await ref.read(sessionsProvider.notifier).rename(sessionId, ruleSessionName);
 +      await _channel.setRuleSession('');
 +    }
 +    if (!sent) {
@@ -120748,7 +120750,7 @@ index 00000000..ad3d0c76
 +  }
 +
 +  /// 把「已执行：第X条」记进账本：下一轮巡检就有事实，不用猜。
-+  Future<void> _recordExecuted(String sessionId) async {
++  Future<void> _recordExecuted(String sessionId, List<ProactiveRule> rules) async {
 +    try {
 +      final items = ref.read(chatProvider(sessionId)).items;
 +      AssistantChatItem? last;
@@ -120756,10 +120758,11 @@ index 00000000..ad3d0c76
 +        if (item is AssistantChatItem && item.text.trim().isNotEmpty) last = item;
 +      }
 +      final text = last?.text ?? '';
-+      final match = RegExp(r'已执行：第(\d+)条').firstMatch(text);
++      // 宽松匹配：全角/半角冒号、中间空格都要认。
++      final match = RegExp(r'已执行[：:]\s*第\s*(\d+)\s*条').firstMatch(text);
 +      if (match == null) return;
 +      final index = int.parse(match.group(1)!) - 1;
-+      final rules = await _channel.rules();
++      // 用这一轮发给它的那份规则快照，避免中途改规则导致序号错位。
 +      if (index < 0 || index >= rules.length) return;
 +      await RuleRunLog.mark(rules[index].id);
 +    } catch (_) {
@@ -120787,10 +120790,14 @@ index 00000000..ad3d0c76
 +      'idleHours' => '机主 ≥ ${r.param} 小时没出现',
 +      _ => '按文案自己判断时机',
 +    };
-+    final last = lastRun == null
-+        ? '还没执行过'
-+        : '上次执行 ${_stamp(DateTime.fromMillisecondsSinceEpoch(lastRun))}';
-+    return '${r.text}（条件：$when；$last）';
++    final ranAt = lastRun == null ? null : DateTime.fromMillisecondsSinceEpoch(lastRun);
++    final last = ranAt == null ? '还没执行过' : '上次执行 ${_stamp(ranAt)}';
++    final now = DateTime.now();
++    final today = ranAt != null &&
++            ranAt.year == now.year && ranAt.month == now.month && ranAt.day == now.day
++        ? '，今天已执行过'
++        : '';
++    return '${r.text}（条件：$when；$last$today）';
 +  }
 +
 +  /// 规则专用的那一条对话；没有就建一条并记下（与规则来电共用，见 RuleSession）。
