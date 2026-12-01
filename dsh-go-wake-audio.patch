@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Tue, 01 Dec 2026 16:37:05 +0800
+Date: Tue, 01 Dec 2026 17:17:06 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 476 files changed, 37338 insertions(+), 1669 deletions(-)
+ 476 files changed, 37364 insertions(+), 1669 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -121646,7 +121646,7 @@ index a361bf55..a7f48c05 100644
    await audio.end(id);
  }
 diff --git a/app/lib/speech/call/voice_call.dart b/app/lib/speech/call/voice_call.dart
-index d97ef1a0..5bf38353 100644
+index d97ef1a0..5abd592a 100644
 --- a/app/lib/speech/call/voice_call.dart
 +++ b/app/lib/speech/call/voice_call.dart
 @@ -18,9 +18,12 @@
@@ -121925,7 +121925,26 @@ index d97ef1a0..5bf38353 100644
          ready.complete();
          return;
        }
-@@ -628,6 +763,8 @@ class VoiceCallController extends ChangeNotifier {
+@@ -619,6 +754,18 @@ class VoiceCallController extends ChangeNotifier {
+     _set(CallPhase.listening);
+   }
+ 
++  /// 直接念一句开场白：走通话自己的朗读通道，机主开口照样能打断。
++  void speakVerbatim(String text) {
++    final t = text.trim();
++    if (t.isEmpty || _phase == CallPhase.ended) return;
++    _replyDone = false;
++    _reply = '';
++    _said = '';
++    _voiced = false;
++    _spoken = 0;
++    _onReply(CallReply(t, done: true));
++  }
++
+   void hangUp() => _end(CallEnd.hungUp);
+ 
+   /// The app went to the background: Android gives a backgrounded app no
+@@ -628,6 +775,8 @@ class VoiceCallController extends ChangeNotifier {
    }
  
    void _end(CallEnd why) {
@@ -121934,7 +121953,7 @@ index d97ef1a0..5bf38353 100644
      if (_phase == CallPhase.ended) return;
      if (audio.requiresSpeakerAck) _speakerRequest++;
      unawaited(const DiagnosticsChannel().recordVoiceStage('call_ended', code: why.index));
-@@ -635,6 +772,8 @@ class VoiceCallController extends ChangeNotifier {
+@@ -635,6 +784,8 @@ class VoiceCallController extends ChangeNotifier {
      _overTimer?.cancel();
      _cueTimer?.cancel();
      _stopVoice();
@@ -121943,7 +121962,7 @@ index d97ef1a0..5bf38353 100644
      unawaited(audio.stopCall());
      unawaited(_replySub?.cancel());
      unawaited(_audioSub?.cancel());
-@@ -649,6 +788,12 @@ class VoiceCallController extends ChangeNotifier {
+@@ -649,6 +800,12 @@ class VoiceCallController extends ChangeNotifier {
        unawaited(const DiagnosticsChannel().recordVoiceStage('listening'));
      }
      _phase = phase;
@@ -129758,7 +129777,7 @@ index 216e55cc..5a8ae0d1 100644
                        ),
                        // 模式 and 网页模式, quietly: the one solid element stays 新对话.
 diff --git a/app/lib/ui/shell/system_entry_host.dart b/app/lib/ui/shell/system_entry_host.dart
-index 172e773b..7254007f 100644
+index 172e773b..ea70a7b8 100644
 --- a/app/lib/ui/shell/system_entry_host.dart
 +++ b/app/lib/ui/shell/system_entry_host.dart
 @@ -36,10 +36,21 @@ import '../../state/attachments.dart';
@@ -129817,25 +129836,12 @@ index 172e773b..7254007f 100644
      _offFiles?.call();
      super.dispose();
    }
-@@ -138,8 +162,139 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
+@@ -138,8 +162,127 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
      return totalAttachmentBytes(draft?.attachments ?? const []);
    }
  
 +  /// 主动陪伴的语音来电：把规则文案包装成持续对话的指令。
 +  /// 不是固定念几句就完：机主不说话时通话侧会持续递话，AI 一直主动说、观察回应。
-+  String _proactiveCallScript(String text) =>
-+      '这是你打给他的一通电话，通话会一直进行，不要主动挂断、不要结束。'
-+      '他对你的要求是：「$text」。'
-+      '你自己理解这个要求，决定这通电话怎么开口、说什么、怎么关心他。'
-+      '要求里写明了要说的原话就照它说；写的是想让你做的事，就照那个意思做，别把要求念一遍。'
-+      '比如写「喂，你在干嘛？」，开口就说这句；写「问问我今天累不累」，'
-+      '就按这个意思自己问。'
-+      '跟他说话一律用「你」；除非他在要求里明确写了要你怎么称呼他，'
-+      '否则不要自己编称呼，也不要用「机主」这种第三人称。'
-+      '每次只说一两句，说完停 2~3 秒听他回应；他开口就顺着聊，自然关心他。'
-+      '他没说话时，通话会再给你机会继续说：换一种方式关心或提问（近况、吃饭、休息、心情），'
-+      '不要重复刚说过的话，像真的来电一样自然，不要列表式说话。';
-+
    Future<void> _onEntry(LauncherEntry entry) async {
      switch (entry) {
 +      case NewChatEntry(call: true, :final text, :final silenceSeconds):
@@ -129942,13 +129948,14 @@ index 172e773b..7254007f 100644
 +          // 唤醒/AI 键那条（文本为空、非规则）：照旧说唤醒招呼。
 +          // 规则来电：整段规则交给模型自己理解。
 +          // 直接来电：不给长指令，它写了哪句就照念哪句；没写就不出声。
-+          firstWords: entry.fromRule
-+              ? (text.isEmpty
-+                  ? '接通后只说出「喂」这一个字，然后停下来等他开口；不要说别的。'
-+                  : _proactiveCallScript(text))
-+              : (text.isEmpty
-+                  ? wakeGreetingInstruction
-+                  : '接通后只说这一句，不要加别的话：「$text」'),
++          // 开场一律本地直接念：不经过模型，也就不会把指令或"收到"这类过程话念出来。
++          // 规则来电：规则里写了什么就念什么，没写就一个「喂」。
++          // 直接来电：模型写了什么就念什么，没写就不出声。
++          // 唤醒/AI 键（无文本）：照旧说唤醒招呼。
++          firstWords: entry.fromRule || text.isNotEmpty ? null : wakeGreetingInstruction,
++          speakLine: text.isNotEmpty
++              ? text
++              : (entry.fromRule ? '喂' : null),
 +          // 沉默几秒继续说话：机主在设置里调的间隔（0=默认 8 秒）。
 +          proactiveSilenceSeconds: silenceSeconds,
 +          startMinimized: startHidden,
@@ -129958,7 +129965,7 @@ index 172e773b..7254007f 100644
          // The microphone opens only for an app on screen; the shortcut's
          // intent can arrive a beat before Flutter hears it is resumed.
 diff --git a/app/lib/ui/speech/voice_call_page.dart b/app/lib/ui/speech/voice_call_page.dart
-index 2f99689f..b6de885c 100644
+index 2f99689f..fb83205d 100644
 --- a/app/lib/ui/speech/voice_call_page.dart
 +++ b/app/lib/ui/speech/voice_call_page.dart
 @@ -13,10 +13,13 @@ import 'dart:math' as math;
@@ -130000,13 +130007,15 @@ index 2f99689f..b6de885c 100644
  
  /// Opens a call with the main chat's conversation. [session] gives its id,
  /// creating it for a new chat; [title] heads the page.
-@@ -59,16 +67,196 @@ Future<void> openChatCall(
+@@ -59,16 +67,210 @@ Future<void> openChatCall(
    BuildContext context, {
    required String title,
    required Future<String?> Function() session,
 +  String? firstWords,
 +  int? proactiveSilenceSeconds,
 +  bool startMinimized = false,
++  /// 本地直接念的一句台词（不经过模型、不会把指令念出来）。
++  String? speakLine,
  }) async {
    final container = ProviderScope.containerOf(context, listen: false);
    container.read(readAloudProvider.notifier).stop();
@@ -130052,12 +130061,14 @@ index 2f99689f..b6de885c 100644
 +    unawaited(const MethodChannel('dsh/call-overlay').invokeMethod<bool>(
 +      'show', <String, Object?>{'startedAtElapsedMs': 0, 'collapsed': true}));
 +    await startCallHeadless(container, conversation,
-+        firstWords: firstWords, proactiveSilenceSeconds: proactiveSilenceSeconds);
++        firstWords: firstWords,
++        proactiveSilenceSeconds: proactiveSilenceSeconds,
++        speakLine: speakLine);
 +    return;
 +  }
 +  await _pushCallRoute(container, conversation, title,
 +      firstWords: firstWords, proactiveSilenceSeconds: proactiveSilenceSeconds,
-+      startMinimized: startMinimized);
++      startMinimized: startMinimized, speakLine: speakLine);
 +  // 「正在通话的会话」标记改在通话结束时清（见 _changed）：
 +  // 收起只是页面离开，通话还活着，标记必须保留。
 +}
@@ -130070,6 +130081,7 @@ index 2f99689f..b6de885c 100644
 +  CallConversation conversation, {
 +  String? firstWords,
 +  int? proactiveSilenceSeconds,
++  String? speakLine,
 +}) async {
 +  final active = ActiveCall.instance;
 +  if (active.live) return;
@@ -130140,6 +130152,13 @@ index 2f99689f..b6de885c 100644
 +    return;
 +  }
 +  diagWake('headless: started phase=' + call.phase.name);
++  // 直接念一句：不经过模型，就不会把“指令/收到”这类过程话念出来。
++  final line = speakLine?.trim() ?? '';
++  if (line.isNotEmpty) {
++    diagWake('call: headless speak line (${line.length})');
++    call.speakVerbatim(line);
++    return;
++  }
 +  final first = firstWords?.trim() ?? '';
 +  if (first.isNotEmpty) {
 +    if (first == wakeGreetingInstruction) {
@@ -130167,6 +130186,7 @@ index 2f99689f..b6de885c 100644
 +  String? firstWords,
 +  int? proactiveSilenceSeconds,
 +  bool startMinimized = false,
++  String? speakLine,
 +}) async {
 +  // 点球弹回时 App 可能刚被拉起、导航器还没就绪：等一小会儿重试，别静默失败
 +  // （用户实测：球点了、页没来、条和球都被收掉了，什么都看不见）。
@@ -130197,11 +130217,12 @@ index 2f99689f..b6de885c 100644
 +          conversation: conversation,
 +          firstWords: firstWords,
 +          proactiveSilenceSeconds: proactiveSilenceSeconds,
-+          startMinimized: startMinimized),
++          startMinimized: startMinimized,
++          speakLine: speakLine),
        transitionsBuilder: (_, animation, _, child) {
          final curve = CurvedAnimation(parent: animation, curve: AppMotion.enter, reverseCurve: AppMotion.exit);
          // Opening: the page rises out of the dark.
-@@ -79,16 +267,25 @@ Future<void> openChatCall(
+@@ -79,16 +281,29 @@ Future<void> openChatCall(
        },
      ),
    );
@@ -130212,7 +130233,8 @@ index 2f99689f..b6de885c 100644
  class VoiceCallPage extends ConsumerStatefulWidget {
 -  const VoiceCallPage({super.key, required this.title, required this.conversation});
 +  const VoiceCallPage({super.key, required this.title, required this.conversation,
-+      this.firstWords, this.proactiveSilenceSeconds, this.startMinimized = false});
++      this.firstWords, this.proactiveSilenceSeconds, this.startMinimized = false,
++      this.speakLine});
  
    final String title;
    final CallConversation conversation;
@@ -130227,10 +130249,13 @@ index 2f99689f..b6de885c 100644
 +  /// 主动陪伴：机主沉默几秒后继续说话（null/0=默认 8 秒）。
 +  final int? proactiveSilenceSeconds;
 +
++  /// 本地直接念的一句台词（不经过模型，避免把指令念出来）。
++  final String? speakLine;
++
    @override
    ConsumerState<VoiceCallPage> createState() => _VoiceCallPageState();
  }
-@@ -118,35 +315,70 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -118,35 +333,70 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
    /// and the page comes in without its staggered rise.
    bool _still = false;
  
@@ -130314,7 +130339,7 @@ index 2f99689f..b6de885c 100644
        ),
        // The saved ones, not the defaults shown while they load (a first call after launch).
        choices: () async {
-@@ -165,6 +397,9 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -165,6 +415,9 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
          if ((await callSettings.ready()).cue && _call.cueStill) await playThinkingCue(audio);
        },
      )..addListener(_changed);
@@ -130324,14 +130349,22 @@ index 2f99689f..b6de885c 100644
      // Changed in 通话设置 (or anywhere) during the call: from the next sentence on.
      ref.listenManual(speechVoiceSettingsProvider, (_, _) => unawaited(_settleVoice()));
      ref.listenManual(voiceSettingsProvider, (_, _) => unawaited(_call.refreshRecognizer()));
-@@ -172,7 +407,49 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -172,7 +425,57 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
      ref.listenManual(callSettingsProvider.select((s) => s.pause), (_, pause) => _call.setPause(pause));
      HapticFeedback.mediumImpact();
      _enter.forward();
 +    // 唤醒招呼：等这一帧画出来（界面已经出现）再说，用预合成的音频（几十毫秒），
 +    // 既不会"人还没看到页面就出声"，也不用等语音预热（17:00 用户反馈）。
++    final speakLine = widget.speakLine?.trim() ?? '';
++    if (speakLine.isNotEmpty && !_reuse) {
++      diagWake('call: speak line after first frame (${speakLine.length})');
++      WidgetsBinding.instance.addPostFrameCallback((_) {
++        if (!mounted) return;
++        _call.speakVerbatim(speakLine);
++      });
++    }
 +    final firstWords = widget.firstWords?.trim() ?? '';
-+    if (firstWords.isNotEmpty && !_reuse) {
++    if (speakLine.isEmpty && firstWords.isNotEmpty && !_reuse) {
 +      if (firstWords == wakeGreetingInstruction) {
 +        // 唤醒路径：先念固定的唤醒回复，随后等用户开口（保持现状）。
 +        final reply = ref.read(wakeSettingsProvider).reply;
@@ -130374,7 +130407,7 @@ index 2f99689f..b6de885c 100644
    }
  
    /// Live captions, once the call listens, when the streaming model is on the phone.
-@@ -209,25 +486,59 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -209,25 +512,59 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
  
    int _settling = 0;
  
@@ -130446,7 +130479,7 @@ index 2f99689f..b6de885c 100644
      } on Object {
        // Without live captions the call goes on as before.
        _live = null;
-@@ -265,6 +576,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -265,6 +602,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
      switch (phase) {
        case CallPhase.listening when _since == null:
          _since = DateTime.now();
@@ -130454,7 +130487,7 @@ index 2f99689f..b6de885c 100644
          HapticFeedback.lightImpact();
          // Anonymous usage statistics: a call got through (the microphone is on).
          ref.read(usageStatsProvider.notifier).count(UsageCount.call);
-@@ -313,22 +625,108 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -313,22 +651,108 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
  
    @override
    void didChangeAppLifecycleState(AppLifecycleState state) {
@@ -130568,7 +130601,7 @@ index 2f99689f..b6de885c 100644
    void _hangUp() {
      HapticFeedback.heavyImpact();
      _call.hangUp();
-@@ -459,6 +857,8 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -459,6 +883,8 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
  
    @override
    Widget build(BuildContext context) {
@@ -130577,7 +130610,7 @@ index 2f99689f..b6de885c 100644
      final l10n = context.l10n;
      final theme = Theme.of(context);
      _still = AppMotion.reduced(context);
-@@ -645,6 +1045,17 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -645,6 +1071,17 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
                          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                          crossAxisAlignment: CrossAxisAlignment.end,
                          children: [
@@ -130595,7 +130628,7 @@ index 2f99689f..b6de885c 100644
                            _rise(
                              0.4,
                              CallKey(
-@@ -658,7 +1069,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -658,7 +1095,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
                              distance: 28,
                            ),
                            _rise(
