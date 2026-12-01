@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Tue, 01 Dec 2026 08:24:58 +0800
-Subject: [PATCH] call works again
+Date: Tue, 01 Dec 2026 08:41:01 +0800
+Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 474 files changed, 36915 insertions(+), 1659 deletions(-)
+ 474 files changed, 36951 insertions(+), 1659 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -1197,10 +1197,10 @@ index 00000000..ce123ba0
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/VoiceCallEntryActivity.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/VoiceCallEntryActivity.kt
 new file mode 100644
-index 00000000..f85ed1c6
+index 00000000..c5eebd20
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/VoiceCallEntryActivity.kt
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,57 @@
 +package io.github.ccch1mneyyy.dsh_app.call
 +
 +import android.app.Activity
@@ -1208,29 +1208,39 @@ index 00000000..f85ed1c6
 +import android.os.Bundle
 +import io.github.ccch1mneyyy.dsh_app.MainActivity
 +import io.github.ccch1mneyyy.dsh_app.phone.PhoneRegistry
++import io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin
 +import io.github.ccch1mneyyy.dsh_app.wake.WakeTrace
 +
 +/**
-+ * AI 键（语音通话快捷方式）的透明入口。
++ * 语音通话的透明入口：AI 键与隐藏来电共用这一个门。
 + * 隐藏开关开着：不打开 App 界面——只弹原生细条 + 发一条通话事件给 Dart 无页面起通话，
 + * 本 Activity 立即关闭（透明主题、零动画），屏幕上不闪任何界面。
 + * 隐藏开关关着：转给 MainActivity 开完整通话页。
++ * 隐藏开但 Dart 那边没人接（引擎没起）：只发通知，不拉主界面（用户 08:3x）。
 + */
 +class VoiceCallEntryActivity : Activity() {
 +    override fun onCreate(savedInstanceState: Bundle?) {
 +        super.onCreate(savedInstanceState)
++        val fromRule = intent?.getBooleanExtra(ShortcutsPlugin.EXTRA_FROM_RULE, false) == true
++        val text = intent?.getStringExtra(ShortcutsPlugin.EXTRA_TEXT).orEmpty()
++        val silence = intent?.getIntExtra(ShortcutsPlugin.EXTRA_SILENCE, 0) ?: 0
 +        val hidden = runCatching { PhoneRegistry.proactiveCallHidden(applicationContext) }.getOrDefault(false)
-+        WakeTrace.log("ai-key: entry hidden=" + hidden)
++        WakeTrace.log("entry: hidden=$hidden fromRule=$fromRule text=${text.length}")
 +        val delivered = hidden && runCatching {
-+            PhoneRegistry.proactive?.emitAiKeyCall() == true
++            PhoneRegistry.proactive?.emitCall(text, silence) == true
 +        }.getOrDefault(false)
 +        if (delivered) {
 +            runCatching { CallOverlay.show(this, 0, startCollapsed = true) }
++        } else if (hidden) {
++            PhoneRegistry.proactive?.notifyMissed(text)
 +        } else {
 +            runCatching {
 +                startActivity(
 +                    Intent(this, MainActivity::class.java)
-+                        .setAction("io.github.ccch1mneyyy.kongkong.action.VOICE_CALL")
++                        .setAction(ACTION_VOICE_CALL)
++                        .putExtra(ShortcutsPlugin.EXTRA_TEXT, text)
++                        .putExtra(ShortcutsPlugin.EXTRA_SILENCE, silence)
++                        .putExtra(ShortcutsPlugin.EXTRA_FROM_RULE, fromRule)
 +                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
 +                )
 +            }
@@ -1243,13 +1253,17 @@ index 00000000..f85ed1c6
 +        @Suppress("DEPRECATION")
 +        overridePendingTransition(0, 0)
 +    }
++
++    companion object {
++        private const val ACTION_VOICE_CALL = "io.github.ccch1mneyyy.kongkong.action.VOICE_CALL"
++    }
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt
 new file mode 100644
-index 00000000..5e3d938c
+index 00000000..ce4a13f9
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt
-@@ -0,0 +1,372 @@
+@@ -0,0 +1,394 @@
 +package io.github.ccch1mneyyy.dsh_app.companion
 +
 +
@@ -1328,10 +1342,13 @@ index 00000000..5e3d938c
 +
 +    private fun hiddenPref(): Boolean = PhoneRegistry.proactiveCallHidden(context)
 +
-+    /** AI 键（透明入口）：隐藏开时让 Dart 无页面起通话，首句走唤醒招呼。 */
-+    fun emitAiKeyCall(): Boolean {
++    /**
++     * 透明入口（AI 键 / 隐藏来电共用）：让 Dart 无页面起通话。
++     * [text] 为空时 Dart 念唤醒招呼；规则来电传规则文案当开场白。
++     */
++    fun emitCall(text: String, silence: Int): Boolean {
 +        val sink = callEvents ?: return false
-+        sink.success(mapOf("text" to "", "silence" to silenceSeconds()))
++        sink.success(mapOf("text" to text, "silence" to silence))
 +        return true
 +    }
 +
@@ -1543,13 +1560,18 @@ index 00000000..5e3d938c
 +    private fun voiceCall(rule: Rule) {
 +        // 记呼叫任务：跟踪这通的结果，未回复状态会随评估消息带给模型。
 +        callTasks.getOrPut(rule.id) { CallTask(rule) }
-+        // 单一通路：直接拉起响铃通话页，不看「默认隐藏」开关（用户定稿：
-+        // 主动来电必须能打进来；隐藏开关只管机主自己发起的通话）。
++        // 一条规则、两个入口（用户 08:3x 定稿）：
++        //   隐藏开 → AI 键那扇透明小窗（VoiceCallEntryActivity）：不碰主界面，只出绿条，
++        //            通话由 Dart 无页面起（跟机主自己按 AI 键同一条路，实测能出绿条）。
++        //   隐藏关 → 主界面响铃通话页，跟以前一样。
 +        // 手机已授予「显示在其他应用上层」，后台可以直接起 Activity，不依赖通知。
-+        // 一律直接拉起通话页：能打通优先（用户 08:1x：后台那条路打不进来，退回这句）。
-+        // 隐藏开时由 MainActivity 把界面压成绿条；关时正常响铃。
++        val hidden = hiddenPref()
 +        val ok = runCatching {
-+            val intent = Intent(context, MainActivity::class.java)
++            val intent = Intent(
++                context,
++                if (hidden) io.github.ccch1mneyyy.dsh_app.call.VoiceCallEntryActivity::class.java
++                else MainActivity::class.java,
++            )
 +                .setAction("io.github.ccch1mneyyy.kongkong.action.VOICE_CALL")
 +                .putExtra(io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_TEXT, rule.text)
 +                .putExtra(io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_SILENCE, silenceSeconds().toInt())
@@ -1562,21 +1584,35 @@ index 00000000..5e3d938c
 +                "proactive: startActivity threw ${e.javaClass.simpleName}: ${e.message}")
 +            false
 +        }
-+        io.github.ccch1mneyyy.dsh_app.wake.WakeTrace.log("proactive: call page started=$ok")
++        io.github.ccch1mneyyy.dsh_app.wake.WakeTrace.log("proactive: call page started=$ok hidden=$hidden")
 +    }
 +
-+    private fun notify(rule: Rule) {
++    private fun notify(rule: Rule) = notifyBody(rule.text)
++
++    /**
++     * 隐藏来电的兜底：进程里没有 Dart 可接（引擎没起），只发一条通知，不把主界面拉出来
++     * （用户 08:3x：宁可这次没打通，也不要被切进空空）。点通知才算接这通。
++     */
++    fun notifyMissed(text: String) {
++        io.github.ccch1mneyyy.dsh_app.wake.WakeTrace.log("proactive: no dart listener, notification only")
++        notifyBody(text, call = true)
++    }
++
++    private fun notifyBody(text: String, call: Boolean = false) {
 +        runCatching {
 +            nm.createNotificationChannel(NotificationChannel(CHANNEL, "空空的陪伴", NotificationManager.IMPORTANCE_DEFAULT))
 +            val open = PendingIntent.getActivity(
-+                context, 0, Intent(context, MainActivity::class.java),
++                context, text.hashCode(), Intent(context, MainActivity::class.java)
++                    .apply { if (call) setAction("io.github.ccch1mneyyy.kongkong.action.VOICE_CALL") }
++                    .putExtra(io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_TEXT, text)
++                    .putExtra(io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_FROM_RULE, true),
 +                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
 +            )
 +            nm.notify(NOTIFY_ID + Random.nextInt(0, 10),
 +                Notification.Builder(context, CHANNEL)
 +                    .setSmallIcon(android.R.drawable.ic_dialog_email)
 +                    .setContentTitle("空空")
-+                    .setContentText(rule.text)
++                    .setContentText(text)
 +                    .setContentIntent(open)
 +                    .setAutoCancel(true)
 +                    .build())
