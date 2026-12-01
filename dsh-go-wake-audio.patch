@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Tue, 01 Dec 2026 13:02:16 +0800
+Date: Tue, 01 Dec 2026 13:05:42 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 476 files changed, 37148 insertions(+), 1671 deletions(-)
+ 476 files changed, 37162 insertions(+), 1671 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -1264,10 +1264,10 @@ index 00000000..76593883
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt
 new file mode 100644
-index 00000000..24348011
+index 00000000..95d18e1f
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt
-@@ -0,0 +1,393 @@
+@@ -0,0 +1,406 @@
 +package io.github.ccch1mneyyy.dsh_app.companion
 +
 +
@@ -1335,6 +1335,9 @@ index 00000000..24348011
 +    /** 正在巡检的那条规则对话：模型在它里面调 voice_call，通话就落在这条对话里。 */
 +    @Volatile private var ruleSessionId: String? = null
 +
++    /** 这一通要落的对话（延时动作在排程时就把当时的规则对话记下来）。 */
++    @Volatile private var pendingSession: String? = null
++
 +    fun setRuleSession(id: String?) {
 +        ruleSessionId = id?.takeIf { it.isNotBlank() }
 +    }
@@ -1359,12 +1362,14 @@ index 00000000..24348011
 +     */
 +    fun emitCall(text: String, silence: Int, fromRule: Boolean): Boolean {
 +        val sink = callEvents ?: return false
++        val session = pendingSession ?: ruleSessionId ?: ""
++        pendingSession = null
 +        sink.success(
 +            mapOf(
 +                "text" to text,
 +                "silence" to silence,
 +                "fromRule" to fromRule,
-+                "session" to (ruleSessionId ?: ""),
++                "session" to session,
 +            ),
 +        )
 +        return true
@@ -1530,10 +1535,16 @@ index 00000000..24348011
 +            return mapOf("ok" to false, "reason" to "invalid")
 +        }
 +        val id = UUID.randomUUID().toString()
++        // 排程时把当时那条规则对话记下来：到点点话时并进同一条，不再另开。
++        val session = ruleSessionId
 +        main.postDelayed({
 +            runCatching {
 +                when (action) {
-+                    "voiceCall" -> voiceCall(Rule(id, "dailyAt", 0, "voiceCall", text))
++                    "voiceCall" -> voiceCall(
++                        Rule(id, "dailyAt", 0, "voiceCall", text),
++                        fromRule = session != null,
++                        session = session,
++                    )
 +                    "popup" -> popup(Rule(id, "dailyAt", 0, "popup", text))
 +                    else -> notify(Rule(id, "dailyAt", 0, "notify", text))
 +                }
@@ -1548,14 +1559,16 @@ index 00000000..24348011
 +        if (!asked) notify(rule)
 +    }
 +
-+    private fun voiceCall(rule: Rule, fromRule: Boolean = true) {
++    private fun voiceCall(rule: Rule, fromRule: Boolean = true, session: String? = null) {
 +        // 模型工具的 voice_call 在 dsh-phone-1 线程上调用；startActivity 要求主线程，
 +        // 否则抛 @UiThread RuntimeException、电话根本没起来（08:23 实测三次全废）。
-+        if (Looper.myLooper() == Looper.getMainLooper()) launchCall(rule, fromRule)
-+        else main.post { launchCall(rule, fromRule) }
++        val target = session ?: ruleSessionId
++        if (Looper.myLooper() == Looper.getMainLooper()) launchCall(rule, fromRule, target)
++        else main.post { launchCall(rule, fromRule, target) }
 +    }
 +
-+    private fun launchCall(rule: Rule, fromRule: Boolean) {
++    private fun launchCall(rule: Rule, fromRule: Boolean, session: String?) {
++        pendingSession = session
 +        // 记呼叫任务：跟踪这通的结果，未回复状态会随评估消息带给模型。
 +        callTasks.getOrPut(rule.id) { CallTask(rule) }
 +        // 一条规则、两个入口（用户 08:3x 定稿）：
@@ -1578,7 +1591,7 @@ index 00000000..24348011
 +                    if (fromRule) silenceSeconds().toInt() else 0,
 +                )
 +                .putExtra(io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_FROM_RULE, fromRule)
-+                .putExtra(io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_SESSION, ruleSessionId)
++                .putExtra(io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_SESSION, session)
 +                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 +            context.startActivity(intent)
 +            true
@@ -129617,7 +129630,7 @@ index 216e55cc..5a8ae0d1 100644
                        ),
                        // 模式 and 网页模式, quietly: the one solid element stays 新对话.
 diff --git a/app/lib/ui/shell/system_entry_host.dart b/app/lib/ui/shell/system_entry_host.dart
-index 172e773b..8f78dce2 100644
+index 172e773b..6b9e9017 100644
 --- a/app/lib/ui/shell/system_entry_host.dart
 +++ b/app/lib/ui/shell/system_entry_host.dart
 @@ -37,9 +37,19 @@ import '../../state/compose_inbox.dart';
@@ -129674,21 +129687,22 @@ index 172e773b..8f78dce2 100644
      _offFiles?.call();
      super.dispose();
    }
-@@ -138,8 +161,89 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
+@@ -138,8 +161,90 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
      return totalAttachmentBytes(draft?.attachments ?? const []);
    }
  
 +  /// 主动陪伴的语音来电：把规则文案包装成持续对话的指令。
 +  /// 不是固定念几句就完：机主不说话时通话侧会持续递话，AI 一直主动说、观察回应。
 +  String _proactiveCallScript(String text) =>
-+      '这是你主动打给机主的一通语音陪伴，通话会一直进行，不要主动挂断、不要结束。'
-+      '机主写的规则是：「$text」。'
-+      '你自己理解这条规则，决定这通电话怎么开口、说什么、怎么关心机主。'
-+      '规则里写明了要说的原话就照它说；写的是想让你做的事，就照那个意思做，别念规则本身。'
-+      '比如规则写「喂，你在干嘛？」，开口就说这句；写「问问我今天累不累」，'
-+      '就按这个意思自己问，不用把规则念一遍。'
-+      '每次只说一两句，说完停 2~3 秒听机主回应；机主开口就顺着聊，自然关心机主。'
-+      '机主沉默时，通话会再给你机会继续说：换一种方式关心或提问（近况、吃饭、休息、心情），'
++      '这是你打给他的一通电话，通话会一直进行，不要主动挂断、不要结束。'
++      '他对你的要求是：「$text」。'
++      '你自己理解这个要求，决定这通电话怎么开口、说什么、怎么关心他。'
++      '要求里写明了要说的原话就照它说；写的是想让你做的事，就照那个意思做，别把要求念一遍。'
++      '比如写「喂，你在干嘛？」，开口就说这句；写「问问我今天累不累」，'
++      '就按这个意思自己问。'
++      '跟他说话用「你」，不要用「机主」这种第三人称。'
++      '每次只说一两句，说完停 2~3 秒听他回应；他开口就顺着聊，自然关心他。'
++      '他没说话时，通话会再给你机会继续说：换一种方式关心或提问（近况、吃饭、休息、心情），'
 +      '不要重复刚说过的话，像真的来电一样自然，不要列表式说话。';
 +
    Future<void> _onEntry(LauncherEntry entry) async {
