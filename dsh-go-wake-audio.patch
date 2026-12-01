@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Tue, 01 Dec 2026 14:51:48 +0800
+Date: Tue, 01 Dec 2026 15:34:31 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 478 files changed, 37377 insertions(+), 1671 deletions(-)
+ 478 files changed, 37470 insertions(+), 1671 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -1264,10 +1264,10 @@ index 00000000..76593883
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt
 new file mode 100644
-index 00000000..95d18e1f
+index 00000000..4ed436d7
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt
-@@ -0,0 +1,406 @@
+@@ -0,0 +1,422 @@
 +package io.github.ccch1mneyyy.dsh_app.companion
 +
 +
@@ -1335,11 +1335,27 @@ index 00000000..95d18e1f
 +    /** 正在巡检的那条规则对话：模型在它里面调 voice_call，通话就落在这条对话里。 */
 +    @Volatile private var ruleSessionId: String? = null
 +
++    /** 同时可能在跑多轮巡检（1 分钟频率 + 回合较长）：有回合在跑就不许清标记。 */
++    @Volatile private var ruleTurns = 0
++
 +    /** 这一通要落的对话（延时动作在排程时就把当时的规则对话记下来）。 */
 +    @Volatile private var pendingSession: String? = null
 +
-+    fun setRuleSession(id: String?) {
-+        ruleSessionId = id?.takeIf { it.isNotBlank() }
++    fun beginRuleTurn(id: String?) {
++        if (id.isNullOrBlank()) return
++        ruleSessionId = id
++        ruleTurns++
++    }
++
++    /** 同一轮里换了会话：只改标记，不加计数。 */
++    fun markRuleSession(id: String?) {
++        if (id.isNullOrBlank()) return
++        ruleSessionId = id
++    }
++
++    fun endRuleTurn() {
++        if (ruleTurns > 0) ruleTurns--
++        if (ruleTurns == 0) ruleSessionId = null
 +    }
 +
 +    init {
@@ -2105,10 +2121,10 @@ index 00000000..80cb8f58
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/DialSpeaker.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/DialSpeaker.kt
 new file mode 100644
-index 00000000..c767837e
+index 00000000..70dd615b
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/DialSpeaker.kt
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,58 @@
 +package io.github.ccch1mneyyy.dsh_app.phone
 +
 +import android.content.Context
@@ -2135,22 +2151,35 @@ index 00000000..c767837e
 +            app.getSystemService(AudioManager::class.java)?.isSpeakerphoneOn = true
 +        }
 +        Thread({
-+            // 从拨出起 12 秒内找「免提」：正常拨号界面一两秒就出来，够用。
 +            var waited = 0
-+            while (waited < 12_000) {
++            var attempts = 0
++            while (waited < 12_000 && attempts < 3) {
 +                if (my != token) return@Thread
 +                val svc = PhoneA11yService.instance
-+                if (svc != null &&
++                val clicked = svc != null &&
 +                    runCatching { svc.clickLabel("免提", "扬声器", "Speaker", "Speakerphone", "Speaker on") }
 +                        .getOrDefault(false)
-+                ) {
-+                    WakeTrace.log("dial: speaker tapped after ${waited / 1000}s")
-+                    return@Thread
++                if (clicked) {
++                    attempts++
++                    // 点完看它有没有真的生效：开关变 true 才算成功。
++                    var on = false
++                    repeat(8) {
++                        if (!on) {
++                            runCatching { Thread.sleep(200) }
++                            on = runCatching { app.getSystemService(AudioManager::class.java)?.isSpeakerphoneOn == true }
++                                .getOrDefault(false)
++                        }
++                    }
++                    if (on) {
++                        WakeTrace.log("dial: speaker on after ${waited / 1000}s (attempt $attempts)")
++                        return@Thread
++                    }
++                    WakeTrace.log("dial: speaker click had no effect (attempt $attempts)")
 +                }
 +                runCatching { Thread.sleep(300) }
 +                waited += 300
 +            }
-+            WakeTrace.log("dial: speaker not found, gave up after 12s")
++            WakeTrace.log("dial: speaker gave up after ${waited / 1000}s, attempts=$attempts")
 +        }, "kongkong-dial-speaker").apply { isDaemon = true }.start()
 +    }
 +}
@@ -5663,7 +5692,7 @@ index 6c701851..7d5585b8 100644
          private val WRITES = setOf(FOCUS_TEXT, PhoneToolCatalog.TAP, PhoneToolCatalog.TYPE, PhoneToolCatalog.TAP_XY, PhoneToolCatalog.OPEN)
          /** An uncertain effect call tightens draft eligibility; it does not prove input was dispatched. */
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
-index 4a76535f..f72654fd 100644
+index 4a76535f..7883a5ec 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 @@ -1,8 +1,20 @@
@@ -6277,7 +6306,7 @@ index 4a76535f..f72654fd 100644
              }
              "androidShellRequestPermission" -> async(result) { control.shell.requestShizukuPermission() }
              "androidShellStartPairing" -> async(result) { control.shell.startAdbPairing() }
-@@ -219,6 +739,178 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -219,6 +739,187 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  else async(result) { control.shell.connect(port) }
              }
              "androidShellStop" -> { control.shell.cancelAll(); result.success(true) }
@@ -6356,7 +6385,16 @@ index 4a76535f..f72654fd 100644
 +            }
 +            "proactiveSetSession" -> {
 +                val id = (call.arguments as? Map<*, *>)?.get("id") as? String
-+                PhoneRegistry.proactive?.setRuleSession(id)
++                PhoneRegistry.proactive?.beginRuleTurn(id)
++                result.success(true)
++            }
++            "proactiveMarkSession" -> {
++                val id = (call.arguments as? Map<*, *>)?.get("id") as? String
++                PhoneRegistry.proactive?.markRuleSession(id)
++                result.success(true)
++            }
++            "proactiveEndTurn" -> {
++                PhoneRegistry.proactive?.endRuleTurn()
 +                result.success(true)
 +            }
 +            "callEvent" -> {
@@ -6456,7 +6494,7 @@ index 4a76535f..f72654fd 100644
              "acknowledgeTaskInterruption" -> async(result) {
                  (call.argument<Any?>("batchToken") as? String)?.let(control::acknowledgeTaskInterruption) == true
              }
-@@ -237,9 +929,112 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -237,9 +938,112 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  if (enabled == null) result.success(false)
                  else async(result, shortControl = true) { control.setSkillSavePrompt(enabled) }
              }
@@ -6569,7 +6607,7 @@ index 4a76535f..f72654fd 100644
              "discardSkillReplay" -> {
                  val args = call.arguments as? Map<*, *>
                  val id = args?.get("invocation") as? String
-@@ -249,6 +1044,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -249,6 +1053,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  result.success(if (removed) mapOf("kind" to "discarded") else replayRejected("stale"))
              }
              "setBackgroundPreview" -> result.success(control.preview.setEnabled(call.argument<Boolean>("enabled") == true))
@@ -6673,7 +6711,7 @@ index 4a76535f..f72654fd 100644
              "setBackgroundKeep" -> {
                  val selected = call.argument<String>("mode").orEmpty()
                  val enabled = call.argument<Boolean>("enabled") == true
-@@ -388,6 +1280,165 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -388,6 +1289,165 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          control.skillDrafts.clientCurrent(value.client) && control.skillDrafts.currentEpoch() == value.epoch &&
          value.origin.runtime.phoneSkillOriginCurrent(value.origin)
  
@@ -8058,10 +8096,18 @@ index 0d55002e..1192aaed 100644
          return after(before, latest, gen, what)
      }
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/a11y/PhoneA11yService.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/a11y/PhoneA11yService.kt
-index 8aa204bc..82907884 100644
+index 8aa204bc..e8dc9242 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/a11y/PhoneA11yService.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/a11y/PhoneA11yService.kt
-@@ -19,8 +19,10 @@ import android.os.Build
+@@ -7,6 +7,7 @@
+ package io.github.ccch1mneyyy.dsh_app.phone.a11y
+ 
+ import android.accessibilityservice.AccessibilityService
++import io.github.ccch1mneyyy.dsh_app.wake.WakeTrace
+ import android.content.BroadcastReceiver
+ import android.content.ComponentName
+ import android.content.Context
+@@ -19,8 +20,10 @@ import android.os.Build
  import android.provider.Settings
  import android.util.Log
  import android.view.Display
@@ -8072,7 +8118,7 @@ index 8aa204bc..82907884 100644
  import io.github.ccch1mneyyy.dsh_app.phone.PhoneRegistry
  import io.github.ccch1mneyyy.dsh_app.phone.PhoneTasks
  
-@@ -108,7 +110,82 @@ class PhoneA11yService : AccessibilityService() {
+@@ -108,7 +111,122 @@ class PhoneA11yService : AccessibilityService() {
          PhoneRegistry.controlListener?.onAccessibilityChanged(true)
      }
  
@@ -8117,31 +8163,71 @@ index 8aa204bc..82907884 100644
 +                val nodes = runCatching { root.findAccessibilityNodeInfosByText(label) }.getOrNull() ?: continue
 +                for (node in nodes) {
 +                    if (!node.isVisibleToUser) continue
-+                    var cur: android.view.accessibility.AccessibilityNodeInfo? = node
-+                    var depth = 0
-+                    while (cur != null && depth < 5) {
-+                        if (cur.isEnabled && cur.isClickable &&
-+                            runCatching { cur.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK) }
-+                                .getOrDefault(false)
-+                        ) {
-+                            val b = android.graphics.Rect()
-+                            cur.getBoundsInScreen(b)
-+                            val am = runCatching { getSystemService(android.media.AudioManager::class.java) }.getOrNull()
-+                            io.github.ccch1mneyyy.dsh_app.wake.WakeTrace.log(
-+                                "a11y: clicked \"$label\" pkg=${cur.packageName} class=${cur.className} " +
-+                                    "bounds=$b mode=${am?.mode} speaker=${am?.isSpeakerphoneOn}",
-+                            )
-+                            return true
-+                        }
-+                        cur = runCatching { cur.parent }.getOrNull()
-+                        depth++
-+                    }
++                    // 1) 节点自己可点，直接点
++                    if (node.isClickable && clickNode(node, label)) return true
++                    // 2) 里面最深的可点子控件（真正的按钮）
++                    if (clickInside(node, label, 0)) return true
++                    // 3) 最后按文字中心真点一下坐标（FrameLayout 这类容器只能这样）
++                    val b = android.graphics.Rect()
++                    node.getBoundsInScreen(b)
++                    if (b.width() > 0 && b.height() > 0 && tapAt(b.centerX(), b.centerY(), label)) return true
 +                }
 +            }
 +        } finally {
 +            runCatching { root.recycle() }
 +        }
 +        return false
++    }
++
++    private fun clickInside(parent: android.view.accessibility.AccessibilityNodeInfo, label: String, depth: Int): Boolean {
++        if (depth > 3) return false
++        for (i in 0 until parent.childCount) {
++            val child = runCatching { parent.getChild(i) }.getOrNull() ?: continue
++            if (child.isVisibleToUser && child.isClickable && clickNode(child, label)) return true
++            if (clickInside(child, label, depth + 1)) return true
++        }
++        return false
++    }
++
++    private fun clickNode(node: android.view.accessibility.AccessibilityNodeInfo, label: String): Boolean {
++        if (!node.isEnabled) return false
++        if (!runCatching { node.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK) }
++                .getOrDefault(false)) return false
++        logClick(label, node)
++        return true
++    }
++
++    private fun tapAt(x: Int, y: Int, label: String): Boolean {
++        val path = android.graphics.Path().apply { moveTo(x.toFloat(), y.toFloat()) }
++        val gesture = android.accessibilityservice.GestureDescription.Builder()
++            .addStroke(android.accessibilityservice.GestureDescription.StrokeDescription(path, 0, 60))
++            .build()
++        val done = java.util.concurrent.CountDownLatch(1)
++        var ok = false
++        runCatching {
++            dispatchGesture(gesture, object : android.accessibilityservice.AccessibilityService.GestureResultCallback() {
++                override fun onCompleted(gestureDescription: android.accessibilityservice.GestureDescription?) {
++                    ok = true
++                    done.countDown()
++                }
++                override fun onCancelled(gestureDescription: android.accessibilityservice.GestureDescription?) {
++                    done.countDown()
++                }
++            }, null)
++            done.await(1, java.util.concurrent.TimeUnit.SECONDS)
++        }
++        if (ok) WakeTrace.log("a11y: tapped \"$label\" at ($x,$y)")
++        return ok
++    }
++
++    private fun logClick(label: String, node: android.view.accessibility.AccessibilityNodeInfo) {
++        val b = android.graphics.Rect()
++        node.getBoundsInScreen(b)
++        val am = runCatching { getSystemService(android.media.AudioManager::class.java) }.getOrNull()
++        WakeTrace.log(
++            "a11y: clicked \"$label\" pkg=${node.packageName} class=${node.className} " +
++                "bounds=$b mode=${am?.mode} speaker=${am?.isSpeakerphoneOn}",
++        )
 +    }
 +
      override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -8155,7 +8241,7 @@ index 8aa204bc..82907884 100644
          clock.tick(event?.packageName)
          // A keyboard coming or going moves the control clear of it.
          if (event?.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) overlay?.onWindowsChanged()
-@@ -128,6 +205,24 @@ class PhoneA11yService : AccessibilityService() {
+@@ -128,6 +246,24 @@ class PhoneA11yService : AccessibilityService() {
          Log.i(TAG, "accessibility feedback interrupted; phone task unchanged")
      }
  
@@ -109526,7 +109612,7 @@ index 00000000..8e1a253a
 +/// 全局导航键：通话悬浮球等"不挂在某个页面下"的入口用它在任何界面 push/pop。
 +final GlobalKey<NavigatorState> appNavigatorKey = GlobalKey<NavigatorState>();
 diff --git a/app/lib/l10n/app_en.arb b/app/lib/l10n/app_en.arb
-index e1de7125..18d44b37 100644
+index e1de7125..be1e3e01 100644
 --- a/app/lib/l10n/app_en.arb
 +++ b/app/lib/l10n/app_en.arb
 @@ -498,6 +498,105 @@
@@ -109776,7 +109862,7 @@ index e1de7125..18d44b37 100644
 +  "proactiveUsageAccessTitle": "Enable usage access",
 +  "proactiveUsageAccessSub": "Screen-time detection needs this permission; enable it in system settings and come back",
 +  "proactiveIntervalTitle": "Check interval",
-+  "proactiveIntervalLabel": "Check rules every N minutes (1-1440)",
++  "proactiveIntervalLabel": "Check rules every N minutes (0-1440, 0 = off)",
 +  "proactiveIntervalSub": "Checks rules every {n} minutes",
    "phoneTaskResultReady": "Task complete · View result",
    "phoneTaskEndedResult": "Task ended · View result",
@@ -109906,7 +109992,7 @@ index e1de7125..18d44b37 100644
    "wallpaperPreview": "Preview",
    "wallpaperFooter": "Shown on home, in chats and in the drawer. Lighten applies in light mode, Dim in dark mode; text always stays clear. PNG, JPEG or WebP, up to 15 MB.",
 diff --git a/app/lib/l10n/app_zh.arb b/app/lib/l10n/app_zh.arb
-index ec1a316d..4060da8f 100644
+index ec1a316d..2fb3d8cb 100644
 --- a/app/lib/l10n/app_zh.arb
 +++ b/app/lib/l10n/app_zh.arb
 @@ -3,8 +3,8 @@
@@ -110570,7 +110656,7 @@ index ec1a316d..4060da8f 100644
 +  "proactiveUsageAccessTitle": "打开「使用情况访问」",
 +  "proactiveUsageAccessSub": "检测玩手机时长需要这个权限，去系统设置开启后回来刷新",
 +  "proactiveIntervalTitle": "检查频率",
-+  "proactiveIntervalLabel": "每多少分钟检查一次规则（1-1440）",
++  "proactiveIntervalLabel": "每多少分钟检查一次规则（0-1440，0 = 不检查）",
 +  "proactiveIntervalSub": "每 {n} 分钟检查一次规则",
 +  "@proactiveIntervalSub": {
 +    "placeholders": {
@@ -120495,10 +120581,10 @@ index f7b0da28..fcb9d2fd 100644
  
 diff --git a/app/lib/phone/proactive_channel.dart b/app/lib/phone/proactive_channel.dart
 new file mode 100644
-index 00000000..1c12b5dc
+index 00000000..4167faab
 --- /dev/null
 +++ b/app/lib/phone/proactive_channel.dart
-@@ -0,0 +1,144 @@
+@@ -0,0 +1,151 @@
 +// 主动陪伴的通道封装：规则列表/添加/删除 + 使用情况访问状态。
 +
 +import 'package:flutter/services.dart';
@@ -120603,6 +120689,13 @@ index 00000000..1c12b5dc
 +  Future<void> setRuleSession(String id) =>
 +      _invoke('proactiveSetSession', <String, Object?>{'id': id});
 +
++  /// 同一轮里换了会话：只改标记，不增加回合数。
++  Future<void> markRuleSession(String id) =>
++      _invoke('proactiveMarkSession', <String, Object?>{'id': id});
++
++  /// 这一轮巡检结束（回合真正跑完才调）：原生只在没有其它回合时才清标记。
++  Future<void> endRuleTurn() => _invoke('proactiveEndTurn');
++
 +
 +  static DateTime? _lastCheck;
 +
@@ -120645,10 +120738,10 @@ index 00000000..1c12b5dc
 +}
 diff --git a/app/lib/phone/proactive_scheduler.dart b/app/lib/phone/proactive_scheduler.dart
 new file mode 100644
-index 00000000..5242c8b1
+index 00000000..e95638fd
 --- /dev/null
 +++ b/app/lib/phone/proactive_scheduler.dart
-@@ -0,0 +1,242 @@
+@@ -0,0 +1,243 @@
 +// 主动规则的定时评估循环：每隔一段时间把「规则清单 + 当前状况」发给空空（模型），
 +// 由它自己逐条判断该不该行动、并调用工具执行。判断与动作完全交给模型，
 +// 原生只提供事实数据（时间、屏幕使用、最后互动）与工具。
@@ -120761,7 +120854,7 @@ index 00000000..5242c8b1
 +          diagWake('rule-inspect: 3 failures, rebuild once');
 +          await _forgetRuleSession();
 +          final fresh = await _newRuleSession();
-+          if (fresh != null) await _channel.setRuleSession(fresh);
++          if (fresh != null) await _channel.markRuleSession(fresh);
 +        }
 +        return;
 +      }
@@ -120770,9 +120863,10 @@ index 00000000..5242c8b1
 +      await _recordExecuted(sessionId, rules);
 +      // 引擎会按首条消息自动起名，这里每轮重新确认一次名字。
 +      await ref.read(sessionsProvider.notifier).rename(sessionId, ruleSessionName);
-+      await _channel.setRuleSession('');
 +    } finally {
 +      keep.close();
++      // 只有这一轮真正结束才减计数；任何时候失败也不会把标记留死。
++      await _channel.endRuleTurn();
 +    }
 +  }
 +
@@ -129827,7 +129921,7 @@ index 216e55cc..5a8ae0d1 100644
                        ),
                        // 模式 and 网页模式, quietly: the one solid element stays 新对话.
 diff --git a/app/lib/ui/shell/system_entry_host.dart b/app/lib/ui/shell/system_entry_host.dart
-index 172e773b..98625391 100644
+index 172e773b..2db703c8 100644
 --- a/app/lib/ui/shell/system_entry_host.dart
 +++ b/app/lib/ui/shell/system_entry_host.dart
 @@ -36,10 +36,21 @@ import '../../state/attachments.dart';
@@ -129836,8 +129930,8 @@ index 172e773b..98625391 100644
  import '../../state/hosts_state.dart';
 +import '../../state/connection_state.dart';
  import '../../state/sessions_state.dart';
-+import '../../state/chat_state.dart';
 +import '../../voice/wake_settings.dart';
++import '../../state/chat_state.dart';
 +import '../../speech/call/active_call.dart';
 +import '../../voice/wake_word.dart' show diagWake, wakeGreetingInstruction;
  import '../common/discard_guard.dart';
@@ -129886,7 +129980,7 @@ index 172e773b..98625391 100644
      _offFiles?.call();
      super.dispose();
    }
-@@ -138,8 +162,129 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
+@@ -138,8 +162,135 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
      return totalAttachmentBytes(draft?.attachments ?? const []);
    }
  
@@ -129980,9 +130074,11 @@ index 172e773b..98625391 100644
 +          // （12:07 实测：一条规则变出两条对话）。真被删了，发送会失败，巡检那边
 +          // 会 forget + 重建，走那条路才准。
 +        } else {
-+          final freshCall = ref.read(wakeSettingsProvider).freshChat;
++          // 唤醒 / 快捷键（文本为空）：受「每次唤醒新建对话」开关控制。
++          // 你直接让它打的电话（带文本）：跟随当前对话，不受这个开关影响。
++          final byWake = entry.text.trim().isEmpty && ref.read(wakeSettingsProvider).freshChat;
 +          id = ref.read(currentSessionProvider);
-+          if (freshCall || id == null) {
++          if (byWake || id == null) {
 +            try {
 +              id = await ref.read(sessionsProvider.notifier).create();
 +            } on Object {
@@ -130004,10 +130100,14 @@ index 172e773b..98625391 100644
 +          context,
 +          title: title.isEmpty ? appL10n.commonNewChat : title,
 +          // 规则没写开场白就静默接通：只打通，不主动说话（用户 11:0x）。
-+          firstWords: text.isEmpty
-+              ? (entry.fromRule ? '接通后只说出「喂」这一个字，然后停下来等他开口；不要说别的。'
-+                  : wakeGreetingInstruction)
-+              : _proactiveCallScript(text),
++          // 规则来电：把规则原话交给模型，由它理解后决定怎么开口。
++          // 你直接让它打的电话：不给任何指令，接通就安静听着。
++          // 唤醒/AI 键那条（文本为空、非规则）：照旧说唤醒招呼。
++          firstWords: entry.fromRule
++              ? (text.isEmpty
++                  ? '接通后只说出「喂」这一个字，然后停下来等他开口；不要说别的。'
++                  : _proactiveCallScript(text))
++              : (text.isEmpty ? wakeGreetingInstruction : null),
 +          // 沉默几秒继续说话：机主在设置里调的间隔（0=默认 8 秒）。
 +          proactiveSilenceSeconds: silenceSeconds,
 +          startMinimized: startHidden,
