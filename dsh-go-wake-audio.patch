@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Tue, 01 Dec 2026 12:22:11 +0800
+Date: Tue, 01 Dec 2026 12:31:43 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 476 files changed, 37104 insertions(+), 1671 deletions(-)
+ 476 files changed, 37136 insertions(+), 1671 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -2092,47 +2092,50 @@ index 00000000..80cb8f58
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/DialSpeaker.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/DialSpeaker.kt
 new file mode 100644
-index 00000000..a8dc2cf9
+index 00000000..ce0caccd
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/DialSpeaker.kt
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,42 @@
 +package io.github.ccch1mneyyy.dsh_app.phone
 +
 +import android.content.Context
 +import android.media.AudioManager
-+import android.os.Handler
-+import android.os.Looper
++import io.github.ccch1mneyyy.dsh_app.phone.a11y.PhoneA11yService
 +import io.github.ccch1mneyyy.dsh_app.wake.WakeTrace
 +
 +/**
 + * 空空自己拨出去的电话：接通就把音频切到免提。
 + *
 + * 只从 [PhoneControl.dialPhone] 里武装，机主手动拨号不经过这里，所以不受影响。
-+ * 免提靠 AudioManager（需要 MODIFY_AUDIO_SETTINGS）。有的机型在 MODE_IN_CALL 下允许，
-+ * 有的会忽略：无论结果如何都写一行日志（`dial: speaker on=…`），忽略时仍可读屏点免提。
++ * 通话音路由普通 App 改不了（Honor 实测 AudioManager 置开、系统拨号界面不认），
++ * 所以主路径是无障碍按文字点「免提」：不需要截图和坐标，接通后一秒内点完。
 + */
 +object DialSpeaker {
-+    private val main = Handler(Looper.getMainLooper())
 +    private var token = 0
 +
-+    /** 拨出后调用：最多等 90 秒接通，接通后开一次免提。 */
++    /** 拨出后调用：自动把通话界面的「免提」点开（响应 3 秒内）。 */
 +    fun arm(context: Context) {
 +        val app = context.applicationContext
 +        val my = ++token
-+        var ticks = 0
-+        fun step() {
-+            if (my != token) return
-+            ticks++
-+            val am = runCatching { app.getSystemService(AudioManager::class.java) }.getOrNull()
-+            // 不等接通：响铃阶段就点亮免提，接通后继续咬住（AI 通话收尾会把它拨回去）。
-+            val ok = runCatching {
-+                am?.isSpeakerphoneOn = true
-+                am?.isSpeakerphoneOn == true
-+            }.getOrDefault(false)
-+            if (ticks % 4 == 1) WakeTrace.log("dial: speaker held on=$ok")
-+            if (ticks < 180) main.postDelayed({ step() }, 500)
++        // 先按老办法置一次开关位（有的机型认），主要靠下面的无障碍点击。
++        runCatching {
++            app.getSystemService(AudioManager::class.java)?.isSpeakerphoneOn = true
 +        }
-+        main.postDelayed({ step() }, 500)
++        Thread({
++            repeat(40) {
++                if (my != token) return@Thread
++                val svc = PhoneA11yService.instance
++                if (svc != null &&
++                    runCatching { svc.clickLabel("免提", "扬声器", "Speaker", "Speakerphone", "Speaker on") }
++                        .getOrDefault(false)
++                ) {
++                    WakeTrace.log("dial: speaker tapped")
++                    return@Thread
++                }
++                runCatching { Thread.sleep(300) }
++            }
++            WakeTrace.log("dial: speaker not found, gave up")
++        }, "kongkong-dial-speaker").apply { isDaemon = true }.start()
 +    }
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/McpServer.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/McpServer.kt
@@ -8039,7 +8042,7 @@ index 0d55002e..1192aaed 100644
          return after(before, latest, gen, what)
      }
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/a11y/PhoneA11yService.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/a11y/PhoneA11yService.kt
-index 8aa204bc..808db9b3 100644
+index 8aa204bc..72c8fa1f 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/a11y/PhoneA11yService.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/a11y/PhoneA11yService.kt
 @@ -19,8 +19,10 @@ import android.os.Build
@@ -8053,7 +8056,7 @@ index 8aa204bc..808db9b3 100644
  import io.github.ccch1mneyyy.dsh_app.phone.PhoneRegistry
  import io.github.ccch1mneyyy.dsh_app.phone.PhoneTasks
  
-@@ -108,7 +110,44 @@ class PhoneA11yService : AccessibilityService() {
+@@ -108,7 +110,73 @@ class PhoneA11yService : AccessibilityService() {
          PhoneRegistry.controlListener?.onAccessibilityChanged(true)
      }
  
@@ -8087,6 +8090,35 @@ index 8aa204bc..808db9b3 100644
 +        }.getOrNull()
 +    }
 +
++    /**
++     * 按文字点一下（先文本、再描述都一样走 findAccessibilityNodeInfosByText）。
++     * 给"接通自动点免提"这类固定动作：不需要截图，也不需要坐标。
++     */
++    fun clickLabel(vararg labels: String): Boolean {
++        val root = runCatching { rootInActiveWindow }.getOrNull() ?: return false
++        try {
++            for (label in labels) {
++                val nodes = runCatching { root.findAccessibilityNodeInfosByText(label) }.getOrNull() ?: continue
++                for (node in nodes) {
++                    if (!node.isVisibleToUser) continue
++                    var cur: android.view.accessibility.AccessibilityNodeInfo? = node
++                    var depth = 0
++                    while (cur != null && depth < 5) {
++                        if (cur.isEnabled && cur.isClickable &&
++                            runCatching { cur.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK) }
++                                .getOrDefault(false)
++                        ) return true
++                        cur = runCatching { cur.parent }.getOrNull()
++                        depth++
++                    }
++                }
++            }
++        } finally {
++            runCatching { root.recycle() }
++        }
++        return false
++    }
++
      override fun onAccessibilityEvent(event: AccessibilityEvent?) {
 +        if (event != null) {
 +            val teach = PhoneRegistry.teach
@@ -8098,7 +8130,7 @@ index 8aa204bc..808db9b3 100644
          clock.tick(event?.packageName)
          // A keyboard coming or going moves the control clear of it.
          if (event?.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) overlay?.onWindowsChanged()
-@@ -128,6 +167,24 @@ class PhoneA11yService : AccessibilityService() {
+@@ -128,6 +196,24 @@ class PhoneA11yService : AccessibilityService() {
          Log.i(TAG, "accessibility feedback interrupted; phone task unchanged")
      }
  
