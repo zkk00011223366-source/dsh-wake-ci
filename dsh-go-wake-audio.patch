@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Wed, 02 Dec 2026 08:26:32 +0800
+Date: Wed, 02 Dec 2026 08:47:51 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 478 files changed, 37919 insertions(+), 1672 deletions(-)
+ 478 files changed, 37959 insertions(+), 1672 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -121074,10 +121074,10 @@ index 00000000..b7e14ea4
 +}
 diff --git a/app/lib/phone/proactive_scheduler.dart b/app/lib/phone/proactive_scheduler.dart
 new file mode 100644
-index 00000000..32138872
+index 00000000..076734ba
 --- /dev/null
 +++ b/app/lib/phone/proactive_scheduler.dart
-@@ -0,0 +1,279 @@
+@@ -0,0 +1,310 @@
 +// 主动规则：规则里写几点就几点。
 +//
 +// 时间由模型自己从规则原文里解析、自己调 proactive_alarm 设成系统闹钟；
@@ -121174,6 +121174,37 @@ index 00000000..32138872
 +      return;
 +    }
 +    unawaited(_finishTurn(sessionId));
++  }
++
++  /// 保存规则后的一次校验：给模型 15 秒自己设；到点还没有闹钟就再催一次（只催这一次）。
++  Future<void> ensureScheduled(String ruleId, String text) async {
++    await Future<void>.delayed(const Duration(seconds: 15));
++    try {
++      final alarms = await _channel.alarms();
++      if (alarms.any((a) => (a['ruleId'] as String? ?? '') == ruleId)) return;
++      final sessionId = await _waitSession();
++      if (sessionId == null) return;
++      diagWake('rule-alarm: corrective nudge rule=$ruleId');
++      await _channel.setRuleSession(sessionId);
++      final now = DateTime.now();
++      final hh = now.hour.toString().padLeft(2, '0');
++      final mm = now.minute.toString().padLeft(2, '0');
++      final sent = await _send(
++        sessionId,
++        '【主动规则补设，不要当成用户消息回复】\n'
++        '现在时间是 $hh:$mm。刚才这条规则还没有设上任何触发闹钟（可能时间算错了或格式不对）：\n'
++        '- id=$ruleId：$text\n'
++        '用 proactive_alarm 再设一次：at 必须是 $hh:$mm 之后的未来时间，格式 "2026-12-02 08:24" 或 "08:24"。'
++        '设完只回复设好的时间点。',
++      );
++      if (!sent) {
++        await _channel.endRuleTurn();
++        return;
++      }
++      unawaited(_finishTurn(sessionId));
++    } catch (e) {
++      diagWake('rule-alarm: ensure ${e.runtimeType}');
++    }
 +  }
 +
 +  /// 孤儿规则自检：有规则但一个闹钟都没有，让它按规则里写的时间补设。
@@ -127107,10 +127138,10 @@ index 00000000..d492a5bd
 +}
 diff --git a/app/lib/ui/phone/proactive_page.dart b/app/lib/ui/phone/proactive_page.dart
 new file mode 100644
-index 00000000..2f3153c4
+index 00000000..1536554f
 --- /dev/null
 +++ b/app/lib/ui/phone/proactive_page.dart
-@@ -0,0 +1,182 @@
+@@ -0,0 +1,191 @@
 +// 主动陪伴设置页：规则列表 + 手动添加规则（条件 + 动作 + 文案）+ 使用情况访问引导。
 +
 +import 'dart:async';
@@ -127148,6 +127179,11 @@ index 00000000..2f3153c4
 +  /// 规则刚保存/改完：让模型按里面的时间把闹钟设好（不设就永远不响）。
 +  void _schedule(String ruleId, String text) {
 +    unawaited(ref.read(proactiveSchedulerProvider.notifier).nudgeSchedule(ruleId, text));
++  }
++
++  /// 15 秒后核对：模型没设上就再催一次，免得要保存两次才生效。
++  void _verify(String ruleId, String text) {
++    unawaited(ref.read(proactiveSchedulerProvider.notifier).ensureScheduled(ruleId, text));
 +  }
 +
 +  Future<void> _refresh() async {
@@ -127192,7 +127228,10 @@ index 00000000..2f3153c4
 +    if (text.isEmpty) return;
 +    final saved = await channel.addFreeRule(text);
 +    final id = saved['id'] as String?;
-+    if (id != null) _schedule(id, text);
++    if (id != null) {
++      _schedule(id, text);
++      _verify(id, text);
++    }
 +    await _refresh();
 +  }
 +
@@ -127225,6 +127264,7 @@ index 00000000..2f3153c4
 +    if (text.isEmpty) return;
 +    await channel.updateFreeRule(rule.id, text);
 +    _schedule(rule.id, text);
++    _verify(rule.id, text);
 +    await _refresh();
 +  }
 +
