@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Thu, 03 Dec 2026 00:41:10 +0800
+Date: Thu, 03 Dec 2026 00:58:32 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 524 files changed, 40683 insertions(+), 2815 deletions(-)
+ 524 files changed, 40856 insertions(+), 2815 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -1437,10 +1437,10 @@ index 00000000..8cd274ec
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/camera/CameraSelf.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/camera/CameraSelf.kt
 new file mode 100644
-index 00000000..f8acb750
+index 00000000..705a9ac3
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/camera/CameraSelf.kt
-@@ -0,0 +1,615 @@
+@@ -0,0 +1,619 @@
 +package io.github.ccch1mneyyy.dsh_app.camera
 +
 +import android.annotation.SuppressLint
@@ -1664,6 +1664,10 @@ index 00000000..f8acb750
 +            return try {
 +                manager.addView(container, params)
 +                attachDrag(container, params)
++                // 设置里开了「视频画面默认隐藏」：一出来就收成黄条。
++                val hiddenByDefault = context.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
++                    .getBoolean("flutter.camera_hidden_default", false)
++                if (hiddenByDefault) collapse(context.resources.displayMetrics, toLeft = false)
 +                tv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
 +                    override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
 +                        st.setDefaultBufferSize(fullW, fullH)
@@ -7180,7 +7184,7 @@ index 6c701851..bed9e48b 100644
          private val WRITES = setOf(FOCUS_TEXT, PhoneToolCatalog.TAP, PhoneToolCatalog.TYPE, PhoneToolCatalog.TAP_XY, PhoneToolCatalog.OPEN)
          /** An uncertain effect call tightens draft eligibility; it does not prove input was dispatched. */
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
-index 4a76535f..523190e1 100644
+index 4a76535f..dae77181 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 @@ -1,8 +1,20 @@
@@ -7996,7 +8000,7 @@ index 4a76535f..523190e1 100644
              "acknowledgeTaskInterruption" -> async(result) {
                  (call.argument<Any?>("batchToken") as? String)?.let(control::acknowledgeTaskInterruption) == true
              }
-@@ -237,9 +952,120 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -237,9 +952,162 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  if (enabled == null) result.success(false)
                  else async(result, shortControl = true) { control.setSkillSavePrompt(enabled) }
              }
@@ -8080,6 +8084,48 @@ index 4a76535f..523190e1 100644
 +                WakeTrace.log("dev-config: set failed err=" + e.javaClass.simpleName + ":" + e.message)
 +                result.success(false)
 +            }
++            // 开发者模式：列出应用真实偏好（FlutterSharedPreferences），可直接改。
++            // 敏感键（令牌、密码、凭据）一律不返回。
++            "prefsList" -> runCatching {
++                val p = appContext.getSharedPreferences("FlutterSharedPreferences", android.content.Context.MODE_PRIVATE)
++                val secret = listOf("token", "secret", "password", "passwd", "credential", "apikey", "api_key", "cookie", "auth", "session")
++                val out = p.all.entries.mapNotNull { (rawKey, v) ->
++                    val key = rawKey.removePrefix("flutter.")
++                    if (secret.any { key.lowercase().contains(it) }) return@mapNotNull null
++                    val type = when (v) {
++                        is Boolean -> "bool"
++                        is Int, is Long -> "int"
++                        is Float, is Double -> "double"
++                        is String -> "string"
++                        else -> return@mapNotNull null
++                    }
++                    mapOf("key" to key, "type" to type, "value" to v.toString())
++                }.sortedBy { it["key"] as String }
++                result.success(out)
++            }.getOrElse { e ->
++                WakeTrace.log("dev-prefs: list failed " + e.javaClass.simpleName)
++                result.success(emptyList<Map<String, String>>())
++            }
++            "prefsSet" -> runCatching {
++                val args = call.arguments as? Map<*, *>
++                val key = args?.get("key") as? String
++                val type = args?.get("type") as? String
++                val value = args?.get("value") as? String
++                var ok = false
++                if (key != null && type != null && value != null) {
++                    val p = appContext.getSharedPreferences("FlutterSharedPreferences", android.content.Context.MODE_PRIVATE)
++                    val e = p.edit()
++                    when (type) {
++                        "bool" -> value.toBooleanStrictOrNull()?.let { e.putBoolean("flutter." + key, it); ok = true }
++                        "int" -> value.toLongOrNull()?.let { e.putLong("flutter." + key, it); ok = true }
++                        "double" -> value.toDoubleOrNull()?.let { e.putFloat("flutter." + key, it.toFloat()); ok = true }
++                        else -> { e.putString("flutter." + key, value); ok = true }
++                    }
++                    if (ok) e.apply()
++                }
++                WakeTrace.log("dev-prefs: set key=" + key + " ok=" + ok)
++                result.success(ok)
++            }.getOrElse { result.success(false) }
 +            "appConfigReset" -> {
 +                val root = RuntimeController.get(appContext).settingsRoot()
 +                result.success(root != null && AppConfig.reset(root))
@@ -8117,7 +8163,7 @@ index 4a76535f..523190e1 100644
              "discardSkillReplay" -> {
                  val args = call.arguments as? Map<*, *>
                  val id = args?.get("invocation") as? String
-@@ -249,6 +1075,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -249,6 +1117,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  result.success(if (removed) mapOf("kind" to "discarded") else replayRejected("stale"))
              }
              "setBackgroundPreview" -> result.success(control.preview.setEnabled(call.argument<Boolean>("enabled") == true))
@@ -8221,7 +8267,7 @@ index 4a76535f..523190e1 100644
              "setBackgroundKeep" -> {
                  val selected = call.argument<String>("mode").orEmpty()
                  val enabled = call.argument<Boolean>("enabled") == true
-@@ -388,6 +1311,165 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -388,6 +1353,165 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          control.skillDrafts.clientCurrent(value.client) && control.skillDrafts.currentEpoch() == value.epoch &&
          value.origin.runtime.phoneSkillOriginCurrent(value.origin)
  
@@ -129403,7 +129449,7 @@ index 00000000..c7435eed
 +  }
 +}
 diff --git a/app/lib/phone/phone_channel.dart b/app/lib/phone/phone_channel.dart
-index 61789e5d..c5dc7cdf 100644
+index 61789e5d..4300333d 100644
 --- a/app/lib/phone/phone_channel.dart
 +++ b/app/lib/phone/phone_channel.dart
 @@ -8,6 +8,8 @@ import 'dart:async';
@@ -129575,7 +129621,7 @@ index 61789e5d..c5dc7cdf 100644
  
    final MethodChannel _methods;
    final EventChannel _events;
-@@ -1355,8 +1423,156 @@ class PhoneChannel {
+@@ -1355,8 +1423,162 @@ class PhoneChannel {
      return controller.stream.map(PhonePreviewFrame.parse);
    }
  
@@ -129699,6 +129745,12 @@ index 61789e5d..c5dc7cdf 100644
 +  Future<bool> appConfigReset() async =>
 +      await _methods.invokeMethod<bool>('appConfigReset') ?? false;
 +
++  /// 开发者模式 → 全部偏好（应用真实存储的设置键值；敏感键已在原生侧过滤）。
++  Future<List<Map<String, Object?>>> prefsList() => _maps('prefsList');
++
++  Future<bool> prefsSet(String key, String type, String value) async =>
++      await _methods.invokeMethod<bool>('prefsSet', {'key': key, 'type': type, 'value': value}) ?? false;
++
 +  /// 保存后原生立即重写引擎读的两份文件；返回是否写成功。
 +  Future<bool> assistantPromptSet({required bool on, required String text}) async =>
 +      await _methods.invokeMethod<bool>('assistantPromptSet', {'on': on, 'text': text}) ?? false;
@@ -129732,7 +129784,7 @@ index 61789e5d..c5dc7cdf 100644
    Future<PhoneSkillReply> openSkillDraft(PhoneSkillCandidate candidate, {required bool confirmed}) =>
        _skillReply('skillDraft', {'action': 'open', 'taskId': candidate.taskId,
          'generation': candidate.generation, 'confirmed': confirmed});
-@@ -1391,6 +1607,87 @@ class PhoneChannel {
+@@ -1391,6 +1613,87 @@ class PhoneChannel {
      }
    }
  
@@ -138745,10 +138797,10 @@ index 00000000..24583b81
 +}
 diff --git a/app/lib/ui/settings/dev_config_page.dart b/app/lib/ui/settings/dev_config_page.dart
 new file mode 100644
-index 00000000..e18bed79
+index 00000000..529654ee
 --- /dev/null
 +++ b/app/lib/ui/settings/dev_config_page.dart
-@@ -0,0 +1,183 @@
+@@ -0,0 +1,261 @@
 +// 开发者模式：编辑引擎环境里的 app-config.json。内置默认兜底、文件覆盖；
 +// 改一项存一项，重开 App/引擎生效；一键恢复默认。
 +
@@ -138773,6 +138825,8 @@ index 00000000..e18bed79
 +class _DevConfigPageState extends ConsumerState<DevConfigPage> {
 +  final _channel = PhoneChannel();
 +  List<Map<String, Object?>>? _items;
++  List<Map<String, Object?>>? _prefs;
++  final _queryCtrl = TextEditingController();
 +  bool _busy = false;
 +  bool _loadFailed = false;
 +  String? _error;
@@ -138849,6 +138903,7 @@ index 00000000..e18bed79
 +      SnackBar(content: Text(ok ? context.l10n.devConfigSaved : context.l10n.devConfigFailed)),
 +    );
 +    await _load();
++    unawaited(_loadPrefs());
 +  }
 +
 +  Future<void> _resetAll() async {
@@ -138879,6 +138934,46 @@ index 00000000..e18bed79
 +      SnackBar(content: Text(ok ? context.l10n.devConfigResetDone : context.l10n.devConfigFailed)),
 +    );
 +    await _load();
++  }
++
++  Future<void> _loadPrefs() async {
++    try {
++      final list = await _channel.prefsList();
++      if (mounted) setState(() => _prefs = list);
++    } on Object {
++      if (mounted) setState(() => _prefs = const []);
++    }
++  }
++
++  Future<void> _editPref(Map<String, Object?> item) async {
++    final key = '${item['key']}';
++    final type = '${item['type']}';
++    final controller = TextEditingController(text: '${item['value']}');
++    final saved = await showDialog<String>(
++      context: context,
++      builder: (dialog) => AlertDialog(
++        title: Text(key),
++        content: Column(mainAxisSize: MainAxisSize.min, children: [
++          if (type == 'bool')
++            const Padding(
++              padding: EdgeInsets.only(bottom: 8),
++              child: Text('填 true 或 false', style: TextStyle(fontSize: 12)),
++            ),
++          TextField(controller: controller, autofocus: true),
++        ]),
++        actions: [
++          TextButton(onPressed: () => Navigator.pop(dialog), child: Text(context.l10n.commonCancel)),
++          FilledButton(onPressed: () => Navigator.pop(dialog, controller.text.trim()), child: Text(context.l10n.commonSave)),
++        ],
++      ),
++    );
++    if (saved == null) return;
++    final ok = await _channel.prefsSet(key, type, saved);
++    if (!mounted) return;
++    ScaffoldMessenger.of(context).showSnackBar(
++      SnackBar(content: Text(ok ? '已保存（重开 App 生效）' : '没保存成功：类型不对或键不可写')),
++    );
++    unawaited(_loadPrefs());
 +  }
 +
 +  @override
@@ -138928,6 +139023,41 @@ index 00000000..e18bed79
 +            ),
 +          ],
 +        ),
++        // 全部偏好：应用真实存储的设置（敏感键已在原生侧过滤）。
++        ListPageCard(
++          children: [
++            ListPageRow(
++              icon: AppIcons.settings,
++              title: '全部偏好',
++              subtitle: '应用真实存储的设置项；改一项存一项，多数要重开 App 生效',
++              chevron: false,
++            ),
++            Padding(
++              padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
++              child: TextField(
++                controller: _queryCtrl,
++                decoration: const InputDecoration(hintText: '搜索键名', isDense: true),
++                onChanged: (_) => setState(() {}),
++              ),
++            ),
++          ],
++        ),
++        if (_prefs != null)
++          for (final item in _prefs!.where((e) {
++            final q = _queryCtrl.text.trim().toLowerCase();
++            if (q.isEmpty) return true;
++            return '${e['key']}'.toLowerCase().contains(q);
++          }))
++            ListPageCard(children: [
++              ListPageRow(
++                icon: AppIcons.settings,
++                title: '${item['key']}',
++                subtitle: '${item['type']}',
++                value: '${item['value']}',
++                chevron: true,
++                onTap: () => unawaited(_editPref(item)),
++              ),
++            ]),
 +      ],
 +    );
 +  }
@@ -139220,10 +139350,18 @@ index 205afab5..d9d8302f 100644
      return anchorSpot(
        spot,
 diff --git a/app/lib/ui/settings/voice_settings_page.dart b/app/lib/ui/settings/voice_settings_page.dart
-index 38418e6a..50afc957 100644
+index 38418e6a..7bfd76be 100644
 --- a/app/lib/ui/settings/voice_settings_page.dart
 +++ b/app/lib/ui/settings/voice_settings_page.dart
-@@ -12,7 +12,11 @@ import '../../state/streaming_asr_model_state.dart';
+@@ -2,6 +2,7 @@ import 'dart:async';
+ 
+ import 'package:flutter/material.dart';
+ import 'package:flutter_riverpod/flutter_riverpod.dart';
++import 'package:shared_preferences/shared_preferences.dart';
+ 
+ import '../../companion/companion_voice_source.dart';
+ import '../../l10n/l10n.dart';
+@@ -12,7 +13,11 @@ import '../../state/streaming_asr_model_state.dart';
  import '../../state/streaming_asr_state.dart' show SystemAsrReadiness, ohosStreamingAsrReadyProvider;
  import '../../state/voice_model_state.dart';
  import '../../state/voice_settings.dart';
@@ -139235,7 +139373,7 @@ index 38418e6a..50afc957 100644
  import '../common/app_dialog.dart';
  import '../companion/companion_voice_page.dart';
  import '../providers/provider_widgets.dart';
-@@ -22,6 +26,77 @@ import '../theme/app_icons.dart';
+@@ -22,6 +27,77 @@ import '../theme/app_icons.dart';
  import '../theme/theme.dart';
  import 'settings_widgets.dart';
  
@@ -139313,7 +139451,7 @@ index 38418e6a..50afc957 100644
  String voiceModeLabel(L10n l10n, VoiceMode mode) => switch (mode) {
    VoiceMode.auto => l10n.voiceModeAuto,
    VoiceMode.deepseek => l10n.voiceModeDeepseek,
-@@ -113,6 +188,8 @@ class VoiceSettingsPage extends ConsumerStatefulWidget {
+@@ -113,6 +189,8 @@ class VoiceSettingsPage extends ConsumerStatefulWidget {
  }
  
  class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
@@ -139322,7 +139460,7 @@ index 38418e6a..50afc957 100644
    @override
    void initState() {
      super.initState();
-@@ -120,6 +197,18 @@ class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
+@@ -120,6 +198,18 @@ class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
      WidgetsBinding.instance.addPostFrameCallback((_) {
        if (mounted) unawaited(ref.read(voiceModelProvider.notifier).refresh());
      });
@@ -139341,7 +139479,7 @@ index 38418e6a..50afc957 100644
    }
  
    @override
-@@ -133,6 +222,9 @@ class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
+@@ -133,6 +223,9 @@ class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
      final chineseOnly = languages != null && languages.isNotEmpty && languages.every((l) => l.startsWith('zh'));
      final call = ref.watch(callSettingsProvider);
      final calls = ref.read(callSettingsProvider.notifier);
@@ -139351,7 +139489,7 @@ index 38418e6a..50afc957 100644
      return AppPage.list(
        title: l10n.voiceSettingsTitle,
        children: [
-@@ -245,6 +337,13 @@ class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
+@@ -245,6 +338,14 @@ class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
                value: call.speaker,
                onChanged: (on) => unawaited(calls.edit((saved) => saved.copyWith(speaker: on))),
              ),
@@ -139362,10 +139500,11 @@ index 38418e6a..50afc957 100644
 +              value: call.hidden,
 +              onChanged: (on) => unawaited(calls.edit((saved) => saved.copyWith(hidden: on))),
 +            ),
++            const _CameraHiddenTile(),
              SettingsSwitchTile(
                key: const ValueKey('speech-call-cue'),
                title: l10n.speechCallCue,
-@@ -254,6 +353,119 @@ class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
+@@ -254,6 +355,119 @@ class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
              ),
            ],
          ),
@@ -139485,6 +139624,51 @@ index 38418e6a..50afc957 100644
        ],
      );
    }
+@@ -776,3 +990,44 @@ class _Actions extends StatelessWidget {
+     },
+   );
+ }
++
++/// 视频画面（摄像头小窗）默认隐藏成黄条。
++class _CameraHiddenTile extends StatefulWidget {
++  const _CameraHiddenTile();
++
++  @override
++  State<_CameraHiddenTile> createState() => _CameraHiddenTileState();
++}
++
++class _CameraHiddenTileState extends State<_CameraHiddenTile> {
++  bool? _on;
++
++  @override
++  void initState() {
++    super.initState();
++    unawaited(_load());
++  }
++
++  Future<void> _load() async {
++    final on = (await SharedPreferences.getInstance()).getBool('camera_hidden_default') ?? false;
++    if (mounted) setState(() => _on = on);
++  }
++
++  Future<void> _save(bool on) async {
++    setState(() => _on = on);
++    await (await SharedPreferences.getInstance()).setBool('camera_hidden_default', on);
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final on = _on;
++    if (on == null) return const SizedBox.shrink();
++    return SettingsSwitchTile(
++      key: const ValueKey('speech-call-camera-hidden'),
++      title: '视频画面默认隐藏（只出黄条）',
++      subtitle: '开：摄像头一打开就收成贴边黄条，点条展开；关：正常弹出小窗',
++      value: on,
++      onChanged: (v) => unawaited(_save(v)),
++    );
++  }
++}
 diff --git a/app/lib/ui/share_code/share_out.dart b/app/lib/ui/share_code/share_out.dart
 index a3fe8eca..ebbd3506 100644
 --- a/app/lib/ui/share_code/share_out.dart
