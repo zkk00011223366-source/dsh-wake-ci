@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Thu, 03 Dec 2026 02:43:41 +0800
+Date: Thu, 03 Dec 2026 02:53:21 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 525 files changed, 41142 insertions(+), 2829 deletions(-)
+ 525 files changed, 41160 insertions(+), 2829 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -1437,10 +1437,10 @@ index 00000000..8cd274ec
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/camera/CameraSelf.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/camera/CameraSelf.kt
 new file mode 100644
-index 00000000..c660bf82
+index 00000000..5794ec14
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/camera/CameraSelf.kt
-@@ -0,0 +1,627 @@
+@@ -0,0 +1,634 @@
 +package io.github.ccch1mneyyy.dsh_app.camera
 +
 +import android.annotation.SuppressLint
@@ -1487,6 +1487,8 @@ index 00000000..c660bf82
 +    private const val PREFS = "camera-self"
 +    private const val KEY_X = "x"
 +    private const val KEY_Y = "y"
++    /** 收条时贴哪一边：l / r。 */
++    private const val KEY_SIDE = "side"
 +
 +    private var window: Window? = null
 +    private var front = true
@@ -1672,7 +1674,10 @@ index 00000000..c660bf82
 +                // 设置里开了「视频画面默认隐藏」：一出来就收成黄条。
 +                val hiddenByDefault = context.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
 +                    .getBoolean("flutter.camera_hidden_default", false)
-+                if (hiddenByDefault) collapse(context.resources.displayMetrics, toLeft = false)
++                if (hiddenByDefault) {
++                    val side = prefs.getString(KEY_SIDE, "r")
++                    collapse(context.resources.displayMetrics, toLeft = side == "l")
++                }
 +                tv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
 +                    override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
 +                        st.setDefaultBufferSize(fullW, fullH)
@@ -1984,11 +1989,13 @@ index 00000000..c660bf82
 +            val gap = (10 * px).roundToInt()
 +            val atX = if (toLeft) gap else dm.widthPixels - barW - gap
 +            applyShape(expanded = false, atX = atX, atY = y)
++            prefs.edit().putString(KEY_SIDE, if (toLeft) "l" else "r").putInt(KEY_Y, y).apply()
 +            WakeTrace.log("camera-self: collapsed ${if (toLeft) "left" else "right"}")
 +        }
 +
 +        private fun expand(dm: android.util.DisplayMetrics) {
 +            val p = lp ?: return
++            prefs.edit().putString(KEY_SIDE, if (p.x + p.width / 2 < dm.widthPixels / 2) "l" else "r").apply()
 +            val margin = (12 * px).roundToInt()
 +            val atX = if (p.x + p.width / 2 < dm.widthPixels / 2) margin else dm.widthPixels - fullW - margin
 +            val y = p.y.coerceIn(0, (dm.heightPixels - fullH).coerceAtLeast(0))
@@ -131525,10 +131532,10 @@ index a361bf55..a7f48c05 100644
    await audio.end(id);
  }
 diff --git a/app/lib/speech/call/voice_call.dart b/app/lib/speech/call/voice_call.dart
-index d97ef1a0..5466f1ff 100644
+index d97ef1a0..985d79cf 100644
 --- a/app/lib/speech/call/voice_call.dart
 +++ b/app/lib/speech/call/voice_call.dart
-@@ -18,9 +18,14 @@
+@@ -18,9 +18,15 @@
  import 'dart:async';
  
  import 'package:flutter/foundation.dart';
@@ -131540,10 +131547,11 @@ index d97ef1a0..5466f1ff 100644
 +import '../../voice/wake_word.dart' show diagWake;
  import '../speech_audio.dart';
 +import 'active_call.dart';
++import 'camera_self.dart';
  import '../speech_out.dart';
  import '../voice_cloud.dart';
  import 'turn_words.dart';
-@@ -48,19 +53,24 @@ enum CallEnd { hungUp, permission, microphone, noRecognizer, background, failed
+@@ -48,19 +54,24 @@ enum CallEnd { hungUp, permission, microphone, noRecognizer, background, failed
  
  /// The reply to what was last sent, so far.
  class CallReply {
@@ -131570,7 +131578,7 @@ index d97ef1a0..5466f1ff 100644
  
    /// The reply to the last [send], as it grows.
    Stream<CallReply> get replies;
-@@ -89,16 +99,46 @@ class CallTurn {
+@@ -89,16 +100,46 @@ class CallTurn {
    final bool cut;
  }
  
@@ -131617,7 +131625,7 @@ index d97ef1a0..5466f1ff 100644
      this.confirmAfter = const Duration(milliseconds: 1600),
      this.cueAfter = const Duration(milliseconds: 1200),
    });
-@@ -116,9 +156,15 @@ class VoiceCallController extends ChangeNotifier {
+@@ -116,9 +157,15 @@ class VoiceCallController extends ChangeNotifier {
    /// Plays the soft "still thinking" sound.
    final Future<void> Function()? thinkingCue;
  
@@ -131633,7 +131641,7 @@ index d97ef1a0..5466f1ff 100644
    /// The recognizer for this call; null when none can be had (the call ends).
    final Future<VoiceCloud?> Function() recognizer;
  
-@@ -188,6 +234,8 @@ class VoiceCallController extends ChangeNotifier {
+@@ -188,6 +235,8 @@ class VoiceCallController extends ChangeNotifier {
  
    /// The recognition under way when she was skipped before speaking.
    int _hushed = 0;
@@ -131642,7 +131650,7 @@ index d97ef1a0..5466f1ff 100644
    bool _disposed = false;
  
    final _turns = <CallTurn>[];
-@@ -290,6 +338,8 @@ class VoiceCallController extends ChangeNotifier {
+@@ -290,6 +339,8 @@ class VoiceCallController extends ChangeNotifier {
      switch (started) {
        case CallStart.ok:
          unawaited(const DiagnosticsChannel().recordVoiceStage('capture_started'));
@@ -131651,7 +131659,7 @@ index d97ef1a0..5466f1ff 100644
          if (audio.requiresSpeakerAck) {
            // A newer control can supersede this request while the call starts.
            // start() still waits for the current acknowledgement or call end.
-@@ -301,6 +351,8 @@ class VoiceCallController extends ChangeNotifier {
+@@ -301,6 +352,8 @@ class VoiceCallController extends ChangeNotifier {
            _speaker = await audio.speaker(_speaker);
          }
          _set(CallPhase.listening);
@@ -131660,7 +131668,7 @@ index d97ef1a0..5466f1ff 100644
        case CallStart.permission:
          _end(CallEnd.permission);
        case CallStart.microphone || CallStart.unavailable:
-@@ -338,6 +390,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -338,6 +391,7 @@ class VoiceCallController extends ChangeNotifier {
          }
          _set(CallPhase.hearing);
        case Utterance(:final wav, :final duration):
@@ -131668,7 +131676,7 @@ index d97ef1a0..5466f1ff 100644
          unawaited(const DiagnosticsChannel().recordVoiceStage('utterance_ready'));
          // Finished before [confirmAfter]: the words decide.
          _overTimer?.cancel();
-@@ -400,11 +453,21 @@ class VoiceCallController extends ChangeNotifier {
+@@ -400,11 +454,21 @@ class VoiceCallController extends ChangeNotifier {
        return;
      }
      _heard = text.trim();
@@ -131690,7 +131698,7 @@ index d97ef1a0..5466f1ff 100644
      _turn++;
      // Skipped while this was being made out: it still goes, its reply is not read.
      final hushed = mine == _hushed;
-@@ -423,7 +486,12 @@ class VoiceCallController extends ChangeNotifier {
+@@ -423,7 +487,12 @@ class VoiceCallController extends ChangeNotifier {
        _cueTimer = Timer(cueAfter, _cue);
        _set(CallPhase.thinking);
      }
@@ -131704,7 +131712,7 @@ index d97ef1a0..5466f1ff 100644
      if (_phase == CallPhase.ended) return;
      if (!sent) {
        _replyDone = true;
-@@ -432,15 +500,135 @@ class VoiceCallController extends ChangeNotifier {
+@@ -432,15 +501,175 @@ class VoiceCallController extends ChangeNotifier {
      }
    }
  
@@ -131717,6 +131725,8 @@ index d97ef1a0..5466f1ff 100644
 +    // 它可以在这一轮里用 set_proactive_silence 定自己下一次停顿的秒数，不设就不主动开口。
 +    expectReply();
 +    if (_phase != CallPhase.ended) _set(CallPhase.thinking);
++    _sawCamera = true;
++    _watchCamera();
 +    Uint8List? frame;
 +    final grab = captureFrame;
 +    if (grab != null) {
@@ -131733,6 +131743,39 @@ index d97ef1a0..5466f1ff 100644
 +      '节奏你自己定：想隔一会儿再开口，就用 set_proactive_silence 定个秒数；不想就不用管。）',
 +      image: frame,
 +    );
++  }
++
++  /// 每 800ms 核对一次原生小窗：关掉了就告诉它，换镜头的也告诉它。
++  void _watchCamera() {
++    _camWatch ??= Timer.periodic(const Duration(milliseconds: 800), (_) async {
++      if (_phase == CallPhase.ended) {
++        _camWatch?.cancel();
++        _camWatch = null;
++        return;
++      }
++      final running = await CameraSelf().running();
++      if (_phase == CallPhase.ended) return;
++      if (_sawCamera && !running) {
++        _sawCamera = false;
++        _lens = '';
++        await cameraClosed();
++        return;
++      }
++      if (!running) return;
++      final lens = await CameraSelf().facing();
++      if (lens.isEmpty) return;
++      if (!_sawCamera) {
++        _sawCamera = true;
++        _lens = lens;
++        return;
++      }
++      if (_lens.isNotEmpty && lens != _lens) {
++        _lens = lens;
++        await cameraFlipped(lens);
++      } else {
++        _lens = lens;
++      }
++    });
 +  }
 +
 +  /// 机主换了镜头：让它知道现在看的是哪一颗。
@@ -131764,6 +131807,11 @@ index d97ef1a0..5466f1ff 100644
 +  /// 主动陪伴来电：AI 说完进入等待后，机主沉默 [proactiveSilence] 就递一句「继续说」，
 +  /// 让 AI 持续主动说话、观察机主回应；机主一开口或通话结束立即停表。
 +  Duration _proactiveSilence = const Duration(seconds: 8);
++  /// 相机小窗是原生窗口：× 关闭、⇄ 换镜头都不经过 Dart。
++  /// 轮询放在控制器里（页面收起后仍然活着），才收得到这些动作。
++  Timer? _camWatch;
++  String _lens = '';
++  bool _sawCamera = false;
 +  bool _proactive = false;
 +  Timer? _silenceTimer;
 +
@@ -131846,7 +131894,7 @@ index d97ef1a0..5466f1ff 100644
        if (_turns.isNotEmpty) _turns.last = CallTurn(_turns.last.you, her: text);
        notifyListeners();
      }
-@@ -496,15 +684,26 @@ class VoiceCallController extends ChangeNotifier {
+@@ -496,15 +725,26 @@ class VoiceCallController extends ChangeNotifier {
      unawaited(thinkingCue?.call());
    }
  
@@ -131873,7 +131921,7 @@ index d97ef1a0..5466f1ff 100644
            if (_phase == CallPhase.thinking || _phase == CallPhase.listening) _set(CallPhase.speaking);
          case SpeechOutLevel(:final value):
            _voiceLevel = value;
-@@ -517,9 +716,22 @@ class VoiceCallController extends ChangeNotifier {
+@@ -517,9 +757,22 @@ class VoiceCallController extends ChangeNotifier {
              _set(CallPhase.listening);
            }
          case SpeechOutFailed(:final error):
@@ -131896,7 +131944,7 @@ index d97ef1a0..5466f1ff 100644
            if (_phase == CallPhase.speaking || _phase == CallPhase.thinking) _set(CallPhase.listening);
        }
      });
-@@ -587,6 +799,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -587,6 +840,7 @@ class VoiceCallController extends ChangeNotifier {
        if (ready != null) {
          _initialSpeaker = null;
          _set(CallPhase.listening);
@@ -131904,7 +131952,7 @@ index d97ef1a0..5466f1ff 100644
          ready.complete();
          return;
        }
-@@ -619,6 +832,18 @@ class VoiceCallController extends ChangeNotifier {
+@@ -619,6 +873,18 @@ class VoiceCallController extends ChangeNotifier {
      _set(CallPhase.listening);
    }
  
@@ -131923,7 +131971,7 @@ index d97ef1a0..5466f1ff 100644
    void hangUp() => _end(CallEnd.hungUp);
  
    /// The app went to the background: Android gives a backgrounded app no
-@@ -628,13 +853,19 @@ class VoiceCallController extends ChangeNotifier {
+@@ -628,13 +894,21 @@ class VoiceCallController extends ChangeNotifier {
    }
  
    void _end(CallEnd why) {
@@ -131937,13 +131985,15 @@ index d97ef1a0..5466f1ff 100644
      _cueTimer?.cancel();
 +    _silenceTimer?.cancel();
 +    _silenceTimer = null;
++    _camWatch?.cancel();
++    _camWatch = null;
      _stopVoice();
 +    unawaited(_keepCallAlive(false));
 +    unawaited(_reportCallLive(false));
      unawaited(audio.stopCall());
      unawaited(_replySub?.cancel());
      unawaited(_audioSub?.cancel());
-@@ -649,6 +880,13 @@ class VoiceCallController extends ChangeNotifier {
+@@ -649,6 +923,13 @@ class VoiceCallController extends ChangeNotifier {
        unawaited(const DiagnosticsChannel().recordVoiceStage('listening'));
      }
      _phase = phase;
@@ -140583,7 +140633,7 @@ index afa11c30..407171ff 100644
  void readAloudReply(BuildContext context, String id, String markdown) {
    final l10n = context.l10n;
 diff --git a/app/lib/ui/speech/voice_call_page.dart b/app/lib/ui/speech/voice_call_page.dart
-index 2f99689f..88eb5898 100644
+index 2f99689f..bff2fff1 100644
 --- a/app/lib/ui/speech/voice_call_page.dart
 +++ b/app/lib/ui/speech/voice_call_page.dart
 @@ -13,10 +13,14 @@ import 'dart:math' as math;
@@ -140893,7 +140943,7 @@ index 2f99689f..88eb5898 100644
    @override
    ConsumerState<VoiceCallPage> createState() => _VoiceCallPageState();
  }
-@@ -101,6 +336,12 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -101,6 +336,10 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
      duration: const Duration(milliseconds: 1100),
    );
    Timer? _leave;
@@ -140901,12 +140951,10 @@ index 2f99689f..88eb5898 100644
 +  bool _cameraOn = false;
 +  /// 小窗是原生窗口：点「×」关掉、点「⇄」换镜头都不经过 Dart，
 +  /// 这里轮询真实状态，才能把这些动作告诉它。
-+  Timer? _camWatch;
-+  String _lastLens = '';
    DateTime? _since;
    CallPhase _shown = CallPhase.starting;
  
-@@ -118,35 +359,71 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -118,35 +357,70 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
    /// and the page comes in without its staggered rise.
    bool _still = false;
  
@@ -140926,7 +140974,6 @@ index 2f99689f..88eb5898 100644
 +    _wake = ref.read(wakeWordProvider.notifier);
 +    unawaited(_wake!.suspend());
 +    const MethodChannel('dsh/app').setMethodCallHandler(_onAppCall);
-+    _camWatch = Timer.periodic(const Duration(milliseconds: 800), (_) => unawaited(_watchCamera()));
 +    // 通话 keeps the microphone in the background: the assistant operating the phone during a
 +    // call (导航, 外卖) must not take it away.
 +    unawaited(const MethodChannel('dsh/call-overlay').invokeMethod<void>('keepAlive', {'active': true}));
@@ -140991,7 +141038,7 @@ index 2f99689f..88eb5898 100644
        ),
        // The saved ones, not the defaults shown while they load (a first call after launch).
        choices: () async {
-@@ -164,15 +441,71 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -164,15 +438,71 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
          // Asked again after the settings: her voice may have begun meanwhile.
          if ((await callSettings.ready()).cue && _call.cueStill) await playThinkingCue(audio);
        },
@@ -141063,7 +141110,7 @@ index 2f99689f..88eb5898 100644
    }
  
    /// Live captions, once the call listens, when the streaming model is on the phone.
-@@ -209,34 +542,139 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -209,34 +539,112 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
  
    int _settling = 0;
  
@@ -141157,33 +141204,6 @@ index 2f99689f..88eb5898 100644
 +    }
 +  }
 +
-+  /// 原生小窗的状态变化（× 关闭 / ⇄ 换镜头）在这里补发提示。
-+  Future<void> _watchCamera() async {
-+    if (!mounted) return;
-+    final running = await _camera.running();
-+    if (!mounted) return;
-+    if (_cameraOn && !running) {
-+      setState(() => _cameraOn = false);
-+      _lastLens = '';
-+      unawaited(_call.cameraClosed());
-+      return;
-+    }
-+    if (!running) return;
-+    final lens = await _camera.facing();
-+    if (!mounted || lens.isEmpty) return;
-+    if (!_cameraOn) {
-+      _cameraOn = true;
-+      _lastLens = lens;
-+      return;
-+    }
-+    if (_lastLens.isNotEmpty && lens != _lastLens) {
-+      _lastLens = lens;
-+      unawaited(_call.cameraFlipped(lens));
-+    } else {
-+      _lastLens = lens;
-+    }
-+  }
-+
 +  Future<void> _toggleCamera() async {
 +    // 以小窗的真实状态为准：用户可能在小窗左上角点了「×」。
 +    final running = await _camera.running();
@@ -141215,7 +141235,7 @@ index 2f99689f..88eb5898 100644
      if (phase != _shown) {
        _arrived(phase);
        _shown = phase;
-@@ -265,6 +703,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -265,6 +673,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
      switch (phase) {
        case CallPhase.listening when _since == null:
          _since = DateTime.now();
@@ -141223,7 +141243,7 @@ index 2f99689f..88eb5898 100644
          HapticFeedback.lightImpact();
          // Anonymous usage statistics: a call got through (the microphone is on).
          ref.read(usageStatsProvider.notifier).count(UsageCount.call);
-@@ -313,22 +752,110 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -313,22 +722,108 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
  
    @override
    void didChangeAppLifecycleState(AppLifecycleState state) {
@@ -141261,8 +141281,6 @@ index 2f99689f..88eb5898 100644
  
    @override
    void dispose() {
-+    _camWatch?.cancel();
-+    _camWatch = null;
 +    const MethodChannel('dsh/app').setMethodCallHandler(null);
      WidgetsBinding.instance.removeObserver(this);
 -    unawaited(_live?.stop());
@@ -141339,7 +141357,7 @@ index 2f99689f..88eb5898 100644
    void _hangUp() {
      HapticFeedback.heavyImpact();
      _call.hangUp();
-@@ -459,6 +986,8 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -459,6 +954,8 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
  
    @override
    Widget build(BuildContext context) {
@@ -141348,7 +141366,7 @@ index 2f99689f..88eb5898 100644
      final l10n = context.l10n;
      final theme = Theme.of(context);
      _still = AppMotion.reduced(context);
-@@ -558,6 +1087,8 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -558,6 +1055,8 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
                            live: !ended && _since != null,
                            blur: keyBlur,
                            onTranscript: _openTranscript,
@@ -141357,7 +141375,7 @@ index 2f99689f..88eb5898 100644
                            onBackdrop: ended
                                ? null
                                // Trying voices out plays on her speaker: she stops this reply first.
-@@ -645,6 +1176,17 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -645,6 +1144,17 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
                          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                          crossAxisAlignment: CrossAxisAlignment.end,
                          children: [
@@ -141375,7 +141393,7 @@ index 2f99689f..88eb5898 100644
                            _rise(
                              0.4,
                              CallKey(
-@@ -658,7 +1200,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -658,7 +1168,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
                              distance: 28,
                            ),
                            _rise(
@@ -141384,7 +141402,7 @@ index 2f99689f..88eb5898 100644
                              HangUpKey(
                                key: const ValueKey('call-hang-up'),
                                icon: AppIcons.hangUp,
-@@ -703,6 +1245,8 @@ class _TopBar extends StatelessWidget {
+@@ -703,6 +1213,8 @@ class _TopBar extends StatelessWidget {
      required this.live,
      required this.blur,
      required this.onTranscript,
@@ -141393,7 +141411,7 @@ index 2f99689f..88eb5898 100644
      required this.onBackdrop,
    });
  
-@@ -711,6 +1255,8 @@ class _TopBar extends StatelessWidget {
+@@ -711,6 +1223,8 @@ class _TopBar extends StatelessWidget {
    final bool live;
    final bool blur;
    final VoidCallback onTranscript;
@@ -141402,7 +141420,7 @@ index 2f99689f..88eb5898 100644
    final VoidCallback? onBackdrop;
  
    @override
-@@ -767,6 +1313,14 @@ class _TopBar extends StatelessWidget {
+@@ -767,6 +1281,14 @@ class _TopBar extends StatelessWidget {
              ),
            ),
            const SizedBox(width: 10),
