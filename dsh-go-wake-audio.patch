@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Thu, 03 Dec 2026 05:35:07 +0800
+Date: Thu, 03 Dec 2026 05:37:42 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 525 files changed, 41306 insertions(+), 2830 deletions(-)
+ 525 files changed, 41336 insertions(+), 2830 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -132245,32 +132245,62 @@ index b8918b40..5757683a 100644
      if (_ended) return;
      if (last is SpeechOutFailed) unawaited(const DiagnosticsChannel().recordVoiceStage('failed'));
 diff --git a/app/lib/speech/speech_settings.dart b/app/lib/speech/speech_settings.dart
-index 7dfbb157..24b2596d 100644
+index 7dfbb157..e5266866 100644
 --- a/app/lib/speech/speech_settings.dart
 +++ b/app/lib/speech/speech_settings.dart
-@@ -31,6 +31,30 @@ class SpeechVoiceSettingsController extends VoiceOutputSettingsController {
+@@ -31,6 +31,60 @@ class SpeechVoiceSettingsController extends VoiceOutputSettingsController {
    CompanionVoiceSettings get defaults => const CompanionVoiceSettings(source: CompanionVoiceSource.deepseek);
  }
  
 +/// 自动朗读回复：新回复一到就念（默认关）。和通话朗读无关。
 +const speechAutoReadKey = 'speech_auto_read_replies';
 +
++/// 模型临时覆盖朗读开关："on"/"off"/空=不覆盖。机主一动开关就清空。
++const speechAutoReadOverrideKey = 'speech_auto_read_override';
++
 +class AutoReadRepliesController extends Notifier<bool> {
 +  @override
 +  bool build() {
 +    unawaited(_restore());
++    watchExternalChanges();
 +    return false;
 +  }
 +
++  Timer? _sync;
++
 +  Future<void> _restore() async {
 +    final prefs = await SharedPreferences.getInstance();
-+    state = prefs.getBool(speechAutoReadKey) ?? false;
++    await prefs.reload();
++    state = _effective(prefs);
++  }
++
++  /// 机主设的是默认值；模型可以用覆盖临时改。
++  bool _effective(SharedPreferences prefs) {
++    final override = prefs.getString(speechAutoReadOverrideKey) ?? '';
++    if (override == 'on') return true;
++    if (override == 'off') return false;
++    return prefs.getBool(speechAutoReadKey) ?? false;
++  }
++
++  /// 定时重读偏好（原生 read_aloud 工具写的是文件，缓存里看不到）。
++  void watchExternalChanges() {
++    _sync ??= Timer.periodic(const Duration(seconds: 2), (_) async {
++      final prefs = await SharedPreferences.getInstance();
++      await prefs.reload();
++      final on = _effective(prefs);
++      if (ref.mounted && on != state) state = on;
++    });
++    ref.onDispose(() {
++      _sync?.cancel();
++      _sync = null;
++    });
 +  }
 +
 +  Future<void> set(bool on) async {
 +    state = on;
 +    final prefs = await SharedPreferences.getInstance();
 +    await prefs.setBool(speechAutoReadKey, on);
++    await prefs.remove(speechAutoReadOverrideKey);
 +  }
 +}
 +
@@ -132279,7 +132309,7 @@ index 7dfbb157..24b2596d 100644
  final speechVoiceSettingsProvider = NotifierProvider<SpeechVoiceSettingsController, CompanionVoiceSettings?>(
    SpeechVoiceSettingsController.new,
  );
-@@ -143,6 +167,7 @@ class CallSettings {
+@@ -143,6 +197,7 @@ class CallSettings {
      this.cue = true,
      this.visual = CallVisual.glass,
      this.pause = CallPause.normal,
@@ -132287,7 +132317,7 @@ index 7dfbb157..24b2596d 100644
    });
  
    /// Speaking over her stops her (else what is said while she talks is ignored).
-@@ -167,6 +192,10 @@ class CallSettings {
+@@ -167,6 +222,10 @@ class CallSettings {
    /// How long a pause ends what the person says.
    final CallPause pause;
  
@@ -132298,7 +132328,7 @@ index 7dfbb157..24b2596d 100644
    CallSettings copyWith({
      bool? bargeIn,
      bool? spoken,
-@@ -176,6 +205,7 @@ class CallSettings {
+@@ -176,6 +235,7 @@ class CallSettings {
      bool? cue,
      CallVisual? visual,
      CallPause? pause,
@@ -132306,7 +132336,7 @@ index 7dfbb157..24b2596d 100644
    }) => CallSettings(
      bargeIn: bargeIn ?? this.bargeIn,
      spoken: spoken ?? this.spoken,
-@@ -185,6 +215,7 @@ class CallSettings {
+@@ -185,6 +245,7 @@ class CallSettings {
      cue: cue ?? this.cue,
      visual: visual ?? this.visual,
      pause: pause ?? this.pause,
@@ -132314,7 +132344,7 @@ index 7dfbb157..24b2596d 100644
    );
  }
  
-@@ -213,6 +244,7 @@ class CallSettingsController extends Notifier<CallSettings> {
+@@ -213,6 +274,7 @@ class CallSettingsController extends Notifier<CallSettings> {
          cue: json['cue'] != false,
          visual: CallVisual.values.asNameMap()[json['visual']] ?? CallVisual.glass,
          pause: CallPause.values.asNameMap()[json['pause']] ?? CallPause.normal,
@@ -132322,7 +132352,7 @@ index 7dfbb157..24b2596d 100644
        );
      } on Object {
        // Defaults for this run.
-@@ -253,6 +285,7 @@ class CallSettingsController extends Notifier<CallSettings> {
+@@ -253,6 +315,7 @@ class CallSettingsController extends Notifier<CallSettings> {
          'cue': next.cue,
          'visual': next.visual.name,
          'pause': next.pause.name,
