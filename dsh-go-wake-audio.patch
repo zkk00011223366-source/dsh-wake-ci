@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Thu, 03 Dec 2026 03:12:42 +0800
+Date: Thu, 03 Dec 2026 03:23:39 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 525 files changed, 41255 insertions(+), 2829 deletions(-)
+ 525 files changed, 41292 insertions(+), 2830 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -131597,7 +131597,7 @@ index a361bf55..a7f48c05 100644
    await audio.end(id);
  }
 diff --git a/app/lib/speech/call/voice_call.dart b/app/lib/speech/call/voice_call.dart
-index d97ef1a0..445144ae 100644
+index d97ef1a0..112f1ce7 100644
 --- a/app/lib/speech/call/voice_call.dart
 +++ b/app/lib/speech/call/voice_call.dart
 @@ -18,9 +18,15 @@
@@ -131777,7 +131777,7 @@ index d97ef1a0..445144ae 100644
      if (_phase == CallPhase.ended) return;
      if (!sent) {
        _replyDone = true;
-@@ -432,15 +501,179 @@ class VoiceCallController extends ChangeNotifier {
+@@ -432,21 +501,196 @@ class VoiceCallController extends ChangeNotifier {
      }
    }
  
@@ -131883,6 +131883,8 @@ index d97ef1a0..445144ae 100644
 +  bool _sawCamera = false;
 +  bool _proactive = false;
 +  Timer? _silenceTimer;
++  /// 通话字幕跟着朗读进度长：念到哪、显示到哪。
++  Timer? _followTick;
 +
 +
 +  /// 机主在设置里调的间隔（3~60 秒，默认 8）；超出范围夹回安全值。
@@ -131959,11 +131961,27 @@ index d97ef1a0..445144ae 100644
 +        _set(CallPhase.thinking);
 +      }
        _reply = text;
+-      if (_turns.isNotEmpty) _turns.last = CallTurn(_turns.last.you, her: text);
 +      _spoken = text.length;
-       if (_turns.isNotEmpty) _turns.last = CallTurn(_turns.last.you, her: text);
++      // 念到哪显示到哪；还没开始念时先不铺满整段。
++      if (_turns.isNotEmpty) {
++        final out = _out;
++        final said = out?.heard ?? '';
++        _turns.last = CallTurn(_turns.last.you, her: said);
++      }
        notifyListeners();
      }
-@@ -496,15 +729,26 @@ class VoiceCallController extends ChangeNotifier {
+     if (reply.done) {
+       _replyDone = true;
++      _stopFollow();
+       final out = _out;
++      if (_turns.isNotEmpty && out != null) {
++        _turns.last = CallTurn(_turns.last.you, her: out.heard);
++      }
+       if (out == null) {
+         // Nothing to say (the turn only ran tools, or was stopped).
+         if (_phase == CallPhase.thinking) _set(CallPhase.listening);
+@@ -496,15 +740,26 @@ class VoiceCallController extends ChangeNotifier {
      unawaited(thinkingCue?.call());
    }
  
@@ -131990,7 +132008,7 @@ index d97ef1a0..445144ae 100644
            if (_phase == CallPhase.thinking || _phase == CallPhase.listening) _set(CallPhase.speaking);
          case SpeechOutLevel(:final value):
            _voiceLevel = value;
-@@ -517,9 +761,22 @@ class VoiceCallController extends ChangeNotifier {
+@@ -517,9 +772,22 @@ class VoiceCallController extends ChangeNotifier {
              _set(CallPhase.listening);
            }
          case SpeechOutFailed(:final error):
@@ -132013,7 +132031,7 @@ index d97ef1a0..445144ae 100644
            if (_phase == CallPhase.speaking || _phase == CallPhase.thinking) _set(CallPhase.listening);
        }
      });
-@@ -587,6 +844,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -587,6 +855,7 @@ class VoiceCallController extends ChangeNotifier {
        if (ready != null) {
          _initialSpeaker = null;
          _set(CallPhase.listening);
@@ -132021,7 +132039,7 @@ index d97ef1a0..445144ae 100644
          ready.complete();
          return;
        }
-@@ -619,6 +877,18 @@ class VoiceCallController extends ChangeNotifier {
+@@ -619,6 +888,18 @@ class VoiceCallController extends ChangeNotifier {
      _set(CallPhase.listening);
    }
  
@@ -132040,7 +132058,7 @@ index d97ef1a0..445144ae 100644
    void hangUp() => _end(CallEnd.hungUp);
  
    /// The app went to the background: Android gives a backgrounded app no
-@@ -628,13 +898,24 @@ class VoiceCallController extends ChangeNotifier {
+@@ -628,13 +909,25 @@ class VoiceCallController extends ChangeNotifier {
    }
  
    void _end(CallEnd why) {
@@ -132056,6 +132074,7 @@ index d97ef1a0..445144ae 100644
 +    _silenceTimer = null;
 +    _camWatch?.cancel();
 +    _camWatch = null;
++    _stopFollow();
 +    // 通话结束就把摄像头小窗一起收掉：它是独立悬浮窗，不跟着通话消失，
 +    // 不然挂了电话摄像头还亮着，模型会以为没挂掉、反复挂/开。
 +    unawaited(CameraSelf().hide());
@@ -132065,10 +132084,39 @@ index d97ef1a0..445144ae 100644
      unawaited(audio.stopCall());
      unawaited(_replySub?.cancel());
      unawaited(_audioSub?.cancel());
-@@ -649,6 +930,13 @@ class VoiceCallController extends ChangeNotifier {
+@@ -644,11 +937,42 @@ class VoiceCallController extends ChangeNotifier {
+     ready?.complete();
+   }
+ 
++  void _startFollow() {
++    _followTick?.cancel();
++    _followTick = Timer.periodic(const Duration(milliseconds: 200), (_) {
++      final out = _out;
++      if (out == null || _turns.isEmpty) return;
++      final said = out.heard;
++      if (said.isEmpty) return;
++      final last = _turns.last;
++      if (last.her == said) return;
++      _turns.last = CallTurn(last.you, her: said);
++      if (!_disposed) notifyListeners();
++    });
++  }
++
++  void _stopFollow() {
++    _followTick?.cancel();
++    _followTick = null;
++  }
++
+   void _set(CallPhase phase) {
+     if (_phase != phase && phase == CallPhase.listening) {
        unawaited(const DiagnosticsChannel().recordVoiceStage('listening'));
      }
      _phase = phase;
++    if (phase == CallPhase.speaking) {
++      _startFollow();
++    } else {
++      _stopFollow();
++    }
 +    if (phase == CallPhase.listening) {
 +      _armSilence();
 +      unawaited(_armPacedSilence());
