@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Wed, 02 Dec 2026 13:26:55 +0800
+Date: Wed, 02 Dec 2026 13:30:35 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 522 files changed, 39896 insertions(+), 2823 deletions(-)
+ 522 files changed, 39968 insertions(+), 2823 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -1374,16 +1374,18 @@ index 00000000..8cd274ec
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/camera/CameraSelf.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/camera/CameraSelf.kt
 new file mode 100644
-index 00000000..6a09d084
+index 00000000..b1f38ff3
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/camera/CameraSelf.kt
-@@ -0,0 +1,338 @@
+@@ -0,0 +1,406 @@
 +package io.github.ccch1mneyyy.dsh_app.camera
 +
 +import android.annotation.SuppressLint
 +import android.content.Context
 +import android.content.pm.PackageManager
 +import android.graphics.Color
++import android.graphics.Outline
++import android.graphics.SurfaceTexture
 +import android.graphics.drawable.GradientDrawable
 +import android.hardware.camera2.CameraCaptureSession
 +import android.hardware.camera2.CameraCharacteristics
@@ -1398,9 +1400,9 @@ index 00000000..6a09d084
 +import android.view.Gravity
 +import android.view.MotionEvent
 +import android.view.Surface
-+import android.view.SurfaceHolder
-+import android.view.SurfaceView
++import android.view.TextureView
 +import android.view.View
++import android.view.ViewOutlineProvider
 +import android.view.WindowManager
 +import android.widget.FrameLayout
 +import android.widget.TextView
@@ -1412,9 +1414,9 @@ index 00000000..6a09d084
 +/**
 + * 通话里的自拍小窗：本地实时预览 + 可取一帧给模型。
 + *
-+ * 一个原生悬浮窗（和通话条同一套 WindowManager 做法），里面是 SurfaceView 预览；
++ * 预览用 TextureView（SurfaceView 裁不出圆角，屏幕一灭表面重建还会定格）；
 + * 同一个相机会话挂一个 JPEG ImageReader，[grab] 返回最近一帧，不重新开关相机。
-+ * 可拖动，松手贴边；位置记在 SharedPreferences 里。
++ * 可拖动；拖到边上再往外滑一下收成黄色细条，点细条展开。
 + */
 +object CameraSelf {
 +    private const val PREFS = "camera-self"
@@ -1424,7 +1426,6 @@ index 00000000..6a09d084
 +    private var window: Window? = null
 +    private var front = true
 +
-+    /** 最近一帧（JPEG），[lastAt] 用来判断是不是新的。 */
 +    @Volatile private var lastJpeg: ByteArray? = null
 +    @Volatile private var lastAt = 0L
 +
@@ -1432,7 +1433,6 @@ index 00000000..6a09d084
 +
 +    fun isFront(): Boolean = front
 +
-+    /** 打开小窗并开始预览；没有相机权限或相机被占用返回 false。 */
 +    fun show(context: Context, useFront: Boolean? = null): Boolean {
 +        val want = useFront ?: context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 +            .getBoolean("front", true)
@@ -1469,11 +1469,6 @@ index 00000000..6a09d084
 +        return true
 +    }
 +
-+    private fun rememberFront(context: Context) {
-+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean("front", front).apply()
-+    }
-+
-+    /** 最近一帧，超过 [maxAgeMs] 就当作没有。 */
 +    fun grab(maxAgeMs: Long = 4000): ByteArray? {
 +        val bytes = lastJpeg ?: return null
 +        if (System.currentTimeMillis() - lastAt > maxAgeMs) return null
@@ -1488,39 +1483,58 @@ index 00000000..6a09d084
 +
 +        private var root: FrameLayout? = null
 +        private var lp: WindowManager.LayoutParams? = null
-+        private var preview: SurfaceView? = null
++        private var preview: TextureView? = null
++        private var flipButton: TextView? = null
 +
 +        private var thread: HandlerThread? = null
 +        private var handler: Handler? = null
 +        private var device: CameraDevice? = null
 +        private var session: CameraCaptureSession? = null
 +        private var reader: ImageReader? = null
++        private var previewSurface: Surface? = null
 +        private val closing = AtomicBoolean(false)
++
++        private var collapsed = false
++        private var fullW = 0
++        private var fullH = 0
++        private var barW = 0
++        private var barH = 0
 +
 +        fun open(front: Boolean): Boolean {
 +            val dm = context.resources.displayMetrics
-+            val w = (dm.widthPixels * 0.30f).roundToInt()
-+            val h = (w * 4f / 3f).roundToInt()
++            fullW = (dm.widthPixels * 0.30f).roundToInt()
++            fullH = (fullW * 4f / 3f).roundToInt()
++            barW = (7 * px).roundToInt()
++            barH = (72 * px).roundToInt()
++            val margin = (12 * px).roundToInt()
 +            val params = WindowManager.LayoutParams(
-+                w, h,
++                fullW, fullH,
 +                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
 +                else @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE,
-+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
++                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
 +                android.graphics.PixelFormat.TRANSLUCENT,
 +            ).apply {
 +                gravity = Gravity.TOP or Gravity.START
-+                val margin = (12 * px).roundToInt()
-+                x = prefs.getInt(KEY_X, dm.widthPixels - w - margin)
-+                // 默认停在右侧、垂直居中（用户要「左右两侧中间位置」）。
-+                y = prefs.getInt(KEY_Y, ((dm.heightPixels - h) / 2).coerceAtLeast(0))
-+                x = x.coerceIn(0, (dm.widthPixels - w).coerceAtLeast(0))
-+                y = y.coerceIn(0, (dm.heightPixels - h).coerceAtLeast(0))
++                x = prefs.getInt(KEY_X, dm.widthPixels - fullW - margin)
++                y = prefs.getInt(KEY_Y, ((dm.heightPixels - fullH) / 2).coerceAtLeast(0))
++                x = x.coerceIn(0, (dm.widthPixels - fullW).coerceAtLeast(0))
++                y = y.coerceIn(0, (dm.heightPixels - fullH).coerceAtLeast(0))
 +            }
-+            val view = FrameLayout(context)
-+            val sv = SurfaceView(context)
-+            view.addView(sv, FrameLayout.LayoutParams(-1, -1))
-+            // 圆角靠一个覆盖层画边，SurfaceView 本身不能直接切圆角。
++
++            val container = FrameLayout(context)
++            // 圆角真的裁掉：TextureView 能被父容器的 outline 裁剪，SurfaceView 不行。
++            container.outlineProvider = object : ViewOutlineProvider() {
++                override fun getOutline(v: View, outline: Outline) {
++                    val w = if (v.width > 0) v.width else fullW
++                    val h = if (v.height > 0) v.height else fullH
++                    outline.setRoundRect(0, 0, w, h, minOf(w, h) * 0.14f)
++                }
++            }
++            container.clipToOutline = true
++
++            val tv = TextureView(context)
++            container.addView(tv, FrameLayout.LayoutParams(-1, -1))
++
 +            val flip = TextView(context).apply {
 +                text = "⇄"
 +                textSize = 16f
@@ -1530,26 +1544,35 @@ index 00000000..6a09d084
 +                    setColor(0x66000000)
 +                    cornerRadius = 18 * px
 +                }
-+                setOnClickListener { flip() }
++                setOnClickListener { this@Window.flip() }
 +            }
-+            view.addView(flip, FrameLayout.LayoutParams((36 * px).roundToInt(), (36 * px).roundToInt(), Gravity.TOP or Gravity.END).apply {
++            container.addView(flip, FrameLayout.LayoutParams((36 * px).roundToInt(), (36 * px).roundToInt(), Gravity.TOP or Gravity.END).apply {
 +                topMargin = (8 * px).roundToInt()
 +                rightMargin = (8 * px).roundToInt()
 +            })
 +
-+            val frame = View(context)
-+            frame.background = GradientDrawable().apply {
-+                setColor(Color.TRANSPARENT)
-+                setStroke((2 * px).roundToInt(), 0x55FFFFFF)
-+                cornerRadius = 20 * px
-+            }
-+            view.addView(frame, FrameLayout.LayoutParams(-1, -1))
-+
-+            root = view; lp = params; preview = sv
++            root = container; lp = params; preview = tv; flipButton = flip
 +            return try {
-+                manager.addView(view, params)
-+                attachDrag(view, params, w, h)
-+                startCamera(front)
++                manager.addView(container, params)
++                attachDrag(container, params)
++                tv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
++                    override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
++                        st.setDefaultBufferSize(fullW, fullH)
++                        startCamera(front, Surface(st))
++                    }
++                    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {}
++                    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
++                        // 屏幕灭/表面重建：旧会话指着死表面，必须关掉，否则再亮起来画面定格。
++                        stopCamera()
++                        return true
++                    }
++                    override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
++                }
++                if (tv.isAvailable) {
++                    val st = tv.surfaceTexture
++                    st?.setDefaultBufferSize(fullW, fullH)
++                    startCamera(front, st?.let { Surface(it) })
++                }
 +                true
 +            } catch (e: Exception) {
 +                WakeTrace.log("camera-self: add failed ${e.javaClass.simpleName}")
@@ -1560,7 +1583,12 @@ index 00000000..6a09d084
 +
 +        fun reopen(front: Boolean) {
 +            stopCamera()
-+            startCamera(front)
++            val tv = preview
++            if (tv?.isAvailable == true) {
++                val st = tv.surfaceTexture ?: return
++                st.setDefaultBufferSize(fullW, fullH)
++                startCamera(front, Surface(st))
++            }
 +            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean("front", front).apply()
 +        }
 +
@@ -1570,19 +1598,49 @@ index 00000000..6a09d084
 +            root?.let { runCatching { manager.removeView(it) } }
 +            root = null
 +            preview = null
++            flipButton = null
 +            lp = null
 +        }
 +
-+        @SuppressLint("ClickableViewAccessibility")
-+        private fun attachDrag(view: View, params: WindowManager.LayoutParams, w: Int, h: Int) {
++        private fun flip() {
++            CameraSelf.flip()
++        }
++
++        // ── 拖动 / 收纳 ─────────────────────────────────────────────────────
++
++        private fun shape(expanded: Boolean, atX: Int, atY: Int) {
++            val view = root ?: return
++            val p = lp ?: return
++            collapsed = !expanded
++            p.width = if (expanded) fullW else barW
++            p.height = if (expanded) fullH else barH
++            p.x = atX
++            p.y = atY
++            view.layoutParams = p
++            runCatching { manager.updateViewLayout(view, p) }
++            flipButton?.visibility = if (expanded) View.VISIBLE else View.GONE
++            preview?.visibility = if (expanded) View.VISIBLE else View.GONE
++            view.background = if (expanded) null else GradientDrawable().apply {
++                setColor(0xFFF5C542.toInt())
++                cornerRadius = barW / 2f
++            }
++        }
++
++        private fun attachDrag(view: View, params: WindowManager.LayoutParams) {
 +            var downX = 0f
 +            var downY = 0f
 +            var fromX = 0
 +            var fromY = 0
 +            var dragging = false
 +            view.setOnTouchListener { _, e ->
++                val dm = context.resources.displayMetrics
 +                when (e.actionMasked) {
 +                    MotionEvent.ACTION_DOWN -> {
++                        if (collapsed) {
++                            // 点细条展开。
++                            expand()
++                            return@setOnTouchListener true
++                        }
 +                        downX = e.rawX; downY = e.rawY
 +                        fromX = params.x; fromY = params.y
 +                        dragging = false
@@ -1592,16 +1650,22 @@ index 00000000..6a09d084
 +                        val dy = e.rawY - downY
 +                        if (!dragging && (abs(dx) > 8 * px || abs(dy) > 8 * px)) dragging = true
 +                        if (dragging) {
-+                            val dm = context.resources.displayMetrics
-+                            params.x = (fromX + dx).roundToInt().coerceIn(0, (dm.widthPixels - w).coerceAtLeast(0))
-+                            params.y = (fromY + dy).roundToInt().coerceIn(0, (dm.heightPixels - h).coerceAtLeast(0))
++                            params.x = (fromX + dx).roundToInt().coerceIn(0, (dm.widthPixels - params.width).coerceAtLeast(0))
++                            params.y = (fromY + dy).roundToInt().coerceIn(0, (dm.heightPixels - params.height).coerceAtLeast(0))
 +                            runCatching { manager.updateViewLayout(view, params) }
 +                        }
 +                    }
 +                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-+                        // 拖到哪就停在哪：不吸附、不自动回位，只记住位置。
 +                        if (dragging) {
-+                            prefs.edit().putInt(KEY_X, params.x).putInt(KEY_Y, params.y).apply()
++                            // 贴边后再往外滑一段（手指越过屏幕边）就收成细条。
++                            val overflowLeft = -e.rawX
++                            val overflowRight = e.rawX - dm.widthPixels
++                            val overflow = maxOf(overflowLeft, overflowRight)
++                            if (overflow > 24 * px) {
++                                collapse(dm)
++                            } else {
++                                prefs.edit().putInt(KEY_X, params.x).putInt(KEY_Y, params.y).apply()
++                            }
 +                        }
 +                    }
 +                }
@@ -1609,14 +1673,40 @@ index 00000000..6a09d084
 +            }
 +        }
 +
++        private fun collapse(dm: android.util.DisplayMetrics) {
++            val p = lp ?: return
++            val atX = if (p.x + p.width / 2 < dm.widthPixels / 2) 0 else dm.widthPixels - barW
++            val y = (p.y + p.height / 2 - barH / 2).coerceIn(0, (dm.heightPixels - barH).coerceAtLeast(0))
++            shape(expanded = false, atX = atX, atY = y)
++            WakeTrace.log("camera-self: collapsed")
++        }
++
++        private fun expand() {
++            val dm = context.resources.displayMetrics
++            val p = lp ?: return
++            val atX = if (p.x + p.width / 2 < dm.widthPixels / 2) (12 * px).roundToInt() else dm.widthPixels - fullW - (12 * px).roundToInt()
++            val y = (p.y + p.height / 2 - fullH / 2).coerceIn(0, (dm.heightPixels - fullH).coerceAtLeast(0))
++            shape(expanded = true, atX = atX, atY = y)
++            val tv = preview
++            if (tv != null && !tv.isAvailable) {
++                // 表面在收纳期间被销毁过：等它回来再开会话（listener 会处理），这里只兜底。
++                WakeTrace.log("camera-self: expand before surface ready")
++            }
++        }
++
 +        // ── 相机 ────────────────────────────────────────────────────────────
 +
-+        private fun startCamera(useFront: Boolean) {
++        private fun startCamera(useFront: Boolean, surface: Surface?) {
++            val previewTarget = surface
++            if (previewTarget == null) return
 +            closing.set(false)
-+            val t = HandlerThread("camera-self").apply { start() }
-+            thread = t
-+            val h = Handler(t.looper)
-+            handler = h
++            previewSurface = previewTarget
++            if (thread == null) {
++                val t = HandlerThread("camera-self").apply { start() }
++                thread = t
++                handler = Handler(t.looper)
++            }
++            val h = handler ?: return
 +            val cm = context.getSystemService(CameraManager::class.java) ?: return
 +            val want = if (useFront) CameraCharacteristics.LENS_FACING_FRONT else CameraCharacteristics.LENS_FACING_BACK
 +            val id = runCatching {
@@ -1625,79 +1715,52 @@ index 00000000..6a09d084
 +                }
 +            }.getOrNull() ?: return
 +
-+            val holder: SurfaceHolder = preview?.holder ?: return
-+            val size = sizeOf(cm, id, holder) ?: return
-+            holder.setFixedSize(size.width, size.height)
-+
-+            val r = ImageReader.newInstance(size.width, size.height, android.graphics.ImageFormat.JPEG, 2)
-+            r.setOnImageAvailableListener({ rd ->
++            if (device == null) {
++                val opened = java.util.concurrent.CountDownLatch(1)
 +                runCatching {
-+                    val img = rd.acquireLatestImage() ?: return@runCatching
-+                    try {
-+                        val buf = img.planes[0].buffer
-+                        lastJpeg = ByteArray(buf.remaining()).also { buf.get(it) }
-+                        lastAt = System.currentTimeMillis()
-+                    } finally {
-+                        img.close()
-+                    }
++                    cm.openCamera(id, object : CameraDevice.StateCallback() {
++                        override fun onOpened(dev: CameraDevice) { device = dev; opened.countDown() }
++                        override fun onDisconnected(dev: CameraDevice) { runCatching { dev.close() }; device = null; opened.countDown() }
++                        override fun onError(dev: CameraDevice, error: Int) { runCatching { dev.close() }; device = null; opened.countDown() }
++                    }, h)
 +                }
-+            }, h)
-+            reader = r
-+
-+            val opened = java.util.concurrent.CountDownLatch(1)
-+            runCatching {
-+                cm.openCamera(id, object : CameraDevice.StateCallback() {
-+                    override fun onOpened(dev: CameraDevice) {
-+                        device = dev
-+                        opened.countDown()
-+                    }
-+                    override fun onDisconnected(dev: CameraDevice) {
-+                        runCatching { dev.close() }
-+                        opened.countDown()
-+                    }
-+                    override fun onError(dev: CameraDevice, error: Int) {
-+                        runCatching { dev.close() }
-+                        opened.countDown()
-+                    }
-+                }, h)
-+            }
-+            if (!opened.await(3, java.util.concurrent.TimeUnit.SECONDS)) {
-+                WakeTrace.log("camera-self: open timeout")
-+                stopCamera()
-+                return
++                if (!opened.await(3, java.util.concurrent.TimeUnit.SECONDS)) {
++                    WakeTrace.log("camera-self: open timeout")
++                    return
++                }
 +            }
 +            val dev = device ?: return
 +
-+            holder.addCallback(object : SurfaceHolder.Callback {
-+                override fun surfaceCreated(holder: SurfaceHolder) {
-+                    startSession(dev, holder.surface, r.surface, h)
++            val size = sizeOf(cm, id) ?: Size(1280, 720)
++            if (reader == null) {
++                reader = ImageReader.newInstance(size.width, size.height, android.graphics.ImageFormat.JPEG, 2).also { r ->
++                    r.setOnImageAvailableListener({ rd ->
++                        runCatching {
++                            val img = rd.acquireLatestImage() ?: return@runCatching
++                            try {
++                                val buf = img.planes[0].buffer
++                                lastJpeg = ByteArray(buf.remaining()).also { buf.get(it) }
++                                lastAt = System.currentTimeMillis()
++                            } finally {
++                                img.close()
++                            }
++                        }
++                    }, h)
 +                }
-+                override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
-+                override fun surfaceDestroyed(holder: SurfaceHolder) {}
-+            })
-+            if (holder.surface?.isValid == true) startSession(dev, holder.surface, r.surface, h)
-+        }
-+
-+        private fun sizeOf(cm: CameraManager, id: String, holder: SurfaceHolder): Size? {
-+            val map = runCatching { cm.getCameraCharacteristics(id).get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) }.getOrNull() ?: return null
-+            val sizes = map.getOutputSizes(android.graphics.ImageFormat.JPEG) ?: return null
-+            // 接近小窗比例的尺寸，别太大。
-+            return sizes.filter { it.width <= 1280 }.minByOrNull { abs(it.width * 4 - it.height * 3) } ?: sizes.minByOrNull { it.width }
-+        }
-+
-+        private fun startSession(dev: CameraDevice, previewSurface: Surface, stillSurface: Surface, h: Handler) {
-+            if (closing.get() || session != null) return
++            }
++            val still = reader?.surface ?: return
++            if (session != null) return
 +            runCatching {
 +                @Suppress("DEPRECATION")
-+                dev.createCaptureSession(listOf(previewSurface, stillSurface), object : CameraCaptureSession.StateCallback() {
++                dev.createCaptureSession(listOf(previewTarget, still), object : CameraCaptureSession.StateCallback() {
 +                    override fun onConfigured(s: CameraCaptureSession) {
 +                        session = s
 +                        val req = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-+                            addTarget(previewSurface)
-+                            addTarget(stillSurface)
++                            addTarget(previewTarget)
++                            addTarget(still)
 +                        }.build()
 +                        runCatching { s.setRepeatingRequest(req, null, h) }
-+                        WakeTrace.log("camera-self: preview $front")
++                        WakeTrace.log("camera-self: preview ${if (useFront) "front" else "back"}")
 +                    }
 +                    override fun onConfigureFailed(s: CameraCaptureSession) {
 +                        WakeTrace.log("camera-self: session failed")
@@ -1706,13 +1769,18 @@ index 00000000..6a09d084
 +            }
 +        }
 +
++        private fun sizeOf(cm: CameraManager, id: String): Size? {
++            val map = runCatching { cm.getCameraCharacteristics(id).get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) }.getOrNull() ?: return null
++            val sizes = map.getOutputSizes(android.graphics.ImageFormat.JPEG) ?: return null
++            return sizes.filter { it.width <= 1280 }.minByOrNull { abs(it.width * 4 - it.height * 3) } ?: sizes.minByOrNull { it.width }
++        }
++
 +        private fun stopCamera() {
 +            closing.set(true)
 +            runCatching { session?.close() }; session = null
 +            runCatching { device?.close() }; device = null
 +            runCatching { reader?.close() }; reader = null
-+            thread?.quitSafely(); thread = null
-+            handler = null
++            runCatching { previewSurface?.release() }; previewSurface = null
 +        }
 +    }
 +}
@@ -130350,14 +130418,16 @@ index 00000000..adcf1544
 +}
 diff --git a/app/lib/speech/call/active_call.dart b/app/lib/speech/call/active_call.dart
 new file mode 100644
-index 00000000..67e204d0
+index 00000000..29bb1ec3
 --- /dev/null
 +++ b/app/lib/speech/call/active_call.dart
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,123 @@
++import 'dart:async';
 +import 'package:flutter/foundation.dart';
 +
 +import '../../app_navigator.dart';
 +import '../../voice/live_words.dart';
++import 'camera_self.dart';
 +import 'voice_call.dart';
 +
 +/// 全局唯一的活跃通话（微信式最小化）。
@@ -130426,6 +130496,8 @@ index 00000000..67e204d0
 +    final c = _call;
 +    if (c == null || c.phase != CallPhase.ended) return;
 +    c.removeListener(_watchEnd);
++    // 收起成球时页面已经销毁：相机小窗必须在通话结束这里也关掉，否则挂断后画面还挂着。
++    unawaited(CameraSelf().hide());
 +    // 页面还活着（viewOpen）就由页面 dispose 控制器；页面已死就这里销毁。
 +    if (!viewOpen) c.dispose();
 +    final onEnded = this.onEnded;
