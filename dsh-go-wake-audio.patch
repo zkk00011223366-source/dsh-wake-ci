@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Thu, 03 Dec 2026 03:34:58 +0800
+Date: Thu, 03 Dec 2026 03:43:23 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 525 files changed, 41305 insertions(+), 2830 deletions(-)
+ 526 files changed, 41365 insertions(+), 2830 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -132240,15 +132240,39 @@ index b8918b40..5757683a 100644
      if (_ended) return;
      if (last is SpeechOutFailed) unawaited(const DiagnosticsChannel().recordVoiceStage('failed'));
 diff --git a/app/lib/speech/speech_settings.dart b/app/lib/speech/speech_settings.dart
-index 7dfbb157..38685c9d 100644
+index 7dfbb157..b79eb429 100644
 --- a/app/lib/speech/speech_settings.dart
 +++ b/app/lib/speech/speech_settings.dart
-@@ -31,6 +31,53 @@ class SpeechVoiceSettingsController extends VoiceOutputSettingsController {
+@@ -31,6 +31,77 @@ class SpeechVoiceSettingsController extends VoiceOutputSettingsController {
    CompanionVoiceSettings get defaults => const CompanionVoiceSettings(source: CompanionVoiceSource.deepseek);
  }
  
 +/// 自动朗读回复：新回复一到就念（默认关）。和通话朗读无关。
 +const speechAutoReadKey = 'speech_auto_read_replies';
++
++/// 流式回复（只说人话）：隐藏过程、每段一句话、结尾再总结。
++const streamReplyKey = 'stream_reply_only';
++
++class StreamReplyController extends Notifier<bool> {
++  @override
++  bool build() {
++    unawaited(_restore());
++    return false;
++  }
++
++  Future<void> _restore() async {
++    final prefs = await SharedPreferences.getInstance();
++    state = prefs.getBool(streamReplyKey) ?? false;
++  }
++
++  Future<void> set(bool on) async {
++    state = on;
++    final prefs = await SharedPreferences.getInstance();
++    await prefs.setBool(streamReplyKey, on);
++  }
++}
++
++final streamReplyProvider = NotifierProvider<StreamReplyController, bool>(StreamReplyController.new);
 +
 +/// 模型临时覆盖朗读开关："on"/"off"/空=不覆盖。机主一动开关就清空。
 +const speechAutoReadOverrideKey = 'speech_auto_read_override';
@@ -132297,7 +132321,7 @@ index 7dfbb157..38685c9d 100644
  final speechVoiceSettingsProvider = NotifierProvider<SpeechVoiceSettingsController, CompanionVoiceSettings?>(
    SpeechVoiceSettingsController.new,
  );
-@@ -143,6 +190,7 @@ class CallSettings {
+@@ -143,6 +214,7 @@ class CallSettings {
      this.cue = true,
      this.visual = CallVisual.glass,
      this.pause = CallPause.normal,
@@ -132305,7 +132329,7 @@ index 7dfbb157..38685c9d 100644
    });
  
    /// Speaking over her stops her (else what is said while she talks is ignored).
-@@ -167,6 +215,10 @@ class CallSettings {
+@@ -167,6 +239,10 @@ class CallSettings {
    /// How long a pause ends what the person says.
    final CallPause pause;
  
@@ -132316,7 +132340,7 @@ index 7dfbb157..38685c9d 100644
    CallSettings copyWith({
      bool? bargeIn,
      bool? spoken,
-@@ -176,6 +228,7 @@ class CallSettings {
+@@ -176,6 +252,7 @@ class CallSettings {
      bool? cue,
      CallVisual? visual,
      CallPause? pause,
@@ -132324,7 +132348,7 @@ index 7dfbb157..38685c9d 100644
    }) => CallSettings(
      bargeIn: bargeIn ?? this.bargeIn,
      spoken: spoken ?? this.spoken,
-@@ -185,6 +238,7 @@ class CallSettings {
+@@ -185,6 +262,7 @@ class CallSettings {
      cue: cue ?? this.cue,
      visual: visual ?? this.visual,
      pause: pause ?? this.pause,
@@ -132332,7 +132356,7 @@ index 7dfbb157..38685c9d 100644
    );
  }
  
-@@ -213,6 +267,7 @@ class CallSettingsController extends Notifier<CallSettings> {
+@@ -213,6 +291,7 @@ class CallSettingsController extends Notifier<CallSettings> {
          cue: json['cue'] != false,
          visual: CallVisual.values.asNameMap()[json['visual']] ?? CallVisual.glass,
          pause: CallPause.values.asNameMap()[json['pause']] ?? CallPause.normal,
@@ -132340,7 +132364,7 @@ index 7dfbb157..38685c9d 100644
        );
      } on Object {
        // Defaults for this run.
-@@ -253,6 +308,7 @@ class CallSettingsController extends Notifier<CallSettings> {
+@@ -253,6 +332,7 @@ class CallSettingsController extends Notifier<CallSettings> {
          'cue': next.cue,
          'visual': next.visual.name,
          'pause': next.pause.name,
@@ -132844,10 +132868,20 @@ index 4365d141..99e3efe1 100644
  
  /// The guide page a question of the person's own (typed into settings
 diff --git a/app/lib/state/chat_state.dart b/app/lib/state/chat_state.dart
-index 2d84ef69..0433e924 100644
+index 2d84ef69..4b830520 100644
 --- a/app/lib/state/chat_state.dart
 +++ b/app/lib/state/chat_state.dart
-@@ -16,8 +16,24 @@ import 'models_state.dart';
+@@ -7,7 +7,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ 
+ import '../diagnostics/app_error_log.dart';
+ import '../l10n/l10n.dart';
++import '../speech/speech_settings.dart';
+ import '../usage/usage_stats.dart';
++import 'app_notes.dart';
+ import 'attachments.dart';
+ import 'chat_error_text.dart';
+ import 'connection_state.dart';
+@@ -16,8 +18,24 @@ import 'models_state.dart';
  import 'notify_state.dart' show appForegroundProvider;
  import 'run_pulse.dart';
  import 'sessions_state.dart';
@@ -132872,7 +132906,7 @@ index 2d84ef69..0433e924 100644
  enum SendMode {
    /// Idle session: starts a turn.
    now,
-@@ -1166,7 +1182,21 @@ class ChatController extends Notifier<ChatState> {
+@@ -1166,7 +1184,21 @@ class ChatController extends Notifier<ChatState> {
    void _publish({bool freshSnapshot = false}) {
      _dirty = false;
      _moving.removeWhere((_, operation) => !_currentOperation(operation));
@@ -132895,12 +132929,19 @@ index 2d84ef69..0433e924 100644
      final running = _transcript.running;
      if (!running) {
        _stopTimeout?.cancel();
-@@ -1323,9 +1353,12 @@ class ChatController extends Notifier<ChatState> {
+@@ -1323,9 +1355,19 @@ class ChatController extends Notifier<ChatState> {
      if (client == null || (trimmed.isEmpty && attachments.isEmpty)) {
        return false;
      }
 -    final body = verbatim ? text : trimmed;
-+    final body = verbatim ? text : WordCodec.encode(trimmed);
++    var body = verbatim ? text : WordCodec.encode(trimmed);
++    // 「流式回复」打开时，附一条隐藏要求：每段一句话、像人一样、结尾再总结。
++    if (!verbatim && ref.read(streamReplyProvider)) {
++      body += '\n' + appNote(
++        '现在按流式汇报：每做完一步只用一句话说，像人一样带自己的语气和情绪，不要列步骤、不要写报告；'
++        '整轮结束时再多说三五句，把结果和结论讲清楚。',
++      );
++    }
      if (!_canControl && (mode == SendMode.interrupt || !await waitForSync())) return false;
      if (!ref.mounted || !identical(client, _client) || !_canControl) return false;
 +    if (!verbatim && mode == SendMode.now) {
@@ -132909,7 +132950,7 @@ index 2d84ef69..0433e924 100644
      final operation = _ChatOperation(ref, client, _syncScope);
      final content = _contentKey(body, attachments);
      final retrying = _unsettled?.content == content;
-@@ -1342,16 +1375,20 @@ class ChatController extends Notifier<ChatState> {
+@@ -1342,16 +1384,20 @@ class ChatController extends Notifier<ChatState> {
  
      final running = state.running;
      final effective = running ? (mode == SendMode.now ? SendMode.steer : mode) : SendMode.now;
@@ -133776,6 +133817,44 @@ index b7377825..4125b0e9 100644
    if (!ref.mounted) {
      image?.dispose();
      return null;
+diff --git a/app/lib/ui/chat/chat_list.dart b/app/lib/ui/chat/chat_list.dart
+index 08a2fd60..4e48b9c0 100644
+--- a/app/lib/ui/chat/chat_list.dart
++++ b/app/lib/ui/chat/chat_list.dart
+@@ -23,6 +23,8 @@ import '../../state/artifacts.dart';
+ import '../../state/attachments.dart' show DraftAttachment;
+ import '../../state/chat_reveal.dart';
+ import '../../state/chat_state.dart';
++import '../../speech/read_aloud.dart';
++import '../../speech/speech_settings.dart';
+ import '../../state/connection_state.dart';
+ import '../../state/hosts_state.dart' show HostKind, activeHostProvider;
+ import '../../state/regenerate.dart';
+@@ -694,6 +696,24 @@ class _ChatListState extends ConsumerState<ChatList> with SingleTickerProviderSt
+     final prepended = previousOldest != null && _oldestRowSeq != null && _oldestRowSeq! < previousOldest;
+     final hadPending = _rows.any((r) => r is PendingRow);
+     _rows = _rowCache.update(s, foldTurns: foldTurns, artifacts: artifacts);
++    // 「流式回复」：过程（思考/工具/命令）不显示，只留她说的话；
++    // 而且下一段要等这一段**读完**才出现（不是写完）。
++    if (ref.read(streamReplyProvider)) {
++      _rows = _rows.where((r) => !_isProcess(r)).toList(growable: false);
++      final reading = ref.watch(readAloudProvider).id;
++      if (reading != null) {
++        int? cutoff;
++        for (final it in s.items) {
++          if (it is AssistantChatItem && it.key == reading) cutoff = it.seq;
++        }
++        if (cutoff != null) {
++          final at = cutoff;
++          _rows = _rows
++              .where((r) => !(r is AssistantRow && (r.item.seq ?? 0) > at))
++              .toList(growable: false);
++        }
++      }
++    }
+     _index = _rowCache.index;
+     // Only a draft streaming on keeps the other rows' widgets: anything else
+     // may change what a row shows beyond its own item (running, pending,
 diff --git a/app/lib/ui/chat/chat_rows.dart b/app/lib/ui/chat/chat_rows.dart
 index 0702d0ae..bde4c2c3 100644
 --- a/app/lib/ui/chat/chat_rows.dart
@@ -139848,7 +139927,7 @@ index 205afab5..d9d8302f 100644
      return anchorSpot(
        spot,
 diff --git a/app/lib/ui/settings/voice_settings_page.dart b/app/lib/ui/settings/voice_settings_page.dart
-index 38418e6a..7bfd76be 100644
+index 38418e6a..0fec3fe3 100644
 --- a/app/lib/ui/settings/voice_settings_page.dart
 +++ b/app/lib/ui/settings/voice_settings_page.dart
 @@ -2,6 +2,7 @@ import 'dart:async';
@@ -139987,7 +140066,21 @@ index 38418e6a..7bfd76be 100644
      return AppPage.list(
        title: l10n.voiceSettingsTitle,
        children: [
-@@ -245,6 +338,14 @@ class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
+@@ -140,6 +233,13 @@ class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
+           title: l10n.speechReadSection,
+           footer: Text(l10n.speechReadFooter),
+           children: [
++            SettingsSwitchTile(
++              key: const ValueKey('speech-stream-only'),
++              title: '流式回复（只说人话）',
++              subtitle: '打开后不显示思考/工具过程；每段最多一句话，上一段念完才出下一段；结尾再详细总结。排错时请关掉。',
++              value: ref.watch(streamReplyProvider),
++              onChanged: (v) => unawaited(ref.read(streamReplyProvider.notifier).set(v)),
++            ),
+             SettingsTile(
+               key: const ValueKey('speech-voice'),
+               icon: AppIcons.readAloud,
+@@ -245,6 +345,14 @@ class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
                value: call.speaker,
                onChanged: (on) => unawaited(calls.edit((saved) => saved.copyWith(speaker: on))),
              ),
@@ -140002,7 +140095,7 @@ index 38418e6a..7bfd76be 100644
              SettingsSwitchTile(
                key: const ValueKey('speech-call-cue'),
                title: l10n.speechCallCue,
-@@ -254,6 +355,119 @@ class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
+@@ -254,6 +362,119 @@ class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
              ),
            ],
          ),
@@ -140122,7 +140215,7 @@ index 38418e6a..7bfd76be 100644
        ],
      );
    }
-@@ -776,3 +990,44 @@ class _Actions extends StatelessWidget {
+@@ -776,3 +997,44 @@ class _Actions extends StatelessWidget {
      },
    );
  }
