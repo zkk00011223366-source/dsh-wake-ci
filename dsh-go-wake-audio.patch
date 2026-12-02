@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Thu, 03 Dec 2026 03:43:23 +0800
+Date: Thu, 03 Dec 2026 03:45:59 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 526 files changed, 41365 insertions(+), 2830 deletions(-)
+ 526 files changed, 41377 insertions(+), 2830 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -132240,10 +132240,10 @@ index b8918b40..5757683a 100644
      if (_ended) return;
      if (last is SpeechOutFailed) unawaited(const DiagnosticsChannel().recordVoiceStage('failed'));
 diff --git a/app/lib/speech/speech_settings.dart b/app/lib/speech/speech_settings.dart
-index 7dfbb157..b79eb429 100644
+index 7dfbb157..256d5715 100644
 --- a/app/lib/speech/speech_settings.dart
 +++ b/app/lib/speech/speech_settings.dart
-@@ -31,6 +31,77 @@ class SpeechVoiceSettingsController extends VoiceOutputSettingsController {
+@@ -31,6 +31,89 @@ class SpeechVoiceSettingsController extends VoiceOutputSettingsController {
    CompanionVoiceSettings get defaults => const CompanionVoiceSettings(source: CompanionVoiceSource.deepseek);
  }
  
@@ -132254,9 +132254,17 @@ index 7dfbb157..b79eb429 100644
 +const streamReplyKey = 'stream_reply_only';
 +
 +class StreamReplyController extends Notifier<bool> {
++  Timer? _sync;
++
 +  @override
 +  bool build() {
 +    unawaited(_restore());
++    _sync = Timer.periodic(const Duration(seconds: 2), (_) async {
++      final prefs = await SharedPreferences.getInstance();
++      final on = prefs.getBool(streamReplyKey) ?? false;
++      if (ref.mounted && on != state) state = on;
++    });
++    ref.onDispose(() { _sync?.cancel(); _sync = null; });
 +    return false;
 +  }
 +
@@ -132265,10 +132273,12 @@ index 7dfbb157..b79eb429 100644
 +    state = prefs.getBool(streamReplyKey) ?? false;
 +  }
 +
++  /// 流式朗读 = 边念边显示。打开它必须同时打开朗读（否则没有“读完”的节拍）。
 +  Future<void> set(bool on) async {
 +    state = on;
 +    final prefs = await SharedPreferences.getInstance();
 +    await prefs.setBool(streamReplyKey, on);
++    if (on) await prefs.setBool(speechAutoReadKey, true);
 +  }
 +}
 +
@@ -132308,11 +132318,13 @@ index 7dfbb157..b79eb429 100644
 +  }
 +
 +  /// 机主自己点开关：写默认值，并清掉模型的临时覆盖。
++  /// 关掉朗读时「流式朗读」也一起关：没有朗读就没有节拍。
 +  Future<void> set(bool on) async {
 +    state = on;
 +    final prefs = await SharedPreferences.getInstance();
 +    await prefs.setBool(speechAutoReadKey, on);
 +    await prefs.remove(speechAutoReadOverrideKey);
++    if (!on) await prefs.setBool(streamReplyKey, false);
 +  }
 +}
 +
@@ -132321,7 +132333,7 @@ index 7dfbb157..b79eb429 100644
  final speechVoiceSettingsProvider = NotifierProvider<SpeechVoiceSettingsController, CompanionVoiceSettings?>(
    SpeechVoiceSettingsController.new,
  );
-@@ -143,6 +214,7 @@ class CallSettings {
+@@ -143,6 +226,7 @@ class CallSettings {
      this.cue = true,
      this.visual = CallVisual.glass,
      this.pause = CallPause.normal,
@@ -132329,7 +132341,7 @@ index 7dfbb157..b79eb429 100644
    });
  
    /// Speaking over her stops her (else what is said while she talks is ignored).
-@@ -167,6 +239,10 @@ class CallSettings {
+@@ -167,6 +251,10 @@ class CallSettings {
    /// How long a pause ends what the person says.
    final CallPause pause;
  
@@ -132340,7 +132352,7 @@ index 7dfbb157..b79eb429 100644
    CallSettings copyWith({
      bool? bargeIn,
      bool? spoken,
-@@ -176,6 +252,7 @@ class CallSettings {
+@@ -176,6 +264,7 @@ class CallSettings {
      bool? cue,
      CallVisual? visual,
      CallPause? pause,
@@ -132348,7 +132360,7 @@ index 7dfbb157..b79eb429 100644
    }) => CallSettings(
      bargeIn: bargeIn ?? this.bargeIn,
      spoken: spoken ?? this.spoken,
-@@ -185,6 +262,7 @@ class CallSettings {
+@@ -185,6 +274,7 @@ class CallSettings {
      cue: cue ?? this.cue,
      visual: visual ?? this.visual,
      pause: pause ?? this.pause,
@@ -132356,7 +132368,7 @@ index 7dfbb157..b79eb429 100644
    );
  }
  
-@@ -213,6 +291,7 @@ class CallSettingsController extends Notifier<CallSettings> {
+@@ -213,6 +303,7 @@ class CallSettingsController extends Notifier<CallSettings> {
          cue: json['cue'] != false,
          visual: CallVisual.values.asNameMap()[json['visual']] ?? CallVisual.glass,
          pause: CallPause.values.asNameMap()[json['pause']] ?? CallPause.normal,
@@ -132364,7 +132376,7 @@ index 7dfbb157..b79eb429 100644
        );
      } on Object {
        // Defaults for this run.
-@@ -253,6 +332,7 @@ class CallSettingsController extends Notifier<CallSettings> {
+@@ -253,6 +344,7 @@ class CallSettingsController extends Notifier<CallSettings> {
          'cue': next.cue,
          'visual': next.visual.name,
          'pause': next.pause.name,
@@ -139927,7 +139939,7 @@ index 205afab5..d9d8302f 100644
      return anchorSpot(
        spot,
 diff --git a/app/lib/ui/settings/voice_settings_page.dart b/app/lib/ui/settings/voice_settings_page.dart
-index 38418e6a..0fec3fe3 100644
+index 38418e6a..1fb9b572 100644
 --- a/app/lib/ui/settings/voice_settings_page.dart
 +++ b/app/lib/ui/settings/voice_settings_page.dart
 @@ -2,6 +2,7 @@ import 'dart:async';
@@ -140072,8 +140084,8 @@ index 38418e6a..0fec3fe3 100644
            children: [
 +            SettingsSwitchTile(
 +              key: const ValueKey('speech-stream-only'),
-+              title: '流式回复（只说人话）',
-+              subtitle: '打开后不显示思考/工具过程；每段最多一句话，上一段念完才出下一段；结尾再详细总结。排错时请关掉。',
++              title: '流式朗读',
++              subtitle: '边念边显示：不显示过程，每段最多一句话，上一段念完才出下一段，结尾再详细总结；打开它会自动打开朗读。排错时请关掉。',
 +              value: ref.watch(streamReplyProvider),
 +              onChanged: (v) => unawaited(ref.read(streamReplyProvider.notifier).set(v)),
 +            ),
