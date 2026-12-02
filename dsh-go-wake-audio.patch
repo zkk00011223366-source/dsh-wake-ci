@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Wed, 02 Dec 2026 23:04:55 +0800
+Date: Wed, 02 Dec 2026 23:09:53 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 524 files changed, 40583 insertions(+), 2815 deletions(-)
+ 524 files changed, 40605 insertions(+), 2815 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -1435,10 +1435,10 @@ index 00000000..8cd274ec
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/camera/CameraSelf.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/camera/CameraSelf.kt
 new file mode 100644
-index 00000000..6937bb41
+index 00000000..dc3397bd
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/camera/CameraSelf.kt
-@@ -0,0 +1,577 @@
+@@ -0,0 +1,598 @@
 +package io.github.ccch1mneyyy.dsh_app.camera
 +
 +import android.annotation.SuppressLint
@@ -1742,12 +1742,33 @@ index 00000000..6937bb41
 +            if (!tv.isAvailable) return null
 +            return runCatching {
 +                val bmp = tv.getBitmap(fullW, fullH) ?: return null
++                // 刚打开摄像头的那几帧是黑的：这种帧不发，让调用方再等一轮。
++                if (looksBlank(bmp)) {
++                    bmp.recycle()
++                    WakeTrace.log("camera-self: blank frame, skipped")
++                    return null
++                }
 +                val out = ByteArrayOutputStream()
 +                bmp.compress(Bitmap.CompressFormat.JPEG, 85, out)
 +                bmp.recycle()
 +                out.toByteArray()
 +            }.getOrNull()
 +        }
++
++        /** 整幅几乎没有亮度 = 相机还没出画面（不是机主在暗处）。 */
++        private fun looksBlank(bmp: Bitmap): Boolean = runCatching {
++            val small = Bitmap.createScaledBitmap(bmp, 16, 16, false)
++            var sum = 0L
++            for (y in 0 until 16) {
++                for (x in 0 until 16) {
++                    val p = small.getPixel(x, y)
++                    val lum = (((p shr 16) and 0xFF) * 299 + ((p shr 8) and 0xFF) * 587 + (p and 0xFF) * 114) / 1000
++                    sum += lum
++                }
++            }
++            small.recycle()
++            sum / 256 < 6
++        }.getOrDefault(false)
 +
 +        /** 贴着屏幕边的窗口会被系统返回手势抢走点击：声明排除区，条上的点按才归我们。 */
 +        private fun applyGestureExclusion(view: View) {
@@ -131331,7 +131352,7 @@ index a361bf55..a7f48c05 100644
    await audio.end(id);
  }
 diff --git a/app/lib/speech/call/voice_call.dart b/app/lib/speech/call/voice_call.dart
-index d97ef1a0..39ffb198 100644
+index d97ef1a0..e9af60fd 100644
 --- a/app/lib/speech/call/voice_call.dart
 +++ b/app/lib/speech/call/voice_call.dart
 @@ -18,9 +18,14 @@
@@ -131510,7 +131531,7 @@ index d97ef1a0..39ffb198 100644
      if (_phase == CallPhase.ended) return;
      if (!sent) {
        _replyDone = true;
-@@ -432,15 +500,127 @@ class VoiceCallController extends ChangeNotifier {
+@@ -432,15 +500,128 @@ class VoiceCallController extends ChangeNotifier {
      }
    }
  
@@ -131526,8 +131547,9 @@ index d97ef1a0..39ffb198 100644
 +    Uint8List? frame;
 +    final grab = captureFrame;
 +    if (grab != null) {
-+      // 会话刚建好，头几帧还没出来：最多等约两秒。
-+      for (var i = 0; i < 8 && frame == null; i++) {
++      // 相机刚开时头几帧是黑的，黑帧在取帧那层就被丢掉；这里最多等约 1.25 秒，
++      // 出不来就先不带图（它想看得自己再调 camera_snapshot）。
++      for (var i = 0; i < 5 && frame == null; i++) {
 +        await Future<void>.delayed(const Duration(milliseconds: 250));
 +        frame = await grab();
 +      }
@@ -131644,7 +131666,7 @@ index d97ef1a0..39ffb198 100644
        if (_turns.isNotEmpty) _turns.last = CallTurn(_turns.last.you, her: text);
        notifyListeners();
      }
-@@ -496,15 +676,26 @@ class VoiceCallController extends ChangeNotifier {
+@@ -496,15 +677,26 @@ class VoiceCallController extends ChangeNotifier {
      unawaited(thinkingCue?.call());
    }
  
@@ -131671,7 +131693,7 @@ index d97ef1a0..39ffb198 100644
            if (_phase == CallPhase.thinking || _phase == CallPhase.listening) _set(CallPhase.speaking);
          case SpeechOutLevel(:final value):
            _voiceLevel = value;
-@@ -517,9 +708,22 @@ class VoiceCallController extends ChangeNotifier {
+@@ -517,9 +709,22 @@ class VoiceCallController extends ChangeNotifier {
              _set(CallPhase.listening);
            }
          case SpeechOutFailed(:final error):
@@ -131694,7 +131716,7 @@ index d97ef1a0..39ffb198 100644
            if (_phase == CallPhase.speaking || _phase == CallPhase.thinking) _set(CallPhase.listening);
        }
      });
-@@ -587,6 +791,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -587,6 +792,7 @@ class VoiceCallController extends ChangeNotifier {
        if (ready != null) {
          _initialSpeaker = null;
          _set(CallPhase.listening);
@@ -131702,7 +131724,7 @@ index d97ef1a0..39ffb198 100644
          ready.complete();
          return;
        }
-@@ -619,6 +824,18 @@ class VoiceCallController extends ChangeNotifier {
+@@ -619,6 +825,18 @@ class VoiceCallController extends ChangeNotifier {
      _set(CallPhase.listening);
    }
  
@@ -131721,7 +131743,7 @@ index d97ef1a0..39ffb198 100644
    void hangUp() => _end(CallEnd.hungUp);
  
    /// The app went to the background: Android gives a backgrounded app no
-@@ -628,13 +845,19 @@ class VoiceCallController extends ChangeNotifier {
+@@ -628,13 +846,19 @@ class VoiceCallController extends ChangeNotifier {
    }
  
    void _end(CallEnd why) {
@@ -131741,7 +131763,7 @@ index d97ef1a0..39ffb198 100644
      unawaited(audio.stopCall());
      unawaited(_replySub?.cancel());
      unawaited(_audioSub?.cancel());
-@@ -649,6 +872,13 @@ class VoiceCallController extends ChangeNotifier {
+@@ -649,6 +873,13 @@ class VoiceCallController extends ChangeNotifier {
        unawaited(const DiagnosticsChannel().recordVoiceStage('listening'));
      }
      _phase = phase;
