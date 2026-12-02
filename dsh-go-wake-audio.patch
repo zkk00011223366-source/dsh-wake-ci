@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Wed, 02 Dec 2026 13:30:35 +0800
+Date: Wed, 02 Dec 2026 13:41:36 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 522 files changed, 39968 insertions(+), 2823 deletions(-)
+ 522 files changed, 40122 insertions(+), 2823 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -765,15 +765,17 @@ index 00000000..90a77cf0
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/CallOverlay.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/CallOverlay.kt
 new file mode 100644
-index 00000000..642b7741
+index 00000000..957a087c
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/CallOverlay.kt
-@@ -0,0 +1,386 @@
+@@ -0,0 +1,445 @@
 +package io.github.ccch1mneyyy.dsh_app.call
 +
 +import android.annotation.SuppressLint
++import android.content.ComponentCallbacks
 +import android.content.Context
 +import android.content.Intent
++import android.content.res.Configuration
 +import android.graphics.Canvas
 +import android.graphics.Color
 +import android.graphics.Paint
@@ -828,6 +830,10 @@ index 00000000..642b7741
 +    private var dock = Dock.DEFAULT
 +    private var context: Context? = null
 +    private var collapsed = false
++    /// 旋转监听：贴边位置按新屏幕尺寸重算，否则横屏时细条会停在屏幕中间。
++    private var configCallback: ComponentCallbacks? = null
++    /// 屏幕旋转的另一个信号：应用自己的配置不一定跟着别的应用横屏变。
++    private var displayListener: android.hardware.display.DisplayManager.DisplayListener? = null
 +
 +    val shown: Boolean get() = card != null
 +
@@ -880,6 +886,31 @@ index 00000000..642b7741
 +            card = view
 +            params = lp
 +            collapsed = startCollapsed
++            configCallback?.let { runCatching { app.unregisterComponentCallbacks(it) } }
++            val cb = object : ComponentCallbacks {
++                override fun onConfigurationChanged(newConfig: Configuration) = reflow()
++                override fun onLowMemory() {}
++            }
++            runCatching { app.registerComponentCallbacks(cb) }
++            configCallback = cb
++            displayListener?.let { l ->
++                runCatching {
++                    app.getSystemService(android.hardware.display.DisplayManager::class.java)
++                        ?.unregisterDisplayListener(l)
++                }
++            }
++            val dl = object : android.hardware.display.DisplayManager.DisplayListener {
++                override fun onDisplayAdded(displayId: Int) {}
++                override fun onDisplayRemoved(displayId: Int) {}
++                override fun onDisplayChanged(displayId: Int) {
++                    if (displayId == android.view.Display.DEFAULT_DISPLAY) reflow()
++                }
++            }
++            runCatching {
++                app.getSystemService(android.hardware.display.DisplayManager::class.java)
++                    ?.registerDisplayListener(dl, android.os.Handler(android.os.Looper.getMainLooper()))
++            }
++            displayListener = dl
 +            io.github.ccch1mneyyy.dsh_app.wake.WakeTrace.log("overlay: show ok collapsed=$startCollapsed")
 +            true
 +        } catch (e: Exception) {
@@ -899,6 +930,15 @@ index 00000000..642b7741
 +        card = null
 +        params = null
 +        collapsed = false
++        configCallback?.let { cb -> runCatching { context?.unregisterComponentCallbacks(cb) } }
++        configCallback = null
++        displayListener?.let { l ->
++            runCatching {
++                context?.getSystemService(android.hardware.display.DisplayManager::class.java)
++                    ?.unregisterDisplayListener(l)
++            }
++        }
++        displayListener = null
 +        val manager = wm
 +        wm = null
 +        context = null
@@ -906,6 +946,25 @@ index 00000000..642b7741
 +            manager?.removeView(view)
 +        } catch (_: Exception) {
 +        }
++    }
++
++    /** 屏幕转了个方向：按记录的贴边侧与纵向比例重新定位。 */
++    private fun reflow() {
++        val view = card ?: return
++        val manager = wm ?: return
++        val app = context ?: return
++        val lp = params ?: return
++        val area = safeArea(app, manager)
++        val px = app.resources.displayMetrics.density
++        val w = ((if (collapsed) SLIVER_W else CARD_W) * px).roundToInt()
++        val h = ((if (collapsed) SLIVER_H else CARD_H) * px).roundToInt()
++        val at = EdgeSnap.position(dock, w, h, area, (10 * px).roundToInt())
++        lp.width = w
++        lp.height = h
++        lp.x = at.x
++        lp.y = at.y
++        runCatching { manager.updateViewLayout(view, lp) }
++        io.github.ccch1mneyyy.dsh_app.wake.WakeTrace.log("overlay: reflow ${area.width}x${area.height} at=${at.x},${at.y}")
 +    }
 +
 +    @Suppress("DEPRECATION")
@@ -1374,15 +1433,16 @@ index 00000000..8cd274ec
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/camera/CameraSelf.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/camera/CameraSelf.kt
 new file mode 100644
-index 00000000..b1f38ff3
+index 00000000..af1055d0
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/camera/CameraSelf.kt
-@@ -0,0 +1,406 @@
+@@ -0,0 +1,489 @@
 +package io.github.ccch1mneyyy.dsh_app.camera
 +
 +import android.annotation.SuppressLint
 +import android.content.Context
 +import android.content.pm.PackageManager
++import android.graphics.Bitmap
 +import android.graphics.Color
 +import android.graphics.Outline
 +import android.graphics.SurfaceTexture
@@ -1392,11 +1452,10 @@ index 00000000..b1f38ff3
 +import android.hardware.camera2.CameraDevice
 +import android.hardware.camera2.CameraManager
 +import android.hardware.camera2.CaptureRequest
-+import android.media.ImageReader
 +import android.os.Build
 +import android.os.Handler
 +import android.os.HandlerThread
-+import android.util.Size
++import android.os.Looper
 +import android.view.Gravity
 +import android.view.MotionEvent
 +import android.view.Surface
@@ -1407,6 +1466,7 @@ index 00000000..b1f38ff3
 +import android.widget.FrameLayout
 +import android.widget.TextView
 +import io.github.ccch1mneyyy.dsh_app.wake.WakeTrace
++import java.io.ByteArrayOutputStream
 +import java.util.concurrent.atomic.AtomicBoolean
 +import kotlin.math.abs
 +import kotlin.math.roundToInt
@@ -1414,9 +1474,10 @@ index 00000000..b1f38ff3
 +/**
 + * 通话里的自拍小窗：本地实时预览 + 可取一帧给模型。
 + *
-+ * 预览用 TextureView（SurfaceView 裁不出圆角，屏幕一灭表面重建还会定格）；
-+ * 同一个相机会话挂一个 JPEG ImageReader，[grab] 返回最近一帧，不重新开关相机。
-+ * 可拖动；拖到边上再往外滑一下收成黄色细条，点细条展开。
++ * 只用 TextureView 做预览，不挂 JPEG 取流——连续 JPEG 编码会把采集管线堵死，
++ * 表现就是「说一句话之后画面定格」。取帧改成按需从预览里拷一张位图再压 JPEG。
++ * 拖到屏幕边后继续往外推一截，收成黄色细条；点细条展开。
++ * 圆角用 outline 真裁，不是画一个边框。
 + */
 +object CameraSelf {
 +    private const val PREFS = "camera-self"
@@ -1426,12 +1487,12 @@ index 00000000..b1f38ff3
 +    private var window: Window? = null
 +    private var front = true
 +
-+    @Volatile private var lastJpeg: ByteArray? = null
-+    @Volatile private var lastAt = 0L
-+
 +    fun isRunning(): Boolean = window != null
 +
 +    fun isFront(): Boolean = front
++
++    /** 现在能直接从预览里取帧吗（收成细条时不取）。 */
++    fun canGrab(): Boolean = window?.canGrab() == true
 +
 +    fun show(context: Context, useFront: Boolean? = null): Boolean {
 +        val want = useFront ?: context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -1458,8 +1519,6 @@ index 00000000..b1f38ff3
 +    fun hide() {
 +        window?.close()
 +        window = null
-+        lastJpeg = null
-+        lastAt = 0L
 +    }
 +
 +    fun flip(): Boolean {
@@ -1469,11 +1528,8 @@ index 00000000..b1f38ff3
 +        return true
 +    }
 +
-+    fun grab(maxAgeMs: Long = 4000): ByteArray? {
-+        val bytes = lastJpeg ?: return null
-+        if (System.currentTimeMillis() - lastAt > maxAgeMs) return null
-+        return bytes
-+    }
++    /** 从当前预览拷一帧（JPEG）；小窗没收起、预览在跑才行。 */
++    fun grab(): ByteArray? = window?.snapshot()
 +
 +    @SuppressLint("ClickableViewAccessibility")
 +    private class Window(private val context: Context) {
@@ -1490,22 +1546,27 @@ index 00000000..b1f38ff3
 +        private var handler: Handler? = null
 +        private var device: CameraDevice? = null
 +        private var session: CameraCaptureSession? = null
-+        private var reader: ImageReader? = null
 +        private var previewSurface: Surface? = null
 +        private val closing = AtomicBoolean(false)
 +
 +        private var collapsed = false
++        private var collapsedLeft = false
 +        private var fullW = 0
 +        private var fullH = 0
 +        private var barW = 0
 +        private var barH = 0
++        private var displayListener: android.hardware.display.DisplayManager.DisplayListener? = null
++        private var configCallback: android.content.ComponentCallbacks? = null
++
++        fun canGrab(): Boolean = !collapsed && preview?.isAvailable == true
 +
 +        fun open(front: Boolean): Boolean {
 +            val dm = context.resources.displayMetrics
 +            fullW = (dm.widthPixels * 0.30f).roundToInt()
 +            fullH = (fullW * 4f / 3f).roundToInt()
 +            barW = (7 * px).roundToInt()
-+            barH = (72 * px).roundToInt()
++            // 收起后的黄条和窗口一样高（用户要求：长度等于窗口高度）。
++            barH = fullH
 +            val margin = (12 * px).roundToInt()
 +            val params = WindowManager.LayoutParams(
 +                fullW, fullH,
@@ -1522,15 +1583,18 @@ index 00000000..b1f38ff3
 +            }
 +
 +            val container = FrameLayout(context)
-+            // 圆角真的裁掉：TextureView 能被父容器的 outline 裁剪，SurfaceView 不行。
 +            container.outlineProvider = object : ViewOutlineProvider() {
 +                override fun getOutline(v: View, outline: Outline) {
 +                    val w = if (v.width > 0) v.width else fullW
 +                    val h = if (v.height > 0) v.height else fullH
-+                    outline.setRoundRect(0, 0, w, h, minOf(w, h) * 0.14f)
++                    // 展开是小圆角；收成细条时按半圆，黄色条两端才是圆的。
++                    val r = if (collapsed) minOf(w, h) / 2f else minOf(w, h) * 0.16f
++                    outline.setRoundRect(0, 0, w, h, r)
 +                }
 +            }
++            // 真的把画面裁成圆角：TextureView 能被父容器 outline 裁掉，SurfaceView 不行。
 +            container.clipToOutline = true
++            container.setBackgroundColor(Color.BLACK)
 +
 +            val tv = TextureView(context)
 +            container.addView(tv, FrameLayout.LayoutParams(-1, -1))
@@ -1544,7 +1608,7 @@ index 00000000..b1f38ff3
 +                    setColor(0x66000000)
 +                    cornerRadius = 18 * px
 +                }
-+                setOnClickListener { this@Window.flip() }
++                setOnClickListener { CameraSelf.flip() }
 +            }
 +            container.addView(flip, FrameLayout.LayoutParams((36 * px).roundToInt(), (36 * px).roundToInt(), Gravity.TOP or Gravity.END).apply {
 +                topMargin = (8 * px).roundToInt()
@@ -1562,17 +1626,18 @@ index 00000000..b1f38ff3
 +                    }
 +                    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {}
 +                    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-+                        // 屏幕灭/表面重建：旧会话指着死表面，必须关掉，否则再亮起来画面定格。
++                        // 屏幕灭/窗口重建：旧会话指着死表面，必须关掉，否则再亮起来是定格的最后一帧。
 +                        stopCamera()
 +                        return true
 +                    }
 +                    override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
 +                }
-+                if (tv.isAvailable) {
++                if (tv.isAvailable && session == null) {
 +                    val st = tv.surfaceTexture
 +                    st?.setDefaultBufferSize(fullW, fullH)
 +                    startCamera(front, st?.let { Surface(it) })
 +                }
++                watchRotation()
 +                true
 +            } catch (e: Exception) {
 +                WakeTrace.log("camera-self: add failed ${e.javaClass.simpleName}")
@@ -1585,15 +1650,26 @@ index 00000000..b1f38ff3
 +            stopCamera()
 +            val tv = preview
 +            if (tv?.isAvailable == true) {
-+                val st = tv.surfaceTexture ?: return
-+                st.setDefaultBufferSize(fullW, fullH)
-+                startCamera(front, Surface(st))
++                val st = tv.surfaceTexture
++                if (st != null) {
++                    st.setDefaultBufferSize(fullW, fullH)
++                    startCamera(front, Surface(st))
++                }
 +            }
-+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean("front", front).apply()
++            prefs.edit().putBoolean("front", front).apply()
 +        }
 +
 +        fun close() {
 +            closing.set(true)
++            displayListener?.let { l ->
++                runCatching {
++                    context.getSystemService(android.hardware.display.DisplayManager::class.java)
++                        ?.unregisterDisplayListener(l)
++                }
++            }
++            displayListener = null
++            configCallback?.let { cb -> runCatching { context.unregisterComponentCallbacks(cb) } }
++            configCallback = null
 +            stopCamera()
 +            root?.let { runCatching { manager.removeView(it) } }
 +            root = null
@@ -1602,13 +1678,94 @@ index 00000000..b1f38ff3
 +            lp = null
 +        }
 +
-+        private fun flip() {
-+            CameraSelf.flip()
++        /** 从预览拷一帧压成 JPEG；收起或预览没起来时返回 null。 */
++        fun snapshot(): ByteArray? {
++            if (Looper.myLooper() == Looper.getMainLooper()) return snapshotOnMain()
++            // getBitmap 要在主线程拿；调用方可能在通话的异步线程。
++            val ref = java.util.concurrent.atomic.AtomicReference<ByteArray?>()
++            val latch = java.util.concurrent.CountDownLatch(1)
++            Handler(Looper.getMainLooper()).post {
++                ref.set(snapshotOnMain())
++                latch.countDown()
++            }
++            runCatching { latch.await(2, java.util.concurrent.TimeUnit.SECONDS) }
++            return ref.get()
++        }
++
++        private fun snapshotOnMain(): ByteArray? {
++            val tv = preview ?: return null
++            if (collapsed || !tv.isAvailable) return null
++            return runCatching {
++                val bmp = tv.getBitmap(fullW, fullH) ?: return null
++                val out = ByteArrayOutputStream()
++                bmp.compress(Bitmap.CompressFormat.JPEG, 85, out)
++                bmp.recycle()
++                out.toByteArray()
++            }.getOrNull()
++        }
++
++        /** 旋转后：尺寸按新屏幕重算，收起的黄条永远贴回原来那一侧。 */
++        private fun reflow() {
++            // 用窗口管理器给的当前尺寸：应用自己的资源可能还停在竖屏，不能拿它算。
++            val dm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
++                val b = manager.currentWindowMetrics.bounds
++                android.util.DisplayMetrics().apply {
++                    widthPixels = b.width()
++                    heightPixels = b.height()
++                    density = context.resources.displayMetrics.density
++                }
++            } else context.resources.displayMetrics
++            fullW = (dm.widthPixels * 0.30f).roundToInt()
++            fullH = (fullW * 4f / 3f).roundToInt()
++            barH = fullH
++            val view = root ?: return
++            val p = lp ?: return
++            val w = if (collapsed) barW else fullW
++            val h = if (collapsed) barH else fullH
++            p.width = w
++            p.height = h
++            p.x = if (collapsed) {
++                if (collapsedLeft) 0 else (dm.widthPixels - w).coerceAtLeast(0)
++            } else {
++                p.x.coerceIn(0, (dm.widthPixels - w).coerceAtLeast(0))
++            }
++            p.y = p.y.coerceIn(0, (dm.heightPixels - h).coerceAtLeast(0))
++            runCatching { manager.updateViewLayout(view, p) }
++            WakeTrace.log("camera-self: reflow ${dm.widthPixels}x${dm.heightPixels} collapsed=$collapsed x=${p.x}")
++        }
++
++        private fun watchRotation() {
++            configCallback?.let { runCatching { context.unregisterComponentCallbacks(it) } }
++            val cb = object : android.content.ComponentCallbacks {
++                override fun onConfigurationChanged(newConfig: android.content.res.Configuration) = reflow()
++                override fun onLowMemory() {}
++            }
++            runCatching { context.registerComponentCallbacks(cb) }
++            configCallback = cb
++
++            displayListener?.let { l ->
++                runCatching {
++                    context.getSystemService(android.hardware.display.DisplayManager::class.java)
++                        ?.unregisterDisplayListener(l)
++                }
++            }
++            val dl = object : android.hardware.display.DisplayManager.DisplayListener {
++                override fun onDisplayAdded(displayId: Int) {}
++                override fun onDisplayRemoved(displayId: Int) {}
++                override fun onDisplayChanged(displayId: Int) {
++                    if (displayId == android.view.Display.DEFAULT_DISPLAY) reflow()
++                }
++            }
++            runCatching {
++                context.getSystemService(android.hardware.display.DisplayManager::class.java)
++                    ?.registerDisplayListener(dl, Handler(Looper.getMainLooper()))
++            }
++            displayListener = dl
 +        }
 +
 +        // ── 拖动 / 收纳 ─────────────────────────────────────────────────────
 +
-+        private fun shape(expanded: Boolean, atX: Int, atY: Int) {
++        private fun applyShape(expanded: Boolean, atX: Int, atY: Int) {
 +            val view = root ?: return
 +            val p = lp ?: return
 +            collapsed = !expanded
@@ -1632,37 +1789,43 @@ index 00000000..b1f38ff3
 +            var fromX = 0
 +            var fromY = 0
 +            var dragging = false
++            // 手指顶着边继续推的那一段：决定松手时是留在原地还是收成细条。
++            var pushLeft = 0f
++            var pushRight = 0f
++
 +            view.setOnTouchListener { _, e ->
 +                val dm = context.resources.displayMetrics
++                val maxX = (dm.widthPixels - params.width).coerceAtLeast(0)
++                val maxY = (dm.heightPixels - params.height).coerceAtLeast(0)
 +                when (e.actionMasked) {
 +                    MotionEvent.ACTION_DOWN -> {
 +                        if (collapsed) {
-+                            // 点细条展开。
-+                            expand()
++                            expand(dm)
 +                            return@setOnTouchListener true
 +                        }
 +                        downX = e.rawX; downY = e.rawY
 +                        fromX = params.x; fromY = params.y
-+                        dragging = false
++                        dragging = false; pushLeft = 0f; pushRight = 0f
 +                    }
 +                    MotionEvent.ACTION_MOVE -> {
 +                        val dx = e.rawX - downX
 +                        val dy = e.rawY - downY
 +                        if (!dragging && (abs(dx) > 8 * px || abs(dy) > 8 * px)) dragging = true
 +                        if (dragging) {
-+                            params.x = (fromX + dx).roundToInt().coerceIn(0, (dm.widthPixels - params.width).coerceAtLeast(0))
-+                            params.y = (fromY + dy).roundToInt().coerceIn(0, (dm.heightPixels - params.height).coerceAtLeast(0))
++                            val wantX = fromX + dx
++                            // 已经贴边还继续推：累计越界量，松手时据此收纳。
++                            if (wantX < 0) pushLeft = maxOf(pushLeft, -wantX) else pushLeft = 0f
++                            if (wantX > maxX) pushRight = maxOf(pushRight, wantX - maxX) else pushRight = 0f
++                            params.x = wantX.roundToInt().coerceIn(0, maxX)
++                            params.y = (fromY + dy).roundToInt().coerceIn(0, maxY)
 +                            runCatching { manager.updateViewLayout(view, params) }
 +                        }
 +                    }
 +                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
 +                        if (dragging) {
-+                            // 贴边后再往外滑一段（手指越过屏幕边）就收成细条。
-+                            val overflowLeft = -e.rawX
-+                            val overflowRight = e.rawX - dm.widthPixels
-+                            val overflow = maxOf(overflowLeft, overflowRight)
-+                            if (overflow > 24 * px) {
-+                                collapse(dm)
++                            val push = maxOf(pushLeft, pushRight)
++                            if (push > 24 * px) {
++                                collapse(dm, toLeft = pushLeft > pushRight)
 +                            } else {
 +                                prefs.edit().putInt(KEY_X, params.x).putInt(KEY_Y, params.y).apply()
 +                            }
@@ -1673,34 +1836,40 @@ index 00000000..b1f38ff3
 +            }
 +        }
 +
-+        private fun collapse(dm: android.util.DisplayMetrics) {
++        private fun collapse(dm: android.util.DisplayMetrics, toLeft: Boolean) {
 +            val p = lp ?: return
-+            val atX = if (p.x + p.width / 2 < dm.widthPixels / 2) 0 else dm.widthPixels - barW
-+            val y = (p.y + p.height / 2 - barH / 2).coerceIn(0, (dm.heightPixels - barH).coerceAtLeast(0))
-+            shape(expanded = false, atX = atX, atY = y)
-+            WakeTrace.log("camera-self: collapsed")
++            collapsedLeft = toLeft
++            val atX = if (toLeft) 0 else dm.widthPixels - barW
++            val y = p.y.coerceIn(0, (dm.heightPixels - barH).coerceAtLeast(0))
++            applyShape(expanded = false, atX = atX, atY = y)
++            WakeTrace.log("camera-self: collapsed ${if (toLeft) "left" else "right"}")
 +        }
 +
-+        private fun expand() {
-+            val dm = context.resources.displayMetrics
++        private fun expand(dm: android.util.DisplayMetrics) {
 +            val p = lp ?: return
-+            val atX = if (p.x + p.width / 2 < dm.widthPixels / 2) (12 * px).roundToInt() else dm.widthPixels - fullW - (12 * px).roundToInt()
-+            val y = (p.y + p.height / 2 - fullH / 2).coerceIn(0, (dm.heightPixels - fullH).coerceAtLeast(0))
-+            shape(expanded = true, atX = atX, atY = y)
++            val margin = (12 * px).roundToInt()
++            val atX = if (p.x + p.width / 2 < dm.widthPixels / 2) margin else dm.widthPixels - fullW - margin
++            val y = p.y.coerceIn(0, (dm.heightPixels - fullH).coerceAtLeast(0))
++            applyShape(expanded = true, atX = atX, atY = y)
++            // 收纳期间预览被隐藏过：表面可能已经销毁，回来时重新开。
 +            val tv = preview
-+            if (tv != null && !tv.isAvailable) {
-+                // 表面在收纳期间被销毁过：等它回来再开会话（listener 会处理），这里只兜底。
-+                WakeTrace.log("camera-self: expand before surface ready")
++            if (tv != null && !tv.isAvailable) WakeTrace.log("camera-self: expand before surface ready")
++            if (tv?.isAvailable == true && session == null) {
++                val st = tv.surfaceTexture
++                if (st != null) {
++                    st.setDefaultBufferSize(fullW, fullH)
++                    startCamera(front, Surface(st))
++                }
 +            }
 +        }
 +
-+        // ── 相机 ────────────────────────────────────────────────────────────
++        // ── 相机（只有预览，一路输出）─────────────────────────────────────
 +
 +        private fun startCamera(useFront: Boolean, surface: Surface?) {
-+            val previewTarget = surface
-+            if (previewTarget == null) return
++            val target = surface ?: return
++            if (session != null) return
 +            closing.set(false)
-+            previewSurface = previewTarget
++            previewSurface = target
 +            if (thread == null) {
 +                val t = HandlerThread("camera-self").apply { start() }
 +                thread = t
@@ -1731,33 +1900,13 @@ index 00000000..b1f38ff3
 +            }
 +            val dev = device ?: return
 +
-+            val size = sizeOf(cm, id) ?: Size(1280, 720)
-+            if (reader == null) {
-+                reader = ImageReader.newInstance(size.width, size.height, android.graphics.ImageFormat.JPEG, 2).also { r ->
-+                    r.setOnImageAvailableListener({ rd ->
-+                        runCatching {
-+                            val img = rd.acquireLatestImage() ?: return@runCatching
-+                            try {
-+                                val buf = img.planes[0].buffer
-+                                lastJpeg = ByteArray(buf.remaining()).also { buf.get(it) }
-+                                lastAt = System.currentTimeMillis()
-+                            } finally {
-+                                img.close()
-+                            }
-+                        }
-+                    }, h)
-+                }
-+            }
-+            val still = reader?.surface ?: return
-+            if (session != null) return
 +            runCatching {
 +                @Suppress("DEPRECATION")
-+                dev.createCaptureSession(listOf(previewTarget, still), object : CameraCaptureSession.StateCallback() {
++                dev.createCaptureSession(listOf(target), object : CameraCaptureSession.StateCallback() {
 +                    override fun onConfigured(s: CameraCaptureSession) {
 +                        session = s
 +                        val req = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-+                            addTarget(previewTarget)
-+                            addTarget(still)
++                            addTarget(target)
 +                        }.build()
 +                        runCatching { s.setRepeatingRequest(req, null, h) }
 +                        WakeTrace.log("camera-self: preview ${if (useFront) "front" else "back"}")
@@ -1769,17 +1918,10 @@ index 00000000..b1f38ff3
 +            }
 +        }
 +
-+        private fun sizeOf(cm: CameraManager, id: String): Size? {
-+            val map = runCatching { cm.getCameraCharacteristics(id).get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) }.getOrNull() ?: return null
-+            val sizes = map.getOutputSizes(android.graphics.ImageFormat.JPEG) ?: return null
-+            return sizes.filter { it.width <= 1280 }.minByOrNull { abs(it.width * 4 - it.height * 3) } ?: sizes.minByOrNull { it.width }
-+        }
-+
 +        private fun stopCamera() {
 +            closing.set(true)
 +            runCatching { session?.close() }; session = null
 +            runCatching { device?.close() }; device = null
-+            runCatching { reader?.close() }; reader = null
 +            runCatching { previewSurface?.release() }; previewSurface = null
 +        }
 +    }
@@ -3865,7 +4007,7 @@ index 612f94d1..34f0079c 100644
  }
  
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
-index 2fc7cd59..82534851 100644
+index 2fc7cd59..8eec9325 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
 @@ -52,6 +52,8 @@ import java.util.concurrent.TimeUnit
@@ -4094,7 +4236,7 @@ index 2fc7cd59..82534851 100644
              "a11yKeeper" to keeperStatus(),
              "task" to tasks.snapshot().toMap(),
              "taskInterruption" to taskJournal.status(),
-@@ -943,16 +1017,689 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -943,16 +1017,694 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
      override fun shownControls(): TaskControls? =
          displaySelection.controls { task, owner, reason -> stopOwner(task, owner, reason) }
  
@@ -4484,6 +4626,11 @@ index 2fc7cd59..82534851 100644
 +    override fun captureCamera(lens: String, done: (ByteArray?) -> Unit) {
 +        if (app.checkSelfPermission(android.Manifest.permission.CAMERA) !=
 +            android.content.pm.PackageManager.PERMISSION_GRANTED) { done(null); return }
++        // 通话小窗正开着：直接用预览里的那一帧。再开一路相机会把小窗顶掉（画面定格）。
++        if (io.github.ccch1mneyyy.dsh_app.camera.CameraSelf.canGrab()) {
++            val frame = io.github.ccch1mneyyy.dsh_app.camera.CameraSelf.grab()
++            if (frame != null) { done(frame); return }
++        }
 +        if (!cameraFree.compareAndSet(false, true)) { done(null); return }
 +        val worker = android.os.HandlerThread("kongkong-camera").apply { start() }
 +        val handler = android.os.Handler(worker.looper)
@@ -4786,7 +4933,7 @@ index 2fc7cd59..82534851 100644
      override fun isLocked(): Boolean {
          val km = app.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
          val power = app.getSystemService(Context.POWER_SERVICE) as PowerManager
-@@ -990,7 +1737,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -990,7 +1742,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
          if (screen != PhoneScreen.BACKGROUND) return null
          background.endTask(owner.taskId)
          // l10n:keep agent stop reason
@@ -4795,7 +4942,7 @@ index 2fc7cd59..82534851 100644
      }
  
      override fun a11yState(): A11yState = when {
-@@ -999,18 +1746,121 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -999,18 +1751,121 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
          else -> A11yState.DISABLED
      }
  
@@ -139238,7 +139385,7 @@ index 172e773b..04097e70 100644
          // The microphone opens only for an app on screen; the shortcut's
          // intent can arrive a beat before Flutter hears it is resumed.
 diff --git a/app/lib/ui/speech/voice_call_page.dart b/app/lib/ui/speech/voice_call_page.dart
-index 2f99689f..60515342 100644
+index 2f99689f..76922c4a 100644
 --- a/app/lib/ui/speech/voice_call_page.dart
 +++ b/app/lib/ui/speech/voice_call_page.dart
 @@ -13,10 +13,14 @@ import 'dart:math' as math;
@@ -139626,7 +139773,7 @@ index 2f99689f..60515342 100644
        ),
        // The saved ones, not the defaults shown while they load (a first call after launch).
        choices: () async {
-@@ -164,7 +421,12 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -164,15 +421,71 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
          // Asked again after the settings: her voice may have begun meanwhile.
          if ((await callSettings.ready()).cue && _call.cueStill) await playThinkingCue(audio);
        },
@@ -139639,8 +139786,9 @@ index 2f99689f..60515342 100644
      // Changed in 通话设置 (or anywhere) during the call: from the next sentence on.
      ref.listenManual(speechVoiceSettingsProvider, (_, _) => unawaited(_settleVoice()));
      ref.listenManual(voiceSettingsProvider, (_, _) => unawaited(_call.refreshRecognizer()));
-@@ -172,7 +434,57 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+     ref.listenManual(cloudAsrProvider, (_, _) => unawaited(_call.refreshRecognizer()));
      ref.listenManual(callSettingsProvider.select((s) => s.pause), (_, pause) => _call.setPause(pause));
++    unawaited(_syncCameraState());
      HapticFeedback.mediumImpact();
      _enter.forward();
 +    // 唤醒招呼：等这一帧画出来（界面已经出现）再说，用预合成的音频（几十毫秒），
@@ -139697,7 +139845,7 @@ index 2f99689f..60515342 100644
    }
  
    /// Live captions, once the call listens, when the streaming model is on the phone.
-@@ -209,34 +521,86 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -209,34 +522,92 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
  
    int _settling = 0;
  
@@ -139772,6 +139920,12 @@ index 2f99689f..60515342 100644
      }
    }
  
++  /// 从悬浮球弹回来的通话：相机小窗可能还开着，按钮状态要对上。
++  Future<void> _syncCameraState() async {
++    final on = await _camera.running();
++    if (mounted && on != _cameraOn) setState(() => _cameraOn = on);
++  }
++
 +  Future<void> _toggleCamera() async {
 +    if (_cameraOn) {
 +      await _camera.hide();
@@ -139796,7 +139950,7 @@ index 2f99689f..60515342 100644
      if (phase != _shown) {
        _arrived(phase);
        _shown = phase;
-@@ -265,6 +629,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -265,6 +636,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
      switch (phase) {
        case CallPhase.listening when _since == null:
          _since = DateTime.now();
@@ -139804,7 +139958,7 @@ index 2f99689f..60515342 100644
          HapticFeedback.lightImpact();
          // Anonymous usage statistics: a call got through (the microphone is on).
          ref.read(usageStatsProvider.notifier).count(UsageCount.call);
-@@ -313,22 +678,108 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -313,22 +685,108 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
  
    @override
    void didChangeAppLifecycleState(AppLifecycleState state) {
@@ -139918,7 +140072,7 @@ index 2f99689f..60515342 100644
    void _hangUp() {
      HapticFeedback.heavyImpact();
      _call.hangUp();
-@@ -459,6 +910,8 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -459,6 +917,8 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
  
    @override
    Widget build(BuildContext context) {
@@ -139927,7 +140081,7 @@ index 2f99689f..60515342 100644
      final l10n = context.l10n;
      final theme = Theme.of(context);
      _still = AppMotion.reduced(context);
-@@ -558,6 +1011,8 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -558,6 +1018,8 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
                            live: !ended && _since != null,
                            blur: keyBlur,
                            onTranscript: _openTranscript,
@@ -139936,7 +140090,7 @@ index 2f99689f..60515342 100644
                            onBackdrop: ended
                                ? null
                                // Trying voices out plays on her speaker: she stops this reply first.
-@@ -645,6 +1100,17 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -645,6 +1107,17 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
                          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                          crossAxisAlignment: CrossAxisAlignment.end,
                          children: [
@@ -139954,7 +140108,7 @@ index 2f99689f..60515342 100644
                            _rise(
                              0.4,
                              CallKey(
-@@ -658,7 +1124,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -658,7 +1131,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
                              distance: 28,
                            ),
                            _rise(
@@ -139963,7 +140117,7 @@ index 2f99689f..60515342 100644
                              HangUpKey(
                                key: const ValueKey('call-hang-up'),
                                icon: AppIcons.hangUp,
-@@ -703,6 +1169,8 @@ class _TopBar extends StatelessWidget {
+@@ -703,6 +1176,8 @@ class _TopBar extends StatelessWidget {
      required this.live,
      required this.blur,
      required this.onTranscript,
@@ -139972,7 +140126,7 @@ index 2f99689f..60515342 100644
      required this.onBackdrop,
    });
  
-@@ -711,6 +1179,8 @@ class _TopBar extends StatelessWidget {
+@@ -711,6 +1186,8 @@ class _TopBar extends StatelessWidget {
    final bool live;
    final bool blur;
    final VoidCallback onTranscript;
@@ -139981,7 +140135,7 @@ index 2f99689f..60515342 100644
    final VoidCallback? onBackdrop;
  
    @override
-@@ -767,6 +1237,14 @@ class _TopBar extends StatelessWidget {
+@@ -767,6 +1244,14 @@ class _TopBar extends StatelessWidget {
              ),
            ),
            const SizedBox(width: 10),
