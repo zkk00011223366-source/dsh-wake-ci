@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Thu, 03 Dec 2026 04:24:21 +0800
+Date: Thu, 03 Dec 2026 04:26:58 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 526 files changed, 41380 insertions(+), 2831 deletions(-)
+ 527 files changed, 41421 insertions(+), 2833 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -133838,7 +133838,7 @@ index b7377825..4125b0e9 100644
      image?.dispose();
      return null;
 diff --git a/app/lib/ui/chat/chat_list.dart b/app/lib/ui/chat/chat_list.dart
-index 08a2fd60..630f1634 100644
+index 08a2fd60..5412c044 100644
 --- a/app/lib/ui/chat/chat_list.dart
 +++ b/app/lib/ui/chat/chat_list.dart
 @@ -23,6 +23,8 @@ import '../../state/artifacts.dart';
@@ -133850,19 +133850,61 @@ index 08a2fd60..630f1634 100644
  import '../../state/connection_state.dart';
  import '../../state/hosts_state.dart' show HostKind, activeHostProvider;
  import '../../state/regenerate.dart';
-@@ -694,6 +696,7 @@ class _ChatListState extends ConsumerState<ChatList> with SingleTickerProviderSt
+@@ -649,6 +651,16 @@ class _ChatListState extends ConsumerState<ChatList> with SingleTickerProviderSt
+     };
+     final changed = !identical(s, _builtState);
+     _builtState = s;
++    // 「流式朗读」：过程隐藏 + 只显示到正在朗读的那一段（读完才出下一段）。
++    // 过滤做在行生成里，索引跟着一起重建，不会白屏。
++    final streaming = ref.watch(streamReplyProvider);
++    final readingId = ref.watch(readAloudProvider).id;
++    int? revealUpTo;
++    if (streaming && readingId != null) {
++      for (final it in s.items) {
++        if (it is AssistantChatItem && it.key == readingId) revealUpTo = it.seq;
++      }
++    }
+     final inputs = (
+       foldTurns,
+       artifacts,
+@@ -660,6 +672,8 @@ class _ChatListState extends ConsumerState<ChatList> with SingleTickerProviderSt
+       s.autoAnswered,
+       s.commands,
+       s.turns,
++      streaming,
++      revealUpTo,
+     );
+     if (_rowsInputs == inputs) {
+       // Nothing the rows are made of changed, but what they read from the
+@@ -693,7 +707,11 @@ class _ChatListState extends ConsumerState<ChatList> with SingleTickerProviderSt
+     if (oldestTurn != null) _oldestRowSeq = math.min(_oldestRowSeq ?? oldestTurn, oldestTurn);
      final prepended = previousOldest != null && _oldestRowSeq != null && _oldestRowSeq! < previousOldest;
      final hadPending = _rows.any((r) => r is PendingRow);
-     _rows = _rowCache.update(s, foldTurns: foldTurns, artifacts: artifacts);
-+    // （流式朗读的显示过滤暂时撤掉：直接过滤行会让索引失配、整页白屏。）
+-    _rows = _rowCache.update(s, foldTurns: foldTurns, artifacts: artifacts);
++    _rows = _rowCache.update(s,
++        foldTurns: foldTurns,
++        artifacts: artifacts,
++        hideProcess: streaming,
++        revealUpToSeq: revealUpTo);
      _index = _rowCache.index;
      // Only a draft streaming on keeps the other rows' widgets: anything else
      // may change what a row shows beyond its own item (running, pending,
 diff --git a/app/lib/ui/chat/chat_rows.dart b/app/lib/ui/chat/chat_rows.dart
-index 0702d0ae..bde4c2c3 100644
+index 0702d0ae..eefcb707 100644
 --- a/app/lib/ui/chat/chat_rows.dart
 +++ b/app/lib/ui/chat/chat_rows.dart
-@@ -448,6 +448,8 @@ List<ChatRow> deriveRows({
+@@ -206,6 +206,10 @@ List<ChatRow> deriveRows({
+   List<ApprovalRequest> approvals = const [],
+   List<UserQuestionRequest> questions = const [],
+   List<PendingPrompt> pending = const [],
++  /// 「流式朗读」：隐藏过程行（思考/工具/命令）。
++  bool hideProcess = false,
++  /// 「流式朗读」：只显示到这条 seq 为止（朗读进行中那一段），后面的先不出。
++  int? revealUpToSeq,
+   bool running = false,
+   Set<String> autoAnswered = const {},
+   List<CommandNotice> commands = const [],
+@@ -448,6 +452,8 @@ List<ChatRow> deriveRows({
          tools.add(item);
          turnTools.add(item);
        case UserChatItem():
@@ -133871,7 +133913,22 @@ index 0702d0ae..bde4c2c3 100644
          // 同一轮里的用户消息是运行中插话:插话之前的那一片单独收尾。
          // 不知道属于哪一轮时,一条用户消息就是一轮的分界。
          close(cut: turn == null ? null : item.seq, artifactsBefore: item.seq);
-@@ -491,6 +493,9 @@ List<ChatRow> deriveRows({
+@@ -483,6 +489,14 @@ List<ChatRow> deriveRows({
+       if (!attached.contains(request.eventId) && !autoAnswered.contains(request.eventId)) ApprovalRow(request),
+   ];
+ 
++  if (hideProcess) {
++    rows.removeWhere((r) =>
++        r is TurnProcessRow || r is ToolCallRow || r is ToolGroupRow || r is CommandNoticeRow);
++  }
++  if (revealUpToSeq != null) {
++    final at = revealUpToSeq;
++    rows.removeWhere((r) => r is AssistantRow && (r.item.seq ?? 0) > at);
++  }
+   rows.addAll(orphans);
+   for (final question in questions) {
+     rows.add(QuestionRow(question));
+@@ -491,6 +505,9 @@ List<ChatRow> deriveRows({
      // DSH's own context for the model is nobody's message (the controller
      // leaves it out already).
      if (prompt.isEngineNote) continue;
@@ -133881,6 +133938,57 @@ index 0702d0ae..bde4c2c3 100644
      rows.add(PendingRow(prompt));
    }
    return rows;
+diff --git a/app/lib/ui/chat/chat_rows_cache.dart b/app/lib/ui/chat/chat_rows_cache.dart
+index 387230d9..aab041b3 100644
+--- a/app/lib/ui/chat/chat_rows_cache.dart
++++ b/app/lib/ui/chat/chat_rows_cache.dart
+@@ -13,6 +13,8 @@ import 'tool_view.dart' show ToolCardPlacement;
+ class ChatRowsCache {
+   ChatState? _state;
+   bool _foldTurns = false;
++  bool _hideProcess = false;
++  int? _revealUpToSeq;
+   List<TurnArtifacts> _artifacts = const [];
+   List<ChatRow> _rows = const [];
+   Map<String, int> _index = const {};
+@@ -24,12 +26,18 @@ class ChatRowsCache {
+   bool get onlyDraftChanged => _onlyDraftChanged;
+   bool _onlyDraftChanged = false;
+ 
+-  List<ChatRow> update(ChatState state, {required bool foldTurns, List<TurnArtifacts> artifacts = const []}) {
++  List<ChatRow> update(ChatState state,
++      {required bool foldTurns,
++      List<TurnArtifacts> artifacts = const [],
++      bool hideProcess = false,
++      int? revealUpToSeq}) {
+     final previous = _state;
+     _onlyDraftChanged = false;
+     List<ChatRow>? reused;
+     if (previous != null &&
+         foldTurns == _foldTurns &&
++        hideProcess == _hideProcess &&
++        revealUpToSeq == _revealUpToSeq &&
+         listEquals(artifacts, _artifacts) &&
+         state.running == previous.running &&
+         listEquals(state.approvals, previous.approvals) &&
+@@ -43,6 +51,8 @@ class ChatRowsCache {
+     _state = state;
+     _foldTurns = foldTurns;
+     _artifacts = artifacts;
++    _hideProcess = hideProcess;
++    _revealUpToSeq = revealUpToSeq;
+     if (reused != null) {
+       _rows = reused;
+     } else {
+@@ -57,6 +67,8 @@ class ChatRowsCache {
+         turns: state.turns,
+         foldTurns: foldTurns,
+         artifacts: artifacts,
++        hideProcess: hideProcess,
++        revealUpToSeq: revealUpToSeq,
+       );
+       _index = {for (var i = 0; i < _rows.length; i++) _rows[i].key: i};
+     }
 diff --git a/app/lib/ui/chat/chat_screen.dart b/app/lib/ui/chat/chat_screen.dart
 index 46d2fd32..11f25484 100644
 --- a/app/lib/ui/chat/chat_screen.dart
