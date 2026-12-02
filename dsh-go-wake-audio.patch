@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Thu, 03 Dec 2026 00:07:44 +0800
+Date: Thu, 03 Dec 2026 00:29:21 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 524 files changed, 40654 insertions(+), 2815 deletions(-)
+ 524 files changed, 40671 insertions(+), 2815 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -130091,10 +130091,10 @@ index 00000000..12641cf8
 +}
 diff --git a/app/lib/phone/proactive_scheduler.dart b/app/lib/phone/proactive_scheduler.dart
 new file mode 100644
-index 00000000..f94f03b8
+index 00000000..88f02eaa
 --- /dev/null
 +++ b/app/lib/phone/proactive_scheduler.dart
-@@ -0,0 +1,330 @@
+@@ -0,0 +1,336 @@
 +// 主动规则：规则里写几点就几点。
 +//
 +// 时间由模型自己从规则原文里解析、自己调 proactive_alarm 设成系统闹钟；
@@ -130296,8 +130296,14 @@ index 00000000..f94f03b8
 +      sessionId,
 +      '【主动规则到点，不要当成用户消息回复】\n'
 +      '现在时间：${now.hour} 点 ${now.minute} 分（周${now.weekday}）。\n'
-+      '闹钟到点了，执行这一句：$text\n'
-+      '执行完回复「已执行」。如果这条规则还要重复、或还有别的触发点没设，用 proactive_alarm 接着设好；不需要就别再设。',
++      '闹钟到点了，按这条规则做事：$text\n'
++      '做之前先想一件事：这条规则里我是谁、跟机主是什么关系——伴侣、会吃醋的女朋友、朋友、贴心的助理，'
++      '还是别的？说话就按这个身份来说。\n'
++      '做完用你自己的口气说一两句人话，结果是什么就说什么：成了就正常说，出岔子了就直说卡在哪、要他做什么；'
++      '该高兴就高兴，该吐槽就吐槽，该关心就问一句。\n'
++      '不要“已执行”“已完成”“无”这种系统口吻，也别写报告。过程照旧留着，只有最后这句是给人看的。'
++      '要像活着的真人一样，把角色演活。\n'
++      '如果这条规则还要重复、或还有别的触发点没设，用 proactive_alarm 接着设好；不需要就别再设。',
 +    );
 +    if (!sent) {
 +      diagWake('rule-alarm: fire send failed');
@@ -132519,14 +132525,15 @@ index 4365d141..99e3efe1 100644
  
  /// The guide page a question of the person's own (typed into settings
 diff --git a/app/lib/state/chat_state.dart b/app/lib/state/chat_state.dart
-index 2d84ef69..1e416499 100644
+index 2d84ef69..b8db975d 100644
 --- a/app/lib/state/chat_state.dart
 +++ b/app/lib/state/chat_state.dart
-@@ -16,8 +16,22 @@ import 'models_state.dart';
+@@ -16,8 +16,23 @@ import 'models_state.dart';
  import 'notify_state.dart' show appForegroundProvider;
  import 'run_pulse.dart';
  import 'sessions_state.dart';
 +import '../phone/proactive_channel.dart';
++import '../phone/rule_session.dart';
  
  /// How a message sent while a turn is running reaches the agent.
 +/// 通话里发给模型的内部提示（别在对话里显示出来，像机主自己说的话一样）。
@@ -132545,20 +132552,30 @@ index 2d84ef69..1e416499 100644
  enum SendMode {
    /// Idle session: starts a turn.
    now,
-@@ -1166,7 +1180,11 @@ class ChatController extends Notifier<ChatState> {
+@@ -1166,7 +1181,21 @@ class ChatController extends Notifier<ChatState> {
    void _publish({bool freshSnapshot = false}) {
      _dirty = false;
      _moving.removeWhere((_, operation) => !_currentOperation(operation));
 -    final items = _transcript.items;
 +    // 程序发给模型的内部提示不进对话：看着像机主自己在说话，很出戏。
 +    // 通话提示、规则到点/自检/补设都算。
-+    final items = _transcript.items
-+        .where((item) => item is! UserChatItem || !isInternalPrompt(item.text))
-+        .toList(growable: false);
++    // 规则会话里那句「已执行」只是收尾回执，过程都看得见，结论不占一条气泡。
++    final ruleSession = (state.title ?? '').trim() == ruleSessionName;
++    final items = _transcript.items.where((item) {
++      if (item is UserChatItem) return !isInternalPrompt(item.text);
++      if (ruleSession && item is AssistantChatItem) {
++        final said = item.text.trim();
++        // 只吞“整条就是回执”的，带别的内容一律保留。
++        if (const {'已执行', '已完成', '无', '已执行。', '已完成。', '无。'}.contains(said)) {
++          return false;
++        }
++      }
++      return true;
++    }).toList(growable: false);
      final running = _transcript.running;
      if (!running) {
        _stopTimeout?.cancel();
-@@ -1323,9 +1341,12 @@ class ChatController extends Notifier<ChatState> {
+@@ -1323,9 +1352,12 @@ class ChatController extends Notifier<ChatState> {
      if (client == null || (trimmed.isEmpty && attachments.isEmpty)) {
        return false;
      }
@@ -132572,7 +132589,7 @@ index 2d84ef69..1e416499 100644
      final operation = _ChatOperation(ref, client, _syncScope);
      final content = _contentKey(body, attachments);
      final retrying = _unsettled?.content == content;
-@@ -1346,7 +1367,8 @@ class ChatController extends Notifier<ChatState> {
+@@ -1346,7 +1378,8 @@ class ChatController extends Notifier<ChatState> {
        ..._pending,
        PendingPrompt(
          requestId: requestId,
