@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Thu, 03 Dec 2026 06:13:30 +0800
+Date: Thu, 03 Dec 2026 06:21:06 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 525 files changed, 41349 insertions(+), 2836 deletions(-)
+ 525 files changed, 41348 insertions(+), 2845 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -131597,7 +131597,7 @@ index a361bf55..a7f48c05 100644
    await audio.end(id);
  }
 diff --git a/app/lib/speech/call/voice_call.dart b/app/lib/speech/call/voice_call.dart
-index d97ef1a0..5895d805 100644
+index d97ef1a0..10da3c33 100644
 --- a/app/lib/speech/call/voice_call.dart
 +++ b/app/lib/speech/call/voice_call.dart
 @@ -18,9 +18,15 @@
@@ -131808,7 +131808,7 @@ index d97ef1a0..5895d805 100644
      if (_phase == CallPhase.ended) return;
      if (!sent) {
        _replyDone = true;
-@@ -432,21 +511,198 @@ class VoiceCallController extends ChangeNotifier {
+@@ -432,21 +511,195 @@ class VoiceCallController extends ChangeNotifier {
      }
    }
  
@@ -131968,20 +131968,17 @@ index d97ef1a0..5895d805 100644
 -      out.add(text.substring(_spoken));
 -      _spoken = text.length;
 +    var text = reply.text;
-+    // 新的一步/新回复：丢掉没开口的旧队列，下面按前缀判断从头念。
-+    if (reply.fresh) {
-+      // 新的一步：**正在念的也掐掉**，不念完旧的那句。
-+      // 以前只丢排队内容（"正在说的这一句说完"），进度已经到下一步、嘴里还在念上一步。
-+      _stopVoice();
-+      _said = '';
-+      _voiced = false;
++    // 新的一步：**不再掐断正在念的那段**，等它念完再接着念下一段。
++    // 机主插话仍会打断（走 _cutIn）。
++    final freshStep = reply.fresh;
++    if (freshStep) {
 +      _reply = '';
 +    }
 +    // 官方 1.5.0 的修法：按前缀判断"是续写还是换了一段"。
 +    // 以前只按字数差追加，新回复会被当成旧长段的尾巴，只能等它念完才出声。
 +    if (text != _reply) {
 +      final extendsReply = text.startsWith(_reply);
-+      if (!extendsReply) {
++      if (!extendsReply && !freshStep) {
 +        _stopVoice();
 +        _said = '';
 +        _voiced = false;
@@ -132014,7 +132011,7 @@ index d97ef1a0..5895d805 100644
        if (out == null) {
          // Nothing to say (the turn only ran tools, or was stopped).
          if (_phase == CallPhase.thinking) _set(CallPhase.listening);
-@@ -496,15 +752,26 @@ class VoiceCallController extends ChangeNotifier {
+@@ -496,15 +749,26 @@ class VoiceCallController extends ChangeNotifier {
      unawaited(thinkingCue?.call());
    }
  
@@ -132041,7 +132038,7 @@ index d97ef1a0..5895d805 100644
            if (_phase == CallPhase.thinking || _phase == CallPhase.listening) _set(CallPhase.speaking);
          case SpeechOutLevel(:final value):
            _voiceLevel = value;
-@@ -517,9 +784,22 @@ class VoiceCallController extends ChangeNotifier {
+@@ -517,9 +781,22 @@ class VoiceCallController extends ChangeNotifier {
              _set(CallPhase.listening);
            }
          case SpeechOutFailed(:final error):
@@ -132064,7 +132061,7 @@ index d97ef1a0..5895d805 100644
            if (_phase == CallPhase.speaking || _phase == CallPhase.thinking) _set(CallPhase.listening);
        }
      });
-@@ -587,6 +867,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -587,6 +864,7 @@ class VoiceCallController extends ChangeNotifier {
        if (ready != null) {
          _initialSpeaker = null;
          _set(CallPhase.listening);
@@ -132072,7 +132069,7 @@ index d97ef1a0..5895d805 100644
          ready.complete();
          return;
        }
-@@ -619,6 +900,18 @@ class VoiceCallController extends ChangeNotifier {
+@@ -619,6 +897,18 @@ class VoiceCallController extends ChangeNotifier {
      _set(CallPhase.listening);
    }
  
@@ -132091,7 +132088,7 @@ index d97ef1a0..5895d805 100644
    void hangUp() => _end(CallEnd.hungUp);
  
    /// The app went to the background: Android gives a backgrounded app no
-@@ -628,13 +921,25 @@ class VoiceCallController extends ChangeNotifier {
+@@ -628,13 +918,25 @@ class VoiceCallController extends ChangeNotifier {
    }
  
    void _end(CallEnd why) {
@@ -132117,7 +132114,7 @@ index d97ef1a0..5895d805 100644
      unawaited(audio.stopCall());
      unawaited(_replySub?.cancel());
      unawaited(_audioSub?.cancel());
-@@ -644,11 +949,42 @@ class VoiceCallController extends ChangeNotifier {
+@@ -644,11 +946,42 @@ class VoiceCallController extends ChangeNotifier {
      ready?.complete();
    }
  
@@ -139875,7 +139872,7 @@ index 205afab5..d9d8302f 100644
      return anchorSpot(
        spot,
 diff --git a/app/lib/ui/settings/voice_settings_page.dart b/app/lib/ui/settings/voice_settings_page.dart
-index 38418e6a..7bfd76be 100644
+index 38418e6a..a602ac5c 100644
 --- a/app/lib/ui/settings/voice_settings_page.dart
 +++ b/app/lib/ui/settings/voice_settings_page.dart
 @@ -2,6 +2,7 @@ import 'dart:async';
@@ -140014,7 +140011,22 @@ index 38418e6a..7bfd76be 100644
      return AppPage.list(
        title: l10n.voiceSettingsTitle,
        children: [
-@@ -245,6 +338,14 @@ class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
+@@ -231,20 +324,21 @@ class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
+               selected: call.pause,
+               onChanged: (pause) => unawaited(calls.edit((saved) => saved.copyWith(pause: pause))),
+             ),
+-            SettingsSwitchTile(
+-              key: const ValueKey('speech-call-spoken'),
+-              title: l10n.speechCallSpoken,
+-              subtitle: l10n.speechCallSpokenHint,
+-              value: call.spoken,
+-              onChanged: (on) => unawaited(calls.edit((saved) => saved.copyWith(spoken: on))),
+-            ),
+-            SettingsSwitchTile(
++                        SettingsSwitchTile(
+               key: const ValueKey('speech-call-speaker'),
+               title: l10n.speechCallSpeaker,
+               subtitle: l10n.speechCallSpeakerHint,
                value: call.speaker,
                onChanged: (on) => unawaited(calls.edit((saved) => saved.copyWith(speaker: on))),
              ),
@@ -140029,7 +140041,7 @@ index 38418e6a..7bfd76be 100644
              SettingsSwitchTile(
                key: const ValueKey('speech-call-cue'),
                title: l10n.speechCallCue,
-@@ -254,6 +355,119 @@ class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
+@@ -254,6 +348,119 @@ class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
              ),
            ],
          ),
@@ -140149,7 +140161,7 @@ index 38418e6a..7bfd76be 100644
        ],
      );
    }
-@@ -776,3 +990,44 @@ class _Actions extends StatelessWidget {
+@@ -776,3 +983,44 @@ class _Actions extends StatelessWidget {
      },
    );
  }
@@ -140816,7 +140828,7 @@ index afa11c30..407171ff 100644
  void readAloudReply(BuildContext context, String id, String markdown) {
    final l10n = context.l10n;
 diff --git a/app/lib/ui/speech/voice_call_page.dart b/app/lib/ui/speech/voice_call_page.dart
-index 2f99689f..88eb5898 100644
+index 2f99689f..9ab26d48 100644
 --- a/app/lib/ui/speech/voice_call_page.dart
 +++ b/app/lib/ui/speech/voice_call_page.dart
 @@ -13,10 +13,14 @@ import 'dart:math' as math;
@@ -140984,7 +140996,7 @@ index 2f99689f..88eb5898 100644
 +      return (
 +        bargeIn: s.bargeIn,
 +        speaker: s.speaker,
-+        spokenHint: s.spoken ? appNote(appL10n.speechCallHint) : null,
++        spokenHint: null,
 +        pause: s.pause,
 +      );
 +    },
@@ -141224,6 +141236,15 @@ index 2f99689f..88eb5898 100644
        ),
        // The saved ones, not the defaults shown while they load (a first call after launch).
        choices: () async {
+@@ -154,7 +431,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+         return (
+           bargeIn: saved.bargeIn,
+           speaker: saved.speaker,
+-          spokenHint: saved.spoken ? appNote(appL10n.speechCallHint) : null,
++          spokenHint: null,
+           pause: saved.pause,
+         );
+       },
 @@ -164,15 +441,71 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
          // Asked again after the settings: her voice may have begun meanwhile.
          if ((await callSettings.ready()).cue && _call.cueStill) await playThinkingCue(audio);
