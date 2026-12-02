@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Thu, 03 Dec 2026 03:23:39 +0800
+Date: Thu, 03 Dec 2026 03:33:35 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 525 files changed, 41292 insertions(+), 2830 deletions(-)
+ 525 files changed, 41306 insertions(+), 2830 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -133800,7 +133800,7 @@ index 0702d0ae..bde4c2c3 100644
    }
    return rows;
 diff --git a/app/lib/ui/chat/chat_screen.dart b/app/lib/ui/chat/chat_screen.dart
-index 46d2fd32..acd053cd 100644
+index 46d2fd32..fe8acea5 100644
 --- a/app/lib/ui/chat/chat_screen.dart
 +++ b/app/lib/ui/chat/chat_screen.dart
 @@ -28,11 +28,15 @@ import '../../state/streaming_pcm_state.dart';
@@ -133887,28 +133887,42 @@ index 46d2fd32..acd053cd 100644
        _switchDraft(next);
      });
      ref.listenManual(activeConnectionProvider.select((c) => c.value?.client), (_, _) {
-@@ -531,7 +572,29 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -531,7 +572,43 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
    }
  
    @override
-+  /// 自动朗读：当前会话的回复一跑完就念（设置里打开才生效）。
++  /// 自动朗读：**做完一步念一步**，念完接着下一句；不再攒到整轮结束只念总结。
 +  ProviderSubscription<ChatState>? _autoReadSub;
++  final _readDone = <String>{};
 +
 +  void _watchAutoRead(String? sid) {
 +    _autoReadSub?.close();
 +    _autoReadSub = null;
++    _readDone.clear();
 +    if (sid == null) return;
-+    _autoReadSub = ref.listenManual(chatProvider(sid), (prev, next) {
++    void tick() {
 +      if (!ref.read(autoReadRepliesProvider)) return;
-+      if (prev?.running != true || next.running) return;
-+      AssistantChatItem? last;
-+      for (final item in next.items) {
-+        if (item is AssistantChatItem) last = item;
++      // 上一句还没念完就等下一次状态更新，避免一句话被下一句顶掉。
++      if (ref.read(readAloudProvider).phase != ReadAloudPhase.idle) return;
++      final state = ref.read(chatProvider(sid));
++      final assistants = state.items.whereType<AssistantChatItem>().toList();
++      if (assistants.isEmpty) return;
++      final lastKey = assistants.last.key;
++      for (final item in assistants) {
++        if (_readDone.contains(item.key)) continue;
++        // 正在写的那一条先不念，等它定稿（下一步开始或整轮结束）。
++        if (item.key == lastKey && state.running) return;
++        final text = item.text.trim();
++        if (text.isEmpty) continue;
++        _readDone.add(item.key);
++        ref.read(readAloudProvider.notifier).toggle(item.key, maskSecrets(text, mark: ''));
++        return;
 +      }
-+      final text = last?.text.trim() ?? '';
-+      if (last == null || text.isEmpty) return;
-+      ref.read(readAloudProvider.notifier).toggle(last.key, maskSecrets(text, mark: ''));
-+    });
++    }
++
++    _autoReadSub = ref.listenManual(chatProvider(sid), (prev, next) => tick());
++    // 打开开关的那一刻，把已经存在、还没念过的步骤接上。
++    tick();
 +  }
 +
    void dispose() {
@@ -133917,7 +133931,7 @@ index 46d2fd32..acd053cd 100644
      _toTop?.dispose();
      _dropPreparedPhoneSkill();
      WidgetsBinding.instance.removeObserver(this);
-@@ -1072,6 +1135,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1072,6 +1149,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
          if (ownsDraft() && mounted) await _startCall(ownsDraft);
          return;
        }
@@ -133928,7 +133942,7 @@ index 46d2fd32..acd053cd 100644
        if (choice is GenerateChoice) {
          if (ownsDraft()) _enterGenerate();
          return;
-@@ -1474,33 +1541,94 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1474,33 +1555,94 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      showUsageSheet(context, sessionId: sessionId, model: model);
    }
  
@@ -134031,7 +134045,7 @@ index 46d2fd32..acd053cd 100644
      );
    }
  
-@@ -2176,6 +2304,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -2176,6 +2318,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                                        strip: false,
                                      ),
                                    ),
