@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Wed, 02 Dec 2026 08:53:14 +0800
+Date: Wed, 02 Dec 2026 09:03:07 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 478 files changed, 37962 insertions(+), 1672 deletions(-)
+ 478 files changed, 37993 insertions(+), 1672 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -129785,7 +129785,7 @@ index 205afab5..d9d8302f 100644
      return anchorSpot(
        spot,
 diff --git a/app/lib/ui/settings/voice_settings_page.dart b/app/lib/ui/settings/voice_settings_page.dart
-index 38418e6a..21bcb851 100644
+index 38418e6a..1dd912a3 100644
 --- a/app/lib/ui/settings/voice_settings_page.dart
 +++ b/app/lib/ui/settings/voice_settings_page.dart
 @@ -13,6 +13,9 @@ import '../../state/streaming_asr_state.dart' show SystemAsrReadiness, ohosStrea
@@ -129876,7 +129876,35 @@ index 38418e6a..21bcb851 100644
  String voiceModeLabel(L10n l10n, VoiceMode mode) => switch (mode) {
    VoiceMode.auto => l10n.voiceModeAuto,
    VoiceMode.deepseek => l10n.voiceModeDeepseek,
-@@ -133,6 +207,9 @@ class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
+@@ -113,6 +187,8 @@ class VoiceSettingsPage extends ConsumerStatefulWidget {
+ }
+ 
+ class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
++  double? _liveGate;
++  Timer? _gateTimer;
+   @override
+   void initState() {
+     super.initState();
+@@ -120,6 +196,18 @@ class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
+     WidgetsBinding.instance.addPostFrameCallback((_) {
+       if (mounted) unawaited(ref.read(voiceModelProvider.notifier).refresh());
+     });
++    // 自动调节时让滑条跟着实测底噪走：每秒读一次当前真正生效的门槛。
++    _gateTimer = Timer.periodic(const Duration(seconds: 1), (_) {
++      if (!mounted) return;
++      final gate = ref.read(wakeWordProvider.notifier).liveGate();
++      if (gate != _liveGate) setState(() => _liveGate = gate);
++    });
++  }
++
++  @override
++  void dispose() {
++    _gateTimer?.cancel();
++    super.dispose();
+   }
+ 
+   @override
+@@ -133,6 +221,9 @@ class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
      final chineseOnly = languages != null && languages.isNotEmpty && languages.every((l) => l.startsWith('zh'));
      final call = ref.watch(callSettingsProvider);
      final calls = ref.read(callSettingsProvider.notifier);
@@ -129886,7 +129914,7 @@ index 38418e6a..21bcb851 100644
      return AppPage.list(
        title: l10n.voiceSettingsTitle,
        children: [
-@@ -245,6 +322,13 @@ class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
+@@ -245,6 +336,13 @@ class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
                value: call.speaker,
                onChanged: (on) => unawaited(calls.edit((saved) => saved.copyWith(speaker: on))),
              ),
@@ -129900,7 +129928,7 @@ index 38418e6a..21bcb851 100644
              SettingsSwitchTile(
                key: const ValueKey('speech-call-cue'),
                title: l10n.speechCallCue,
-@@ -254,6 +338,109 @@ class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
+@@ -254,6 +352,119 @@ class _VoiceSettingsPageState extends ConsumerState<VoiceSettingsPage> {
              ),
            ],
          ),
@@ -129937,21 +129965,31 @@ index 38418e6a..21bcb851 100644
 +                children: [
 +                  Text('唤醒灵敏度（能量门槛）', style: Theme.of(context).textTheme.bodyLarge),
 +                  Text(
-+                    '当前 ${wake.energyDb.round()} dB：越低越灵敏（安静时往下调，小声也能喊）；'
-+                    '越高越不容易被环境声触发（吵时往上调，响应更快）。\n'
-+                    '具体数值看你房间的底噪，打开下面的「自动调节灵敏度」就让它自己跟。',
++                    wake.autoSensitivity
++                        ? '自动调节中：当前实际门槛 ${(_liveGate ?? wake.energyDb).round()} dB，'
++                            '跟着房间底噪实时变；关掉自动才能手动拖。'
++                        : '当前 ${wake.energyDb.round()} dB：越低越灵敏（安静时往下调，小声也能喊）；'
++                            '越高越不容易被环境声触发（吵时往上调，响应更快）。\n'
++                            '具体数值看你房间的底噪，打开下面的「自动调节灵敏度」就让它自己跟。',
 +                    style: Theme.of(context).textTheme.bodySmall,
 +                  ),
 +                  Slider(
 +                    key: const ValueKey('speech-wake-energy'),
-+                    value: wake.energyDb.clamp(-70.0, -20.0),
++                    value: (wake.autoSensitivity
++                            ? (_liveGate ?? wake.energyDb)
++                            : wake.energyDb)
++                        .clamp(-70.0, -20.0),
 +                    min: -70,
 +                    max: -20,
 +                    divisions: 10,
-+                    label: '${wake.energyDb.round()} dB',
-+                    onChanged: (v) => unawaited(ref
-+                        .read(wakeSettingsProvider.notifier)
-+                        .edit((saved) => saved.copyWith(energyDb: v))),
++                    label: wake.autoSensitivity
++                        ? '自动 ${(_liveGate ?? wake.energyDb).round()} dB'
++                        : '${wake.energyDb.round()} dB',
++                    onChanged: wake.autoSensitivity
++                        ? null
++                        : (v) => unawaited(ref
++                            .read(wakeSettingsProvider.notifier)
++                            .edit((saved) => saved.copyWith(energyDb: v))),
 +                  ),
 +                ],
 +              ),
@@ -131978,10 +132016,10 @@ index 00000000..e20f592d
 +final wakeSettingsProvider = NotifierProvider<WakeSettingsController, WakeSettings>(WakeSettingsController.new);
 diff --git a/app/lib/voice/wake_word.dart b/app/lib/voice/wake_word.dart
 new file mode 100644
-index 00000000..c1eaa0f8
+index 00000000..881fef00
 --- /dev/null
 +++ b/app/lib/voice/wake_word.dart
-@@ -0,0 +1,888 @@
+@@ -0,0 +1,895 @@
 +// 语音唤醒（常驻监听）: the switch, the recognizer and what a wake word does.
 +//
 +// Where each piece runs:
@@ -132435,6 +132473,13 @@ index 00000000..c1eaa0f8
 +    _quietSamples += bytes.length;
 +    if (_quietSamples < 9600) return; // 0.6 s of quiet ends what was said
 +    _closeUtterance();
++  }
++
++  /// 给设置页看的实时门槛：自动模式下返回当前真正生效的值，否则 null。
++  double? liveGate() {
++    final settings = ref.read(wakeSettingsProvider);
++    if (!settings.autoSensitivity) return null;
++    return _gate(settings);
 +  }
 +
 +  /// 当前该用的能量门槛：自动模式下贴着实测底噪走。
