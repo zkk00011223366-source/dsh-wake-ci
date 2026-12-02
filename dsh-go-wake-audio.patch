@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Wed, 02 Dec 2026 12:01:23 +0800
+Date: Wed, 02 Dec 2026 12:25:30 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 518 files changed, 39315 insertions(+), 2830 deletions(-)
+ 521 files changed, 39818 insertions(+), 2823 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -1284,6 +1284,352 @@ index 00000000..76593883
 +
 +    companion object {
 +        private const val ACTION_VOICE_CALL = "io.github.ccch1mneyyy.kongkong.action.VOICE_CALL"
++    }
++}
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/camera/CameraSelf.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/camera/CameraSelf.kt
+new file mode 100644
+index 00000000..8da029c1
+--- /dev/null
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/camera/CameraSelf.kt
+@@ -0,0 +1,340 @@
++package io.github.ccch1mneyyy.dsh_app.camera
++
++import android.annotation.SuppressLint
++import android.content.Context
++import android.content.pm.PackageManager
++import android.graphics.Color
++import android.graphics.drawable.GradientDrawable
++import android.hardware.camera2.CameraCaptureSession
++import android.hardware.camera2.CameraCharacteristics
++import android.hardware.camera2.CameraDevice
++import android.hardware.camera2.CameraManager
++import android.hardware.camera2.CaptureRequest
++import android.media.ImageReader
++import android.os.Build
++import android.os.Handler
++import android.os.HandlerThread
++import android.util.Size
++import android.view.Gravity
++import android.view.MotionEvent
++import android.view.Surface
++import android.view.SurfaceHolder
++import android.view.SurfaceView
++import android.view.View
++import android.view.WindowManager
++import android.widget.FrameLayout
++import android.widget.TextView
++import io.github.ccch1mneyyy.dsh_app.wake.WakeTrace
++import java.util.concurrent.atomic.AtomicBoolean
++import kotlin.math.abs
++import kotlin.math.roundToInt
++
++/**
++ * 通话里的自拍小窗：本地实时预览 + 可取一帧给模型。
++ *
++ * 一个原生悬浮窗（和通话条同一套 WindowManager 做法），里面是 SurfaceView 预览；
++ * 同一个相机会话挂一个 JPEG ImageReader，[grab] 返回最近一帧，不重新开关相机。
++ * 可拖动，松手贴边；位置记在 SharedPreferences 里。
++ */
++object CameraSelf {
++    private const val PREFS = "camera-self"
++    private const val KEY_X = "x"
++    private const val KEY_Y = "y"
++
++    private var window: Window? = null
++    private var front = true
++
++    /** 最近一帧（JPEG），[lastAt] 用来判断是不是新的。 */
++    @Volatile private var lastJpeg: ByteArray? = null
++    @Volatile private var lastAt = 0L
++
++    fun isRunning(): Boolean = window != null
++
++    fun isFront(): Boolean = front
++
++    /** 打开小窗并开始预览；没有相机权限或相机被占用返回 false。 */
++    fun show(context: Context, useFront: Boolean? = null): Boolean {
++        val want = useFront ?: context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
++            .getBoolean("front", true)
++        if (window != null) {
++            if (front == want) return true
++            flip()
++            return true
++        }
++        if (context.checkSelfPermission(android.Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
++            WakeTrace.log("camera-self: no permission")
++            return false
++        }
++        front = want
++        val w = Window(context.applicationContext)
++        if (!w.open(front)) {
++            WakeTrace.log("camera-self: open failed front=$front")
++            return false
++        }
++        window = w
++        return true
++    }
++
++    fun hide() {
++        window?.close()
++        window = null
++        lastJpeg = null
++        lastAt = 0L
++    }
++
++    fun flip(): Boolean {
++        val w = window ?: return false
++        front = !front
++        w.reopen(front)
++        return true
++    }
++
++    private fun rememberFront(context: Context) {
++        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean("front", front).apply()
++    }
++
++    /** 最近一帧，超过 [maxAgeMs] 就当作没有。 */
++    fun grab(maxAgeMs: Long = 4000): ByteArray? {
++        val bytes = lastJpeg ?: return null
++        if (System.currentTimeMillis() - lastAt > maxAgeMs) return null
++        return bytes
++    }
++
++    @SuppressLint("ClickableViewAccessibility")
++    private class Window(private val context: Context) {
++        private val manager = context.getSystemService(WindowManager::class.java)
++        private val px = context.resources.displayMetrics.density
++        private val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
++
++        private var root: FrameLayout? = null
++        private var lp: WindowManager.LayoutParams? = null
++        private var preview: SurfaceView? = null
++
++        private var thread: HandlerThread? = null
++        private var handler: Handler? = null
++        private var device: CameraDevice? = null
++        private var session: CameraCaptureSession? = null
++        private var reader: ImageReader? = null
++        private val closing = AtomicBoolean(false)
++
++        fun open(front: Boolean): Boolean {
++            val dm = context.resources.displayMetrics
++            val w = (dm.widthPixels * 0.30f).roundToInt()
++            val h = (w * 4f / 3f).roundToInt()
++            val params = WindowManager.LayoutParams(
++                w, h,
++                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
++                else @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE,
++                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
++                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
++                android.graphics.PixelFormat.TRANSLUCENT,
++            ).apply {
++                gravity = Gravity.TOP or Gravity.START
++                val margin = (12 * px).roundToInt()
++                x = prefs.getInt(KEY_X, dm.widthPixels - w - margin)
++                y = prefs.getInt(KEY_Y, (dm.heightPixels * 0.62f).roundToInt())
++                x = x.coerceIn(0, (dm.widthPixels - w).coerceAtLeast(0))
++                y = y.coerceIn(0, (dm.heightPixels - h).coerceAtLeast(0))
++            }
++            val view = FrameLayout(context)
++            val sv = SurfaceView(context)
++            view.addView(sv, FrameLayout.LayoutParams(-1, -1))
++            // 圆角靠一个覆盖层画边，SurfaceView 本身不能直接切圆角。
++            val flip = TextView(context).apply {
++                text = "⇄"
++                textSize = 16f
++                setTextColor(0xFFFFFFFF.toInt())
++                gravity = Gravity.CENTER
++                background = GradientDrawable().apply {
++                    setColor(0x66000000)
++                    cornerRadius = 18 * px
++                }
++                setOnClickListener { flip() }
++            }
++            view.addView(flip, FrameLayout.LayoutParams((36 * px).roundToInt(), (36 * px).roundToInt(), Gravity.TOP or Gravity.END).apply {
++                topMargin = (8 * px).roundToInt()
++                rightMargin = (8 * px).roundToInt()
++            })
++
++            val frame = View(context)
++            frame.background = GradientDrawable().apply {
++                setColor(Color.TRANSPARENT)
++                setStroke((2 * px).roundToInt(), 0x55FFFFFF)
++                cornerRadius = 20 * px
++            }
++            view.addView(frame, FrameLayout.LayoutParams(-1, -1))
++
++            root = view; lp = params; preview = sv
++            return try {
++                manager.addView(view, params)
++                attachDrag(view, params, w, h)
++                startCamera(front)
++            } catch (e: Exception) {
++                WakeTrace.log("camera-self: add failed ${e.javaClass.simpleName}")
++                close()
++                false
++            }
++        }
++
++        fun reopen(front: Boolean) {
++            stopCamera()
++            startCamera(front)
++            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean("front", front).apply()
++        }
++
++        fun close() {
++            closing.set(true)
++            stopCamera()
++            root?.let { runCatching { manager.removeView(it) } }
++            root = null
++            preview = null
++            lp = null
++        }
++
++        @SuppressLint("ClickableViewAccessibility")
++        private fun attachDrag(view: View, params: WindowManager.LayoutParams, w: Int, h: Int) {
++            var downX = 0f
++            var downY = 0f
++            var fromX = 0
++            var fromY = 0
++            var dragging = false
++            view.setOnTouchListener { _, e ->
++                when (e.actionMasked) {
++                    MotionEvent.ACTION_DOWN -> {
++                        downX = e.rawX; downY = e.rawY
++                        fromX = params.x; fromY = params.y
++                        dragging = false
++                    }
++                    MotionEvent.ACTION_MOVE -> {
++                        val dx = e.rawX - downX
++                        val dy = e.rawY - downY
++                        if (!dragging && (abs(dx) > 8 * px || abs(dy) > 8 * px)) dragging = true
++                        if (dragging) {
++                            val dm = context.resources.displayMetrics
++                            params.x = (fromX + dx).roundToInt().coerceIn(0, (dm.widthPixels - w).coerceAtLeast(0))
++                            params.y = (fromY + dy).roundToInt().coerceIn(0, (dm.heightPixels - h).coerceAtLeast(0))
++                            runCatching { manager.updateViewLayout(view, params) }
++                        }
++                    }
++                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
++                        if (dragging) {
++                            val dm = context.resources.displayMetrics
++                            // 贴边：离哪边近就贴哪边。
++                            val margin = (12 * px).roundToInt()
++                            params.x = if (params.x + w / 2 < dm.widthPixels / 2) margin else dm.widthPixels - w - margin
++                            runCatching { manager.updateViewLayout(view, params) }
++                            prefs.edit().putInt(KEY_X, params.x).putInt(KEY_Y, params.y).apply()
++                        }
++                    }
++                }
++                true
++            }
++        }
++
++        // ── 相机 ────────────────────────────────────────────────────────────
++
++        private fun startCamera(useFront: Boolean) {
++            closing.set(false)
++            val t = HandlerThread("camera-self").apply { start() }
++            thread = t
++            val h = Handler(t.looper)
++            handler = h
++            val cm = context.getSystemService(CameraManager::class.java) ?: return
++            val want = if (useFront) CameraCharacteristics.LENS_FACING_FRONT else CameraCharacteristics.LENS_FACING_BACK
++            val id = runCatching {
++                cm.cameraIdList.firstOrNull { cid ->
++                    cm.getCameraCharacteristics(cid).get(CameraCharacteristics.LENS_FACING) == want
++                }
++            }.getOrNull() ?: return
++
++            val holder: SurfaceHolder = preview?.holder ?: return
++            val size = sizeOf(cm, id, holder) ?: return
++            holder.setFixedSize(size.width, size.height)
++
++            val r = ImageReader.newInstance(size.width, size.height, android.graphics.ImageFormat.JPEG, 2)
++            r.setOnImageAvailableListener({ rd ->
++                runCatching {
++                    val img = rd.acquireLatestImage() ?: return@runCatching
++                    try {
++                        val buf = img.planes[0].buffer
++                        lastJpeg = ByteArray(buf.remaining()).also { buf.get(it) }
++                        lastAt = System.currentTimeMillis()
++                    } finally {
++                        img.close()
++                    }
++                }
++            }, h)
++            reader = r
++
++            val opened = java.util.concurrent.CountDownLatch(1)
++            runCatching {
++                cm.openCamera(id, object : CameraDevice.StateCallback() {
++                    override fun onOpened(dev: CameraDevice) {
++                        device = dev
++                        opened.countDown()
++                    }
++                    override fun onDisconnected(dev: CameraDevice) {
++                        runCatching { dev.close() }
++                        opened.countDown()
++                    }
++                    override fun onError(dev: CameraDevice, error: Int) {
++                        runCatching { dev.close() }
++                        opened.countDown()
++                    }
++                }, h)
++            }
++            if (!opened.await(3, java.util.concurrent.TimeUnit.SECONDS)) {
++                WakeTrace.log("camera-self: open timeout")
++                stopCamera()
++                return
++            }
++            val dev = device ?: return
++
++            holder.addCallback(object : SurfaceHolder.Callback {
++                override fun surfaceCreated(holder: SurfaceHolder) {
++                    startSession(dev, holder.surface, r.surface, h)
++                }
++                override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
++                override fun surfaceDestroyed(holder: SurfaceHolder) {}
++            })
++            if (holder.surface?.isValid == true) startSession(dev, holder.surface, r.surface, h)
++        }
++
++        private fun sizeOf(cm: CameraManager, id: String, holder: SurfaceHolder): Size? {
++            val map = runCatching { cm.getCameraCharacteristics(id).get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) }.getOrNull() ?: return null
++            val sizes = map.getOutputSizes(android.graphics.ImageFormat.JPEG) ?: return null
++            // 接近小窗比例的尺寸，别太大。
++            return sizes.filter { it.width <= 1280 }.minByOrNull { abs(it.width * 4 - it.height * 3) } ?: sizes.minByOrNull { it.width }
++        }
++
++        private fun startSession(dev: CameraDevice, previewSurface: Surface, stillSurface: Surface, h: Handler) {
++            if (closing.get() || session != null) return
++            runCatching {
++                @Suppress("DEPRECATION")
++                dev.createCaptureSession(listOf(previewSurface, stillSurface), object : CameraCaptureSession.StateCallback() {
++                    override fun onConfigured(s: CameraCaptureSession) {
++                        session = s
++                        val req = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
++                            addTarget(previewSurface)
++                            addTarget(stillSurface)
++                        }.build()
++                        runCatching { s.setRepeatingRequest(req, null, h) }
++                        WakeTrace.log("camera-self: preview $front")
++                    }
++                    override fun onConfigureFailed(s: CameraCaptureSession) {
++                        WakeTrace.log("camera-self: session failed")
++                    }
++                }, h)
++            }
++        }
++
++        private fun stopCamera() {
++            closing.set(true)
++            runCatching { session?.close() }; session = null
++            runCatching { device?.close() }; device = null
++            runCatching { reader?.close() }; reader = null
++            thread?.quitSafely(); thread = null
++            handler = null
++        }
 +    }
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveAlarm.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveAlarm.kt
@@ -6272,7 +6618,7 @@ index 6c701851..3d50e227 100644
          private val WRITES = setOf(FOCUS_TEXT, PhoneToolCatalog.TAP, PhoneToolCatalog.TYPE, PhoneToolCatalog.TAP_XY, PhoneToolCatalog.OPEN)
          /** An uncertain effect call tightens draft eligibility; it does not prove input was dispatched. */
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
-index 4a76535f..8b79a5b1 100644
+index 4a76535f..cb013821 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 @@ -1,8 +1,20 @@
@@ -7087,7 +7433,7 @@ index 4a76535f..8b79a5b1 100644
              "acknowledgeTaskInterruption" -> async(result) {
                  (call.argument<Any?>("batchToken") as? String)?.let(control::acknowledgeTaskInterruption) == true
              }
-@@ -237,9 +951,112 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -237,9 +951,120 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  if (enabled == null) result.success(false)
                  else async(result, shortControl = true) { control.setSkillSavePrompt(enabled) }
              }
@@ -7112,6 +7458,14 @@ index 4a76535f..8b79a5b1 100644
 +                else control.removeSkillTrace(name) { result.success(it) }
 +            }
 +            "wakeScreen" -> result.success(control.deviceUnlock.wakeScreen())
++            "cameraSelfShow" -> {
++                val front = (call.arguments as? Map<*, *>)?.get("front") as? Boolean
++                result.success(io.github.ccch1mneyyy.dsh_app.camera.CameraSelf.show(appContext, front))
++            }
++            "cameraSelfHide" -> { io.github.ccch1mneyyy.dsh_app.camera.CameraSelf.hide(); result.success(null) }
++            "cameraSelfFlip" -> result.success(io.github.ccch1mneyyy.dsh_app.camera.CameraSelf.flip())
++            "cameraSelfRunning" -> result.success(io.github.ccch1mneyyy.dsh_app.camera.CameraSelf.isRunning())
++            "cameraSelfGrab" -> result.success(io.github.ccch1mneyyy.dsh_app.camera.CameraSelf.grab())
 +            "lockPrefs" -> result.success(mapOf(
 +                "lockScreenOps" to control.lockScreenOpsOn(), "autoUnlock" to control.autoUnlockOn()))
 +            "setLockScreenOps" -> {
@@ -7200,7 +7554,7 @@ index 4a76535f..8b79a5b1 100644
              "discardSkillReplay" -> {
                  val args = call.arguments as? Map<*, *>
                  val id = args?.get("invocation") as? String
-@@ -249,6 +1066,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -249,6 +1074,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  result.success(if (removed) mapOf("kind" to "discarded") else replayRejected("stale"))
              }
              "setBackgroundPreview" -> result.success(control.preview.setEnabled(call.argument<Boolean>("enabled") == true))
@@ -7304,7 +7658,7 @@ index 4a76535f..8b79a5b1 100644
              "setBackgroundKeep" -> {
                  val selected = call.argument<String>("mode").orEmpty()
                  val enabled = call.argument<Boolean>("enabled") == true
-@@ -388,6 +1302,165 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -388,6 +1310,165 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          control.skillDrafts.clientCurrent(value.client) && control.skillDrafts.currentEpoch() == value.epoch &&
          value.origin.runtime.phoneSkillOriginCurrent(value.origin)
  
@@ -110613,7 +110967,7 @@ index 5d20631f..a0761fe5 100644
      ..writeln('> App 写在引擎里的环境快照，给排查问题用；已脱敏。生成时间：${_time(s.at)}。')
      ..writeln();
 diff --git a/app/lib/l10n/app_en.arb b/app/lib/l10n/app_en.arb
-index e1de7125..18e8d66e 100644
+index e1de7125..b99bc623 100644
 --- a/app/lib/l10n/app_en.arb
 +++ b/app/lib/l10n/app_en.arb
 @@ -3,8 +3,8 @@
@@ -111899,15 +112253,18 @@ index e1de7125..18e8d66e 100644
    "speechCallEndNoRecognizer": "A call needs a recognizer that takes recordings: sign in to DeepSeek, add an API key, or download the voice model",
    "speechCallEndBackground": "Calls end when the app goes to the background",
    "speechCallEndFailed": "Recording failed; the call has ended",
-@@ -5735,6 +5974,7 @@
+@@ -5735,6 +5974,10 @@
    "speechCallEarpiece": "Earpiece",
    "speechBackdropTitle": "Call background",
    "speechCallSettings": "Call settings",
++  "speechCallCameraOn": "Let him see",
++  "speechCallCameraOff": "Turn the camera off",
++  "speechCallCameraFailed": "Couldn’t open the camera: no permission, or another app is using it.",
 +  "speechCallFloat": "Floating window",
    "speechCallPause": "Pause before she answers",
    "speechCallPauseQuick": "Short",
    "speechCallPauseNormal": "Medium",
-@@ -5756,14 +5996,55 @@
+@@ -5756,14 +5999,55 @@
    "speechCallVisualRing": "Ring",
    "speechCallVisualMono": "Line",
    "speechCallVisualGlass": "Orb",
@@ -111966,7 +112323,7 @@ index e1de7125..18e8d66e 100644
    "hubStartPage": "Start page",
    "hubChatSuggestions": "Chat suggestions",
    "hubChatSuggestionsHint": "Show chat suggestions on the start page",
-@@ -5772,7 +6053,7 @@
+@@ -5772,7 +6056,7 @@
    "phoneStartupFailureStoppingDetail": "Startup failed; stopping. {reason}",
    "phoneStartupTokenTimeout": "Startup timed out: no startup token arrived within 180 seconds. Check the logs.",
    "phoneStartupPortNotReady": "The startup token arrived, but the local service port did not become ready. Check the logs.",
@@ -111975,7 +112332,7 @@ index e1de7125..18e8d66e 100644
    "stateStoragePermission": "No storage permission to save to Downloads",
    "stateDiagnosticsStorageFull": "Not enough storage to create the diagnostics bundle",
    "stateDiagnosticsExportFailed": "Couldn’t export diagnostics bundle",
-@@ -5866,7 +6147,7 @@
+@@ -5866,7 +6150,7 @@
    "stateArtifactText": "Text",
    "stateArtifactFile": "File",
    "statePrivateKeyTooLarge": "File is too large to be a private key",
@@ -111984,7 +112341,7 @@ index e1de7125..18e8d66e 100644
    "stateBotOperationFailed": "Couldn’t finish. Try again.",
    "stateBotMissing": "This host doesn’t have DS Bot",
    "stateHostAuthFailed": "Host authentication failed",
-@@ -5961,7 +6242,7 @@
+@@ -5961,7 +6245,7 @@
    "stateLoading": "Loading",
    "stateInventoryWaiting": "Waiting for dependencies",
    "stateInventoryConditional": "Conditional",
@@ -111993,7 +112350,7 @@ index e1de7125..18e8d66e 100644
    "stateBundleHeadless": "Headless",
    "stateConfigFile": "Configuration file",
    "stateGoalEmpty": "Goal can’t be empty",
-@@ -5985,10 +6266,10 @@
+@@ -5985,10 +6269,10 @@
    "stateRegistryDefault": "Default registry",
    "stateRegistryNpm": "Official npm registry",
    "stateRegistryMirror": "npmmirror mirror",
@@ -112006,7 +112363,7 @@ index e1de7125..18e8d66e 100644
    "statePluginNetworkFailed": "Can’t connect",
    "statePluginSourceUnreachable": "Can’t reach the plugin’s source website",
    "statePluginDownloadTimeout": "Download timed out",
-@@ -6125,8 +6406,8 @@
+@@ -6125,8 +6409,8 @@
    "stateGoalActionOffline": "{action}: Can’t reach the engine",
    "stateHostRemoteLabel": "{name} · Remote",
    "stateMarketHttpError": "Can’t open the plugin catalog (HTTP {status})",
@@ -112017,7 +112374,7 @@ index e1de7125..18e8d66e 100644
    "statePluginRegistryUnreachable": "Can’t reach the registry",
    "statePluginNamedRegistryUnreachable": "Can’t reach the registry ({registry})",
    "statePluginBuildsPending": "Needs approval: {builds}",
-@@ -6137,7 +6418,7 @@
+@@ -6137,7 +6421,7 @@
    "stateSafeSuspectPlugins": "{what}, suspected plugins: {plugins}",
    "stateSafePreflightFailed": "{what}, startup checks failed: {checks}",
    "stateListSeparator": ", ",
@@ -112026,7 +112383,7 @@ index e1de7125..18e8d66e 100644
    "stateScheduleCreatePrompt": "Create automation “{title}”: {rule}.\nCall schedule_create exactly once, using these arguments unchanged. Don’t run the task now.\n\n```json\n{args}\n```",
    "stateActionReason": "{action}: {reason}",
    "stateAlertPreviewRun": "Run: {value}",
-@@ -6157,15 +6438,15 @@
+@@ -6157,15 +6441,15 @@
    "systemActionsSubtitle": "Let the AI open apps and system pages for you. Turn it off anytime",
    "systemActionsReady": "On",
    "systemActionsWaitingEngine": "On, waiting for the local engine",
@@ -112045,7 +112402,7 @@ index e1de7125..18e8d66e 100644
    "systemActionsCanTitle": "What it can do",
    "systemActionsCanOpen": "Open an app or link",
    "systemActionsCanOpenHint": "Apps by package name, not by display name",
-@@ -6199,7 +6480,7 @@
+@@ -6199,7 +6483,7 @@
    "systemActionsDisclosureWhatTitle": "What it does",
    "systemActionsDisclosureWhatBody": "Opens apps or links, opens the calendar, dialer, share and navigation pages, sends notifications, writes the clipboard and hands steps back to you. Where this version has system reminders, it can also set alarms and timers.",
    "systemActionsDisclosureWhenTitle": "When",
@@ -112054,7 +112411,7 @@ index e1de7125..18e8d66e 100644
    "systemActionsDisclosureWhoTitle": "Who gets what",
    "systemActionsDisclosureWhoBody": "The outcome goes back into the chat and to the model you picked.",
    "systemActionsDisclosureNeverTitle": "What it never does",
-@@ -6207,7 +6488,7 @@
+@@ -6207,7 +6491,7 @@
    "systemActionsDisclosureStopTitle": "How to stop",
    "systemActionsDisclosureStopBody": "Turn it off here anytime. A hand-back prompt has a Stop button.",
    "systemActionsHandoffTitle": "Your turn",
@@ -112063,7 +112420,7 @@ index e1de7125..18e8d66e 100644
    "systemActionsHandoffFailed": "That didn't count. If the prompt is still here, press it again",
    "systemActionsResultOpened": "The page opened. Whether the job got done there isn't known.",
    "systemActionsResultContinued": "You pressed Continue. That only says you confirmed, not that anything in another app finished.",
-@@ -6216,7 +6497,7 @@
+@@ -6216,7 +6500,7 @@
    "systemActionsResultClipboard": "The text is on the clipboard.",
    "systemActionsResultUnknownDetail": "The system call may have gone out and the outcome is unknown. It won't be retried, so check for yourself.",
    "systemActionsResultUnsupported": "HarmonyOS doesn't support this action. Nothing ran.",
@@ -112072,7 +112429,7 @@ index e1de7125..18e8d66e 100644
    "systemActionsResultUnavailable": "System actions are off or can't connect right now. Nothing ran. See Settings > System actions.",
    "systemActionsResultStopped": "Stopped.",
    "systemActionsResultTimeout": "Timed out with no outcome.",
-@@ -6553,7 +6834,7 @@
+@@ -6553,7 +6837,7 @@
    "tavernStorybookShare": "Share the image",
    "tavernStorybookEarlier": "{count, plural, =1{1 earlier line is} other{{count} earlier lines are}} left out of the image; export the e-book for all of it.",
    "tavernStorybookEarlierShort": "… {count, plural, =1{1 line} other{{count} lines}} before this …",
@@ -112081,7 +112438,7 @@ index e1de7125..18e8d66e 100644
    "tavernStorybookContents": "Contents",
    "tavernStorybookChapter": "Chapter {n}",
    "tavernStorybookSaved": "Saved to photos",
-@@ -7382,17 +7663,17 @@
+@@ -7382,17 +7666,17 @@
    "updateFreeSpaceRetry": "Free up space and try again.",
    "updateSpaceRequired": "About {size} of free space needed. Free up space and try again.",
    "updateSettingsOpenFailed": "Couldn’t open system settings",
@@ -112103,7 +112460,7 @@ index e1de7125..18e8d66e 100644
    "updateIncompatible": "Incompatible with this phone",
    "updateIncompatibleMessage": "The package’s required Android version or processor architecture doesn’t match your phone.",
    "updatePackageCorrupt": "Package is damaged",
-@@ -7407,7 +7688,7 @@
+@@ -7407,7 +7691,7 @@
    "updateNewVersionFound": "New version available",
    "updateReleaseNotes": "What’s new",
    "updateNoReleaseNotes": "No release notes for this version.",
@@ -112112,7 +112469,7 @@ index e1de7125..18e8d66e 100644
    "updateNoCompatiblePackage": "No package for this phone",
    "updateDownloading": "Downloading",
    "updateDownloadSource": "Via {source}",
-@@ -7418,7 +7699,7 @@
+@@ -7418,7 +7702,7 @@
    "updateConfirmInstallNote": "Confirm installation in the system prompt",
    "updatePackageDownloaded": "Package downloaded",
    "updateReadyToInstall": "Verified and ready to install.",
@@ -112121,7 +112478,7 @@ index e1de7125..18e8d66e 100644
    "updateAllowInstallMessage": "Turn on “Install unknown apps” in system settings. Installation resumes when you return.",
    "updateOpenReleasePage": "Open release page",
    "updateUpdateNow": "Update now",
-@@ -7440,10 +7721,10 @@
+@@ -7440,10 +7724,10 @@
    "updateNoPackage": "No package for this release yet. Check the release page.",
    "updateDownloadingPercent": "Downloading {percent}%",
    "usageStatsTitle": "Send anonymous usage stats",
@@ -112134,7 +112491,7 @@ index e1de7125..18e8d66e 100644
    "usageUpgradeLearn": "Learn more",
    "usageUpgradeOff": "Turn off",
    "viewArtifactSaved": "Saved to {value}",
-@@ -7485,7 +7766,7 @@
+@@ -7485,7 +7769,7 @@
    "viewBalanceChecking": "Checking balance…",
    "viewBalanceCheckFailed": "Can’t check balance right now",
    "viewBalanceNoAlert": "Off",
@@ -112143,7 +112500,7 @@ index e1de7125..18e8d66e 100644
    "viewBalanceTurnOff": "Turn off",
    "viewBalanceBelow": "Below {value}",
    "viewBalanceAlert": "Low balance alert",
-@@ -7616,7 +7897,7 @@
+@@ -7616,7 +7900,7 @@
    "viewTipSettingsSearch": "Long-press Settings in the sidebar to search settings",
    "viewTipQuickPanel": "Swipe left on a chat to open the quick panel",
    "viewTipFolderNewChat": "Long-press a folder in the sidebar to start a chat inside it",
@@ -112152,7 +112509,7 @@ index e1de7125..18e8d66e 100644
    "viewTipPasteImage": "Screenshots and stickers from your keyboard can go straight into the composer",
    "viewTipLauncher": "Long-press the app icon to ask by voice or start a new chat",
    "viewTipPetBubble": "When the pet pops a bubble, tap it to jump to the chat that's waiting",
-@@ -7625,7 +7906,7 @@
+@@ -7625,7 +7909,7 @@
    "viewTipImageZoom": "In the image viewer, double-tap or pinch to zoom; long-press to save",
    "viewTipQueuedRecall": "A queued message can be pulled back into the composer to edit",
    "viewTipKeyboard": "With a keyboard: Ctrl+Enter sends, Esc twice stops",
@@ -112161,7 +112518,7 @@ index e1de7125..18e8d66e 100644
    "viewTipShareSelect": "When sharing a chat, long-press and slide to pick several messages at once",
    "viewTipChartDrag": "Drag across a chart in a reply to read each point",
    "viewTipCopyPath": "Long-press a file in a changes card to copy its path",
-@@ -7695,7 +7976,7 @@
+@@ -7695,7 +7979,7 @@
    "viewModelManageProviders": "Manage providers",
    "viewContinuePrompt": "Continue the chat attached here:",
    "viewContinueRange": "Turns {first}–{second} of {third, plural, =1{1 turn} other{{third} turns}}",
@@ -112170,7 +112527,7 @@ index e1de7125..18e8d66e 100644
    "viewContinueUser": "\n## User\n\n",
    "viewImageCount": "{count, plural, =1{1 image} other{{count} images}}",
    "viewContinueAttachments": "\n(Attachments: {value})\n",
-@@ -7711,11 +7992,11 @@
+@@ -7711,11 +7995,11 @@
    "viewShareNoPermission": "No storage permission. Couldn’t save.",
    "viewShareOpenFailed": "Couldn’t open share sheet",
    "viewShareLinkFailed": "Couldn’t create link. Try again later.",
@@ -112184,7 +112541,7 @@ index e1de7125..18e8d66e 100644
    "viewShareWebHint": "Opens in any browser, even offline",
    "viewShareMarkdownHint": "Plain text, readable anywhere",
    "viewShareLinkHint": "End-to-end encrypted. The server can’t see your content.",
-@@ -7753,8 +8034,8 @@
+@@ -7753,8 +8037,8 @@
    "viewTemplateGlass": "Glass",
    "viewTemplateCard": "Card",
    "viewShareProjectQr": "Project QR code",
@@ -112195,7 +112552,7 @@ index e1de7125..18e8d66e 100644
    "viewShareSteps": "{count, plural, =1{1 step} other{{count} steps}}",
    "viewShareWebSearch": "Web search",
    "viewShareOpenPage": "Open web page",
-@@ -7932,6 +8213,7 @@
+@@ -7932,6 +8216,7 @@
    "wallpaperBlur": "Blur",
    "wallpaperLighten": "Lighten",
    "wallpaperDim": "Dim",
@@ -112203,7 +112560,7 @@ index e1de7125..18e8d66e 100644
    "wallpaperReplace": "Replace picture",
    "wallpaperPreview": "Preview",
    "wallpaperFooter": "Shown on home, in chats and in the drawer. Lighten applies in light mode, Dim in dark mode; text always stays clear. PNG, JPEG or WebP, up to 15 MB.",
-@@ -8018,7 +8300,7 @@
+@@ -8018,7 +8303,7 @@
    "workshopAbout": "About",
    "workshopNoDescription": "The author didn't write a description.",
    "workshopSource": "Source",
@@ -112213,7 +112570,7 @@ index e1de7125..18e8d66e 100644
    "workshopUpdateTo": "Update to {version}",
    "workshopInstalledWithdrawn": "The version you installed has been withdrawn. It still works; update if a newer version is listed, otherwise consider removing it.",
 diff --git a/app/lib/l10n/app_zh.arb b/app/lib/l10n/app_zh.arb
-index ec1a316d..e392132b 100644
+index ec1a316d..f6a92f55 100644
 --- a/app/lib/l10n/app_zh.arb
 +++ b/app/lib/l10n/app_zh.arb
 @@ -3,8 +3,8 @@
@@ -113796,15 +114153,18 @@ index ec1a316d..e392132b 100644
    "speechCallEndNoRecognizer": "通话需要能识别录音的方式：登录 DeepSeek 账号、填 API Key，或下载语音模型",
    "speechCallEndBackground": "切到后台时通话会结束",
    "speechCallEndFailed": "录音出错，通话已结束",
-@@ -11200,6 +11641,7 @@
+@@ -11200,6 +11641,10 @@
    "speechCallEarpiece": "听筒",
    "speechBackdropTitle": "通话背景",
    "speechCallSettings": "通话设置",
++  "speechCallCameraOn": "让他看见",
++  "speechCallCameraOff": "关掉摄像头",
++  "speechCallCameraFailed": "打不开相机：没有权限，或被别的应用占用。",
 +  "speechCallFloat": "悬浮窗",
    "speechCallPause": "停顿多久算说完",
    "speechCallPauseQuick": "快",
    "speechCallPauseNormal": "适中",
-@@ -11221,8 +11663,49 @@
+@@ -11221,8 +11666,49 @@
    "speechCallVisualRing": "光环",
    "speechCallVisualMono": "细线",
    "speechCallVisualGlass": "光球",
@@ -113855,7 +114215,7 @@ index ec1a316d..e392132b 100644
    "@starPromptTitle": {
      "description": "The star prompt's first line. hours is the whole hours of use so far, rounded down; 0 is half an hour (the first ask comes after 30 minutes). The word joiner keeps the ~ on the line of the word before it.",
      "placeholders": {
-@@ -11236,7 +11719,7 @@
+@@ -11236,7 +11722,7 @@
    "starPromptStar": "去 GitHub 点 Star",
    "starPromptDone": "已经点过啦",
    "starPromptLater": "下次再说",
@@ -113864,7 +114224,7 @@ index ec1a316d..e392132b 100644
    "hubStartPage": "起始页",
    "hubChatSuggestions": "聊天建议",
    "hubChatSuggestionsHint": "显示起始页的聊天建议",
-@@ -11252,7 +11735,7 @@
+@@ -11252,7 +11738,7 @@
    },
    "phoneStartupTokenTimeout": "启动等待已超时（180 秒内未收到启动标记），请查看日志",
    "phoneStartupPortNotReady": "已收到启动标记，但本机服务端口尚未就绪，请查看日志",
@@ -113873,7 +114233,7 @@ index ec1a316d..e392132b 100644
    "stateStoragePermission": "没有存储权限，存不进「下载」",
    "stateDiagnosticsStorageFull": "存储空间不足，没能生成诊断包",
    "stateDiagnosticsExportFailed": "没能导出诊断包",
-@@ -11346,7 +11829,7 @@
+@@ -11346,7 +11832,7 @@
    "stateArtifactText": "文本",
    "stateArtifactFile": "文件",
    "statePrivateKeyTooLarge": "文件太大，不像是私钥",
@@ -113882,7 +114242,7 @@ index ec1a316d..e392132b 100644
    "stateBotOperationFailed": "没能完成操作，再试一次",
    "stateBotMissing": "这台主机没有 DS Bot",
    "stateHostAuthFailed": "没能通过主机的验证",
-@@ -11441,7 +11924,7 @@
+@@ -11441,7 +11927,7 @@
    "stateLoading": "加载中",
    "stateInventoryWaiting": "等待依赖",
    "stateInventoryConditional": "条件启用",
@@ -113891,7 +114251,7 @@ index ec1a316d..e392132b 100644
    "stateBundleHeadless": "无界面运行",
    "stateConfigFile": "配置文件",
    "stateGoalEmpty": "目标不能为空",
-@@ -11465,10 +11948,10 @@
+@@ -11465,10 +11951,10 @@
    "stateRegistryDefault": "默认安装源",
    "stateRegistryNpm": "npm 官方源",
    "stateRegistryMirror": "npmmirror 镜像",
@@ -113904,7 +114264,7 @@ index ec1a316d..e392132b 100644
    "statePluginNetworkFailed": "网络连不上",
    "statePluginSourceUnreachable": "连不上插件源码所在的网站",
    "statePluginDownloadTimeout": "下载超时",
-@@ -11491,7 +11974,7 @@
+@@ -11491,7 +11977,7 @@
    "statePluginBuildApproval": "构建脚本等待允许",
    "statePluginAlreadyInstalled": "已经装过了",
    "statePluginUninstallFirst": "换版本需先卸载",
@@ -113913,7 +114273,7 @@ index ec1a316d..e392132b 100644
    "statePluginNoEntry": "这个包没有插件入口，已撤销安装",
    "statePluginInUse": "插件正在被使用",
    "statePluginHasDependents": "有其他插件依赖它",
-@@ -11855,7 +12338,7 @@
+@@ -11855,7 +12341,7 @@
        }
      }
    },
@@ -113922,7 +114282,7 @@ index ec1a316d..e392132b 100644
    "@statePluginRuntimeIncompatible": {
      "placeholders": {
        "version": {
-@@ -11863,7 +12346,7 @@
+@@ -11863,7 +12349,7 @@
        }
      }
    },
@@ -113931,7 +114291,7 @@ index ec1a316d..e392132b 100644
    "@statePluginRequiredVersion": {
      "placeholders": {
        "wanted": {
-@@ -11952,7 +12435,7 @@
+@@ -11952,7 +12438,7 @@
      }
    },
    "stateListSeparator": "、",
@@ -113940,7 +114300,7 @@ index ec1a316d..e392132b 100644
    "@stateSafeRepairPrompt": {
      "placeholders": {
        "what": {
-@@ -12047,15 +12530,15 @@
+@@ -12047,15 +12533,15 @@
    "systemActionsSubtitle": "让 AI 帮你打开应用和系统页面，随时可以关",
    "systemActionsReady": "已开启",
    "systemActionsWaitingEngine": "已开启，等本机引擎启动",
@@ -113959,7 +114319,7 @@ index ec1a316d..e392132b 100644
    "systemActionsCanTitle": "能做的",
    "systemActionsCanOpen": "打开应用或链接",
    "systemActionsCanOpenHint": "应用要写包名，不能按名字找",
-@@ -12089,7 +12572,7 @@
+@@ -12089,7 +12575,7 @@
    "systemActionsDisclosureWhatTitle": "能做什么",
    "systemActionsDisclosureWhatBody": "打开应用或链接，打开日历、拨号、分享、导航界面，发通知，写剪贴板，把步骤交还给你。这个版本开通了系统提醒时，还能设闹钟和计时器。",
    "systemActionsDisclosureWhenTitle": "什么时候做",
@@ -113968,7 +114328,7 @@ index ec1a316d..e392132b 100644
    "systemActionsDisclosureWhoTitle": "发给谁",
    "systemActionsDisclosureWhoBody": "动作的结果会回到对话，发给你选的模型。",
    "systemActionsDisclosureNeverTitle": "不会做什么",
-@@ -12097,7 +12580,7 @@
+@@ -12097,7 +12583,7 @@
    "systemActionsDisclosureStopTitle": "怎么停",
    "systemActionsDisclosureStopBody": "随时在这里关掉。交还提示可以点停止。",
    "systemActionsHandoffTitle": "轮到你来操作",
@@ -113977,7 +114337,7 @@ index ec1a316d..e392132b 100644
    "systemActionsHandoffFailed": "这次没算上，提示如果还在可以再点一次",
    "systemActionsResultOpened": "已打开界面，还没确认里面的事办完。",
    "systemActionsResultContinued": "你点了继续。这只说明你确认了，不代表其他应用里的操作完成了。",
-@@ -12106,7 +12589,7 @@
+@@ -12106,7 +12592,7 @@
    "systemActionsResultClipboard": "文字已写入剪贴板。",
    "systemActionsResultUnknownDetail": "系统调用可能已经发出，结果未知。不会自动重试，请自己看一下实际状态。",
    "systemActionsResultUnsupported": "鸿蒙版不支持这个动作，没有执行。",
@@ -113986,7 +114346,7 @@ index ec1a316d..e392132b 100644
    "systemActionsResultUnavailable": "系统操作没开或暂时连不上，没有执行。到「设置 → 系统操作」看看。",
    "systemActionsResultStopped": "已停止。",
    "systemActionsResultTimeout": "等待超时，没有结果。",
-@@ -12789,7 +13272,7 @@
+@@ -12789,7 +13275,7 @@
        }
      }
    },
@@ -113995,7 +114355,7 @@ index ec1a316d..e392132b 100644
    "tavernStorybookContents": "目录",
    "tavernStorybookChapter": "第 {n} 章",
    "@tavernStorybookChapter": {
-@@ -14579,17 +15062,17 @@
+@@ -14579,17 +15065,17 @@
      }
    },
    "updateSettingsOpenFailed": "没能打开系统设置",
@@ -114017,7 +114377,7 @@ index ec1a316d..e392132b 100644
    "updateIncompatible": "和这台手机不兼容",
    "updateIncompatibleMessage": "安装包要求的系统版本或处理器架构和手机不符。",
    "updatePackageCorrupt": "安装包已损坏",
-@@ -14628,7 +15111,7 @@
+@@ -14628,7 +15114,7 @@
    "updateNewVersionFound": "发现新版本",
    "updateReleaseNotes": "更新内容",
    "updateNoReleaseNotes": "这个版本没有写更新说明。",
@@ -114026,7 +114386,7 @@ index ec1a316d..e392132b 100644
    "updateNoCompatiblePackage": "没有适合本机的安装包",
    "updateDownloading": "正在下载",
    "updateDownloadSource": "经由 {source}",
-@@ -14646,7 +15129,7 @@
+@@ -14646,7 +15132,7 @@
    "updateConfirmInstallNote": "在系统弹窗里确认安装",
    "updatePackageDownloaded": "安装包已下载",
    "updateReadyToInstall": "校验通过，可以安装了。",
@@ -114035,7 +114395,7 @@ index ec1a316d..e392132b 100644
    "updateAllowInstallMessage": "在系统设置里打开「安装未知应用」，回来后自动继续。",
    "updateOpenReleasePage": "打开发布页",
    "updateUpdateNow": "立即更新",
-@@ -14655,7 +15138,7 @@
+@@ -14655,7 +15141,7 @@
    "updateSystemInstallerFailed": "没能打开系统安装器",
    "updateExportApk": "导出安装包",
    "updateExportApkTitle": "导出安装包？",
@@ -114044,7 +114404,7 @@ index ec1a316d..e392132b 100644
    "updateExportApkDone": "已存到 下载/{path}",
    "@updateExportApkDone": {
      "placeholders": {
-@@ -14689,10 +15172,10 @@
+@@ -14689,10 +15175,10 @@
      }
    },
    "usageStatsTitle": "发送匿名使用统计",
@@ -114057,7 +114417,7 @@ index ec1a316d..e392132b 100644
    "usageUpgradeLearn": "了解",
    "usageUpgradeOff": "关闭",
    "viewArtifactSaved": "已存到 {value}",
-@@ -15392,7 +15875,7 @@
+@@ -15392,7 +15878,7 @@
    "viewTipSettingsSearch": "长按侧栏的设置键，可以直接搜索设置项",
    "viewTipQuickPanel": "在对话页向左滑，打开快捷入口",
    "viewTipFolderNewChat": "长按侧栏的文件夹，可以直接在里面开新对话",
@@ -114066,7 +114426,7 @@ index ec1a316d..e392132b 100644
    "viewTipPasteImage": "输入法里的截图和贴图，可以直接贴进输入框",
    "viewTipLauncher": "长按桌面图标，可以直接语音提问或开新对话",
    "viewTipPetBubble": "宠物冒泡时点一下，就跳到等你的那个对话",
-@@ -15401,7 +15884,7 @@
+@@ -15401,7 +15887,7 @@
    "viewTipImageZoom": "看图时双击放大、双指缩放，长按可以保存",
    "viewTipQueuedRecall": "排队中的消息可以撤回到输入框再改",
    "viewTipKeyboard": "接了键盘：Ctrl+Enter 发送，连按两次 Esc 停止",
@@ -114075,7 +114435,7 @@ index ec1a316d..e392132b 100644
    "viewTipShareSelect": "分享对话时长按再滑动，可以一次选中多条消息",
    "viewTipChartDrag": "回复里的图表可以左右拖动，看每个点的数值",
    "viewTipCopyPath": "改动卡里长按某个文件，可以复制它的路径",
-@@ -15571,7 +16054,7 @@
+@@ -15571,7 +16057,7 @@
        }
      }
    },
@@ -114084,7 +114444,7 @@ index ec1a316d..e392132b 100644
    "@viewContinueHeader": {
      "placeholders": {
        "value": {
-@@ -15608,7 +16091,7 @@
+@@ -15608,7 +16094,7 @@
    "viewShareNoPermission": "没有存储权限，没能保存",
    "viewShareOpenFailed": "没能打开分享",
    "viewShareLinkFailed": "没能生成链接，稍后再试",
@@ -114093,7 +114453,7 @@ index ec1a316d..e392132b 100644
    "@viewShareLinkText": {
      "placeholders": {
        "first": {
-@@ -15636,7 +16119,7 @@
+@@ -15636,7 +16122,7 @@
        }
      }
    },
@@ -114102,7 +114462,7 @@ index ec1a316d..e392132b 100644
    "viewShareWebHint": "任何浏览器都能打开，不用联网",
    "viewShareMarkdownHint": "纯文本，随处可读",
    "viewShareLinkHint": "端到端加密，服务器看不到内容",
-@@ -15719,8 +16202,8 @@
+@@ -15719,8 +16205,8 @@
    "viewTemplateGlass": "玻璃",
    "viewTemplateCard": "卡片",
    "viewShareProjectQr": "项目主页二维码",
@@ -114113,7 +114473,7 @@ index ec1a316d..e392132b 100644
    "viewShareSteps": "{count} 步",
    "@viewShareSteps": {
      "placeholders": {
-@@ -15740,7 +16223,7 @@
+@@ -15740,7 +16226,7 @@
    "viewShareWorkflow": "工作流",
    "viewSharePlugin": "调用插件",
    "viewShareStars": "星标",
@@ -114122,7 +114482,7 @@ index ec1a316d..e392132b 100644
    "@viewSharePluginTitle": {
      "placeholders": {
        "value": {
-@@ -16257,6 +16740,7 @@
+@@ -16257,6 +16743,7 @@
    "wallpaperBlur": "模糊",
    "wallpaperLighten": "提亮",
    "wallpaperDim": "压暗",
@@ -114130,7 +114490,7 @@ index ec1a316d..e392132b 100644
    "wallpaperReplace": "更换图片",
    "wallpaperPreview": "预览",
    "wallpaperFooter": "用于首页、对话和抽屉。提亮在浅色模式、压暗在深色模式下各自生效，文字始终清晰。PNG、JPEG、WebP，15 MB 以内",
-@@ -16275,7 +16759,7 @@
+@@ -16275,7 +16762,7 @@
    "wallpaperSampleNote": "傍晚降温明显，带一件薄外套。",
    "wallpaperSampleTool": "查了 3 个天气来源",
    "searchKwWallpaper": "背景,背景图,聊天背景,自定义背景,换背景,模糊,壁纸图片",
@@ -114139,7 +114499,7 @@ index ec1a316d..e392132b 100644
    "webSshAppOnly": "经 SSH 隧道的地址只能在 App 内打开",
    "webRelayUnavailable": "经 DSH Remote 中转时打不开网页版，请在那台电脑上打开",
    "webSshHost": "SSH 主机",
-@@ -16364,7 +16848,7 @@
+@@ -16364,7 +16851,7 @@
    "workshopAbout": "简介",
    "workshopNoDescription": "作者没有写简介。",
    "workshopSource": "来源",
@@ -114149,7 +114509,7 @@ index ec1a316d..e392132b 100644
      "placeholders": {
        "version": {
 diff --git a/app/lib/l10n/gen/app_localizations.dart b/app/lib/l10n/gen/app_localizations.dart
-index 05ad2de7..a3ee2440 100644
+index 05ad2de7..ca5a7e67 100644
 --- a/app/lib/l10n/gen/app_localizations.dart
 +++ b/app/lib/l10n/gen/app_localizations.dart
 @@ -113,13 +113,13 @@ abstract class L10n {
@@ -117097,10 +117457,28 @@ index 05ad2de7..a3ee2440 100644
    String get speechCallEndNoRecognizerSignedIn;
  
    /// No description provided for @speechCallEndNoRecognizer.
-@@ -34502,6 +35936,12 @@ abstract class L10n {
+@@ -34502,6 +35936,30 @@ abstract class L10n {
    /// **'通话设置'**
    String get speechCallSettings;
  
++  /// No description provided for @speechCallCameraOn.
++  ///
++  /// In zh, this message translates to:
++  /// **'让他看见'**
++  String get speechCallCameraOn;
++
++  /// No description provided for @speechCallCameraOff.
++  ///
++  /// In zh, this message translates to:
++  /// **'关掉摄像头'**
++  String get speechCallCameraOff;
++
++  /// No description provided for @speechCallCameraFailed.
++  ///
++  /// In zh, this message translates to:
++  /// **'打不开相机：没有权限，或被别的应用占用。'**
++  String get speechCallCameraFailed;
++
 +  /// No description provided for @speechCallFloat.
 +  ///
 +  /// In zh, this message translates to:
@@ -117110,7 +117488,7 @@ index 05ad2de7..a3ee2440 100644
    /// No description provided for @speechCallPause.
    ///
    /// In zh, this message translates to:
-@@ -34628,16 +36068,262 @@ abstract class L10n {
+@@ -34628,16 +36086,262 @@ abstract class L10n {
    /// **'光球'**
    String get speechCallVisualGlass;
  
@@ -117374,7 +117752,7 @@ index 05ad2de7..a3ee2440 100644
    String starPromptTitle(int hours);
  
    /// No description provided for @starPromptBody.
-@@ -34673,7 +36359,7 @@ abstract class L10n {
+@@ -34673,7 +36377,7 @@ abstract class L10n {
    /// No description provided for @starSettingsTitle.
    ///
    /// In zh, this message translates to:
@@ -117383,7 +117761,7 @@ index 05ad2de7..a3ee2440 100644
    String get starSettingsTitle;
  
    /// No description provided for @hubStartPage.
-@@ -34727,7 +36413,7 @@ abstract class L10n {
+@@ -34727,7 +36431,7 @@ abstract class L10n {
    /// No description provided for @stateDiagnosticsSubject.
    ///
    /// In zh, this message translates to:
@@ -117392,7 +117770,7 @@ index 05ad2de7..a3ee2440 100644
    String get stateDiagnosticsSubject;
  
    /// No description provided for @stateStoragePermission.
-@@ -35291,7 +36977,7 @@ abstract class L10n {
+@@ -35291,7 +36995,7 @@ abstract class L10n {
    /// No description provided for @stateBotTeamBusy.
    ///
    /// In zh, this message translates to:
@@ -117401,7 +117779,7 @@ index 05ad2de7..a3ee2440 100644
    String get stateBotTeamBusy;
  
    /// No description provided for @stateBotOperationFailed.
-@@ -35861,7 +37547,7 @@ abstract class L10n {
+@@ -35861,7 +37565,7 @@ abstract class L10n {
    /// No description provided for @stateBundleBuiltIn.
    ///
    /// In zh, this message translates to:
@@ -117410,7 +117788,7 @@ index 05ad2de7..a3ee2440 100644
    String get stateBundleBuiltIn;
  
    /// No description provided for @stateBundleHeadless.
-@@ -36005,7 +37691,7 @@ abstract class L10n {
+@@ -36005,7 +37709,7 @@ abstract class L10n {
    /// No description provided for @statePluginIncompatible.
    ///
    /// In zh, this message translates to:
@@ -117419,7 +117797,7 @@ index 05ad2de7..a3ee2440 100644
    String get statePluginIncompatible;
  
    /// No description provided for @statePluginInstallCancelled.
-@@ -36023,7 +37709,7 @@ abstract class L10n {
+@@ -36023,7 +37727,7 @@ abstract class L10n {
    /// No description provided for @statePluginIncompatibleTitle.
    ///
    /// In zh, this message translates to:
@@ -117428,7 +117806,7 @@ index 05ad2de7..a3ee2440 100644
    String get statePluginIncompatibleTitle;
  
    /// No description provided for @statePluginNetworkFailed.
-@@ -36161,7 +37847,7 @@ abstract class L10n {
+@@ -36161,7 +37865,7 @@ abstract class L10n {
    /// No description provided for @statePluginInvalid.
    ///
    /// In zh, this message translates to:
@@ -117437,7 +117815,7 @@ index 05ad2de7..a3ee2440 100644
    String get statePluginInvalid;
  
    /// No description provided for @statePluginNoEntry.
-@@ -36845,13 +38531,13 @@ abstract class L10n {
+@@ -36845,13 +38549,13 @@ abstract class L10n {
    /// No description provided for @statePluginRuntimeIncompatible.
    ///
    /// In zh, this message translates to:
@@ -117453,7 +117831,7 @@ index 05ad2de7..a3ee2440 100644
    String statePluginRequiredVersion(String wanted, String current);
  
    /// No description provided for @statePluginRegistryUnreachable.
-@@ -36917,7 +38603,7 @@ abstract class L10n {
+@@ -36917,7 +38621,7 @@ abstract class L10n {
    /// No description provided for @stateSafeRepairPrompt.
    ///
    /// In zh, this message translates to:
@@ -117462,7 +117840,7 @@ index 05ad2de7..a3ee2440 100644
    String stateSafeRepairPrompt(String what);
  
    /// No description provided for @stateScheduleCreatePrompt.
-@@ -37037,7 +38723,7 @@ abstract class L10n {
+@@ -37037,7 +38741,7 @@ abstract class L10n {
    /// No description provided for @systemActionsOffScreen.
    ///
    /// In zh, this message translates to:
@@ -117471,7 +117849,7 @@ index 05ad2de7..a3ee2440 100644
    String get systemActionsOffScreen;
  
    /// No description provided for @systemActionsConnecting.
-@@ -37079,13 +38765,13 @@ abstract class L10n {
+@@ -37079,13 +38783,13 @@ abstract class L10n {
    /// No description provided for @systemActionsOnScreenTitle.
    ///
    /// In zh, this message translates to:
@@ -117487,7 +117865,7 @@ index 05ad2de7..a3ee2440 100644
    String get systemActionsOnScreenBody;
  
    /// No description provided for @systemActionsCanTitle.
-@@ -37289,7 +38975,7 @@ abstract class L10n {
+@@ -37289,7 +38993,7 @@ abstract class L10n {
    /// No description provided for @systemActionsDisclosureWhenBody.
    ///
    /// In zh, this message translates to:
@@ -117496,7 +117874,7 @@ index 05ad2de7..a3ee2440 100644
    String get systemActionsDisclosureWhenBody;
  
    /// No description provided for @systemActionsDisclosureWhoTitle.
-@@ -37337,7 +39023,7 @@ abstract class L10n {
+@@ -37337,7 +39041,7 @@ abstract class L10n {
    /// No description provided for @systemActionsHandoffNote.
    ///
    /// In zh, this message translates to:
@@ -117505,7 +117883,7 @@ index 05ad2de7..a3ee2440 100644
    String get systemActionsHandoffNote;
  
    /// No description provided for @systemActionsHandoffFailed.
-@@ -37391,7 +39077,7 @@ abstract class L10n {
+@@ -37391,7 +39095,7 @@ abstract class L10n {
    /// No description provided for @systemActionsResultOffScreen.
    ///
    /// In zh, this message translates to:
@@ -117514,7 +117892,7 @@ index 05ad2de7..a3ee2440 100644
    String get systemActionsResultOffScreen;
  
    /// No description provided for @systemActionsResultUnavailable.
-@@ -39413,7 +41099,7 @@ abstract class L10n {
+@@ -39413,7 +41117,7 @@ abstract class L10n {
    /// No description provided for @tavernStorybookMadeWith.
    ///
    /// In zh, this message translates to:
@@ -117523,7 +117901,7 @@ index 05ad2de7..a3ee2440 100644
    String get tavernStorybookMadeWith;
  
    /// No description provided for @tavernStorybookContents.
-@@ -44387,7 +46073,7 @@ abstract class L10n {
+@@ -44387,7 +46091,7 @@ abstract class L10n {
    /// No description provided for @updateSettingsOpenFailedMessage.
    ///
    /// In zh, this message translates to:
@@ -117532,7 +117910,7 @@ index 05ad2de7..a3ee2440 100644
    String get updateSettingsOpenFailedMessage;
  
    /// No description provided for @updateInstallCancelled.
-@@ -44423,13 +46109,13 @@ abstract class L10n {
+@@ -44423,13 +46127,13 @@ abstract class L10n {
    /// No description provided for @updateSignatureMismatchMessage.
    ///
    /// In zh, this message translates to:
@@ -117548,7 +117926,7 @@ index 05ad2de7..a3ee2440 100644
    String get updateWrongPackage;
  
    /// No description provided for @updateWrongPackageMessage.
-@@ -44447,7 +46133,7 @@ abstract class L10n {
+@@ -44447,7 +46151,7 @@ abstract class L10n {
    /// No description provided for @updateDowngradeBlockedMessage.
    ///
    /// In zh, this message translates to:
@@ -117557,7 +117935,7 @@ index 05ad2de7..a3ee2440 100644
    String get updateDowngradeBlockedMessage;
  
    /// No description provided for @updateIncompatible.
-@@ -44537,7 +46223,7 @@ abstract class L10n {
+@@ -44537,7 +46241,7 @@ abstract class L10n {
    /// No description provided for @updateInstallKeepsData.
    ///
    /// In zh, this message translates to:
@@ -117566,7 +117944,7 @@ index 05ad2de7..a3ee2440 100644
    String get updateInstallKeepsData;
  
    /// No description provided for @updateNoCompatiblePackage.
-@@ -44603,7 +46289,7 @@ abstract class L10n {
+@@ -44603,7 +46307,7 @@ abstract class L10n {
    /// No description provided for @updateAllowInstall.
    ///
    /// In zh, this message translates to:
@@ -117575,7 +117953,7 @@ index 05ad2de7..a3ee2440 100644
    String get updateAllowInstall;
  
    /// No description provided for @updateAllowInstallMessage.
-@@ -44657,7 +46343,7 @@ abstract class L10n {
+@@ -44657,7 +46361,7 @@ abstract class L10n {
    /// No description provided for @updateExportApkMessage.
    ///
    /// In zh, this message translates to:
@@ -117584,7 +117962,7 @@ index 05ad2de7..a3ee2440 100644
    String get updateExportApkMessage;
  
    /// No description provided for @updateExportApkDone.
-@@ -44735,7 +46421,7 @@ abstract class L10n {
+@@ -44735,7 +46439,7 @@ abstract class L10n {
    /// No description provided for @usageStatsSection.
    ///
    /// In zh, this message translates to:
@@ -117593,7 +117971,7 @@ index 05ad2de7..a3ee2440 100644
    String get usageStatsSection;
  
    /// No description provided for @usageStatsFooter.
-@@ -44753,7 +46439,7 @@ abstract class L10n {
+@@ -44753,7 +46457,7 @@ abstract class L10n {
    /// No description provided for @usageUpgradeNotice.
    ///
    /// In zh, this message translates to:
@@ -117602,7 +117980,7 @@ index 05ad2de7..a3ee2440 100644
    String get usageUpgradeNotice;
  
    /// No description provided for @usageUpgradeLearn.
-@@ -45791,7 +47477,7 @@ abstract class L10n {
+@@ -45791,7 +47495,7 @@ abstract class L10n {
    /// No description provided for @viewTipSwitchHost.
    ///
    /// In zh, this message translates to:
@@ -117611,7 +117989,7 @@ index 05ad2de7..a3ee2440 100644
    String get viewTipSwitchHost;
  
    /// No description provided for @viewTipPasteImage.
-@@ -45845,7 +47531,7 @@ abstract class L10n {
+@@ -45845,7 +47549,7 @@ abstract class L10n {
    /// No description provided for @viewTipShareIn.
    ///
    /// In zh, this message translates to:
@@ -117620,7 +117998,7 @@ index 05ad2de7..a3ee2440 100644
    String get viewTipShareIn;
  
    /// No description provided for @viewTipShareSelect.
-@@ -46265,7 +47951,7 @@ abstract class L10n {
+@@ -46265,7 +47969,7 @@ abstract class L10n {
    /// No description provided for @viewContinueHeader.
    ///
    /// In zh, this message translates to:
@@ -117629,7 +118007,7 @@ index 05ad2de7..a3ee2440 100644
    String viewContinueHeader(String value);
  
    /// No description provided for @viewContinueUser.
-@@ -46361,7 +48047,7 @@ abstract class L10n {
+@@ -46361,7 +48065,7 @@ abstract class L10n {
    /// No description provided for @viewShareLinkText.
    ///
    /// In zh, this message translates to:
@@ -117638,7 +118016,7 @@ index 05ad2de7..a3ee2440 100644
    String viewShareLinkText(String first, String second);
  
    /// No description provided for @viewShareEmpty.
-@@ -46385,7 +48071,7 @@ abstract class L10n {
+@@ -46385,7 +48089,7 @@ abstract class L10n {
    /// No description provided for @viewShareFileHint.
    ///
    /// In zh, this message translates to:
@@ -117647,7 +118025,7 @@ index 05ad2de7..a3ee2440 100644
    String get viewShareFileHint;
  
    /// No description provided for @viewShareWebHint.
-@@ -46613,13 +48299,13 @@ abstract class L10n {
+@@ -46613,13 +48317,13 @@ abstract class L10n {
    /// No description provided for @viewShareBrandLine.
    ///
    /// In zh, this message translates to:
@@ -117663,7 +118041,7 @@ index 05ad2de7..a3ee2440 100644
    String get viewShareBrandLineNoQr;
  
    /// No description provided for @viewShareSteps.
-@@ -46697,7 +48383,7 @@ abstract class L10n {
+@@ -46697,7 +48401,7 @@ abstract class L10n {
    /// No description provided for @viewSharePluginTitle.
    ///
    /// In zh, this message translates to:
@@ -117672,7 +118050,7 @@ index 05ad2de7..a3ee2440 100644
    String viewSharePluginTitle(String value);
  
    /// No description provided for @viewShareInstallCommand.
-@@ -47684,6 +49370,12 @@ abstract class L10n {
+@@ -47684,6 +49388,12 @@ abstract class L10n {
    /// **'压暗'**
    String get wallpaperDim;
  
@@ -117685,7 +118063,7 @@ index 05ad2de7..a3ee2440 100644
    /// No description provided for @wallpaperReplace.
    ///
    /// In zh, this message translates to:
-@@ -47795,7 +49487,7 @@ abstract class L10n {
+@@ -47795,7 +49505,7 @@ abstract class L10n {
    /// No description provided for @webTitle.
    ///
    /// In zh, this message translates to:
@@ -117694,7 +118072,7 @@ index 05ad2de7..a3ee2440 100644
    String get webTitle;
  
    /// No description provided for @webSshAppOnly.
-@@ -48203,7 +49895,7 @@ abstract class L10n {
+@@ -48203,7 +49913,7 @@ abstract class L10n {
    /// No description provided for @workshopMinApp.
    ///
    /// In zh, this message translates to:
@@ -117704,7 +118082,7 @@ index 05ad2de7..a3ee2440 100644
  
    /// No description provided for @workshopInstalledVersion.
 diff --git a/app/lib/l10n/gen/app_localizations_en.dart b/app/lib/l10n/gen/app_localizations_en.dart
-index 546fef86..18848a0f 100644
+index 546fef86..da61c845 100644
 --- a/app/lib/l10n/gen/app_localizations_en.dart
 +++ b/app/lib/l10n/gen/app_localizations_en.dart
 @@ -21,10 +21,10 @@ class L10nEn extends L10n {
@@ -119053,245 +119431,247 @@ index 546fef86..18848a0f 100644
 +
 +  @override
 +  String get teachPause => 'Pause';
++
++  @override
++  String get teachEnd => 'End demo';
++
++  @override
++  String get teachCorrect => 'Correct this step';
++
++  @override
++  String get teachCorrectHint => 'What did this step actually do? It goes into the skill (secrets are not saved)';
++
++  @override
++  String get teachClarify => 'What does this step mean?';
++
++  @override
++  String get teachClarifyHint => 'One line, e.g. this is where the address is chosen';
  
    @override
 -  String phoneTaskWaiting(int taskId) {
 -    return 'Task $taskId · Waiting for resources';
 -  }
-+  String get teachEnd => 'End demo';
++  String get teachDraftFallback => 'The model gave no usable draft, so the on-device version was saved as pending';
  
    @override
 -  String phoneTaskWaitingApp(String packageName, int seconds) {
 -    return 'Waiting for app $packageName · $seconds seconds elapsed.';
 -  }
-+  String get teachCorrect => 'Correct this step';
++  String get teachDraftMake => 'Make a draft skill (on device)';
  
    @override
 -  String phoneTaskWaitingUnknown(int seconds) {
 -    return 'Waiting for the interface (app identity unconfirmed) · $seconds seconds elapsed.';
 -  }
-+  String get teachCorrectHint => 'What did this step actually do? It goes into the skill (secrets are not saved)';
++  String get teachDraftSaved => 'Draft saved under Pending; it enters the skill library only after you accept it';
  
    @override
 -  String phoneTaskWaitingScreen(String screen, int seconds) {
 -    return 'Waiting for $screen · $seconds seconds elapsed.';
--  }
-+  String get teachClarify => 'What does this step mean?';
- 
-   @override
--  String get phoneTaskMainResource => 'the main screen';
-+  String get teachClarifyHint => 'One line, e.g. this is where the address is chosen';
- 
-   @override
--  String get phoneTaskBackgroundResource => 'the background screen';
-+  String get teachDraftFallback => 'The model gave no usable draft, so the on-device version was saved as pending';
- 
-   @override
--  String get phoneInterruptionTitle => 'Previous phone tasks did not confirm completion';
-+  String get teachDraftMake => 'Make a draft skill (on device)';
- 
-   @override
--  String get phoneInterruptionLoading => 'Reading interrupted task records…';
-+  String get teachDraftSaved => 'Draft saved under Pending; it enters the skill library only after you accept it';
- 
-   @override
--  String get phoneInterruptionStorageError =>
--      'Task completion records could not be saved or read. Retry; this does not mean background resources were released.';
 +  String get teachPending => 'Pending drafts';
- 
-   @override
--  String phoneInterruptionHint(int count) {
--    return '$count tasks were interrupted or could not save completion. Actions may already have taken effect. Check first. Acknowledging only confirms you saw this notice; it does not resume actions or prove background resources were released.';
++
++  @override
 +  String teachPendingSub(String count) {
 +    return '$count; not used by the model until accepted';
    }
  
    @override
--  String get phoneInterruptionAcknowledge => 'I checked the interruption notice';
+-  String get phoneTaskMainResource => 'the main screen';
 +  String get teachAccept => 'Accept';
  
    @override
--  String get phoneInterruptionRetry => 'Retry saving or reading';
+-  String get phoneTaskBackgroundResource => 'the background screen';
 +  String get teachDrop => 'Discard';
  
    @override
--  String get phoneInterruptionActionFailed => 'Task records are not confirmed yet. Please retry.';
+-  String get phoneInterruptionTitle => 'Previous phone tasks did not confirm completion';
 +  String get teachAccepted => 'Added to the skill library';
  
    @override
--  String get phoneLocalOcrTitle => 'Text recognition';
+-  String get phoneInterruptionLoading => 'Reading interrupted task records…';
 +  String get teachAcceptFailed => 'Accept failed';
  
    @override
--  String get phoneLocalOcrUnknown => 'This setting could not be read. Refresh and try again.';
+-  String get phoneInterruptionStorageError =>
+-      'Task completion records could not be saved or read. Retry; this does not mean background resources were released.';
 +  String get teachReviewing => 'Review steps';
+ 
+   @override
+-  String phoneInterruptionHint(int count) {
+-    return '$count tasks were interrupted or could not save completion. Actions may already have taken effect. Check first. Acknowledging only confirms you saw this notice; it does not resume actions or prove background resources were released.';
++  String teachReviewingSub(int count) {
++    return '$count steps; delete any you don\'t need';
+   }
+ 
+   @override
+-  String get phoneInterruptionAcknowledge => 'I checked the interruption notice';
++  String get teachDiscard => 'Discard';
+ 
+   @override
+-  String get phoneInterruptionRetry => 'Retry saving or reading';
++  String get teachSaveSkill => 'Save as skill';
+ 
+   @override
+-  String get phoneInterruptionActionFailed => 'Task records are not confirmed yet. Please retry.';
++  String get teachSaved => 'Skill saved';
+ 
+   @override
+-  String get phoneLocalOcrTitle => 'Text recognition';
++  String teachSaveFailed(String reason) {
++    return 'Save failed: $reason';
++  }
+ 
+   @override
+-  String get phoneLocalOcrUnknown => 'This setting could not be read. Refresh and try again.';
++  String get teachPaused => 'Paused';
  
    @override
 -  String get phoneLocalOcrDisclosure =>
 -      'Recognition runs on this device. Screenshots and text are not sent to Google; Google’s SDK collects usage statistics such as device model, app version and processing time.';
-+  String teachReviewingSub(int count) {
-+    return '$count steps; delete any you don\'t need';
++  String teachPausedSub(int count) {
++    return '$count steps recorded; try it yourself before resuming';
 +  }
  
    @override
 -  String get phoneLocalOcrDetails =>
 -      'Enabled by default. While off, text recognition requests do not trigger SDK loading or initialization. Remote pairing initializes the shared SDK separately when its scanner opens; it does not enable text recognition. Screenshots and recognized text may be sent to your configured model. Turning this off prevents new local recognition; work already started may still finish. It does not uninstall the SDK or promise to clear or stop sending previously accumulated SDK statistics.';
-+  String get teachDiscard => 'Discard';
++  String get teachResume => 'Resume';
  
    @override
 -  String get phoneBackgroundParallelTitle => 'Background task limit';
-+  String get teachSaveSkill => 'Save as skill';
++  String get memoryTitle => 'Memory';
  
    @override
 -  String phoneBackgroundParallelStatus(int configured, int effective, int held) {
 -    return 'Configured: $configured · Available limit: $effective · Occupied: $held';
-+  String get teachSaved => 'Skill saved';
-+
-+  @override
-+  String teachSaveFailed(String reason) {
-+    return 'Save failed: $reason';
-   }
- 
-   @override
--  String get phoneBackgroundParallelDescription =>
--      'A lower limit keeps existing tasks. New tasks still wait for apps and the main screen to become available.';
-+  String get teachPaused => 'Paused';
- 
-   @override
--  String phoneBackgroundParallelChoice(int limit) {
--    return '$limit background task slots';
-+  String teachPausedSub(int count) {
-+    return '$count steps recorded; try it yourself before resuming';
-   }
- 
-   @override
--  String get phoneBackgroundParallelOff => 'The background channel is off. Saving this preference does not turn it on.';
-+  String get teachResume => 'Resume';
- 
-   @override
--  String get phoneBackgroundParallelUnsupported => 'Background operation is unavailable on this device.';
-+  String get memoryTitle => 'Memory';
- 
-   @override
--  String get phoneBackgroundParallelConnection => 'A connection is required before a new background task can start.';
+-  }
 +  String get memoryNote =>
 +      'The AI stores things worth remembering here as it chats and works; you can add entries manually. Passwords, codes and card numbers are never written.';
  
    @override
--  String get phoneBackgroundParallelBusy =>
--      'The background channel is being prepared or maintained. New tasks cannot start yet.';
+-  String get phoneBackgroundParallelDescription =>
+-      'A lower limit keeps existing tasks. New tasks still wait for apps and the main screen to become available.';
 +  String get memorySearchHint => 'Search memories';
  
    @override
--  String get phoneGateRetest => 'Check this channel again';
+-  String phoneBackgroundParallelChoice(int limit) {
+-    return '$limit background task slots';
+-  }
 +  String get memorySearchEmpty => 'No matching memory';
+ 
+   @override
+-  String get phoneBackgroundParallelOff => 'The background channel is off. Saving this preference does not turn it on.';
++  String get memoryAddTitle => 'Add one';
+ 
+   @override
+-  String get phoneBackgroundParallelUnsupported => 'Background operation is unavailable on this device.';
++  String get memoryAddHint => 'What to remember, e.g. Girlfriend\'s birthday is May 20';
+ 
+   @override
+-  String get phoneBackgroundParallelConnection => 'A connection is required before a new background task can start.';
++  String get memoryEmpty => 'No memories yet';
+ 
+   @override
+-  String get phoneBackgroundParallelBusy =>
+-      'The background channel is being prepared or maintained. New tasks cannot start yet.';
++  String memorySaveFailed(String reason) {
++    return 'Save failed: $reason';
++  }
+ 
+   @override
+-  String get phoneGateRetest => 'Check this channel again';
++  String get memoryEditTitle => 'Edit memory';
  
    @override
 -  String get phoneBackgroundParallelSerial =>
 -      'This connection supports one background slot. Your preference remains saved.';
-+  String get memoryAddTitle => 'Add one';
++  String get teachAiSummarize => 'Draft with AI';
  
    @override
 -  String get phoneSkillBundlePublishedUnverified =>
 -      'The files were published, but full verification has not succeeded. Do not save again.';
-+  String get memoryAddHint => 'What to remember, e.g. Girlfriend\'s birthday is May 20';
++  String get teachAiQueued => 'Kongkong is organizing the steps into a skill; check the chat for the result';
  
    @override
 -  String get phoneSkillBundleUnknown =>
 -      'The save result is not confirmed. Files may already have been written. Do not save again.';
-+  String get memoryEmpty => 'No memories yet';
++  String get teachAiSendFailed => 'Not sent; go back to the chat and retry';
  
    @override
 -  String phoneSkillBundleRevision(String revision) {
 -    return 'Route revision: $revision';
-+  String memorySaveFailed(String reason) {
-+    return 'Save failed: $reason';
-   }
+-  }
++  String get teachNoSession => 'No open chat; open one first';
  
    @override
 -  String get phoneSkillReplayReview => 'Review phone route';
-+  String get memoryEditTitle => 'Edit memory';
++  String get proactiveTitle => 'Proactive rules';
  
    @override
 -  String get phoneSkillReplaySourceChanged =>
 -      'The local session or connection changed. Select the route again from the current local conversation.';
-+  String get teachAiSummarize => 'Draft with AI';
++  String get proactiveNote =>
++      'Kongkong\'s rule book: instructions you write in plain words. Whatever time you write, it acts at that time: reminders, calls, checking in.';
  
    @override
 -  String get phoneSkillReplayUnavailable =>
 -      'This route is not available for controlled execution on this phone. The ordinary skill template remains available.';
-+  String get teachAiQueued => 'Kongkong is organizing the steps into a skill; check the chat for the result';
++  String get proactiveAddTitle => 'Add rule';
  
    @override
 -  String get phoneSkillReplayConfirm => 'I have reviewed this route and the app selected for this use.';
-+  String get teachAiSendFailed => 'Not sent; go back to the chat and retry';
++  String get proactiveEmpty => 'No rules yet; write one';
  
    @override
 -  String get phoneSkillReplayToComposer => 'Insert into this conversation';
-+  String get teachNoSession => 'No open chat; open one first';
++  String proactiveConditionScreen(int n) {
++    return 'Phone used over $n minutes';
++  }
  
    @override
 -  String phoneSkillReplayStartText(String request) {
 -    return 'A phone route has been selected and reviewed locally. Call only mcp__phone__replay with $request. If unavailable or refused, hand back to the user/model; do not replay it as ordinary actions.';
-+  String get proactiveTitle => 'Proactive rules';
-+
-+  @override
-+  String get proactiveNote =>
-+      'Kongkong\'s rule book: instructions you write in plain words. Whatever time you write, it acts at that time: reminders, calls, checking in.';
-+
-+  @override
-+  String get proactiveAddTitle => 'Add rule';
-+
-+  @override
-+  String get proactiveEmpty => 'No rules yet; write one';
-+
-+  @override
-+  String proactiveConditionScreen(int n) {
-+    return 'Phone used over $n minutes';
++  String proactiveConditionIdle(int n) {
++    return 'No chat with Kongkong for $n hours';
    }
  
    @override
 -  String get phoneSkillReplayQueue => 'Send route (queue)';
-+  String proactiveConditionIdle(int n) {
-+    return 'No chat with Kongkong for $n hours';
-+  }
- 
-   @override
--  String get phoneSkillReplayQueued =>
--      'The route message was accepted or queued. This does not mean the route has executed successfully.';
 +  String proactiveConditionDaily(int n) {
 +    return 'Every day at $n';
 +  }
  
    @override
--  String get phoneSkillReplaySendUncertain =>
--      'Delivery of the route message was not confirmed. It has not been prepared or replayed again. Check the original conversation.';
+-  String get phoneSkillReplayQueued =>
+-      'The route message was accepted or queued. This does not mean the route has executed successfully.';
 +  String get proactiveActionPopup => 'Popup reminder';
  
    @override
--  String get phoneIosServiceTitle => 'iOS automation service';
+-  String get phoneSkillReplaySendUncertain =>
+-      'Delivery of the route message was not confirmed. It has not been prepared or replayed again. Check the original conversation.';
 +  String get proactiveActionNotify => 'Send notification';
+ 
+   @override
+-  String get phoneIosServiceTitle => 'iOS automation service';
++  String get proactiveActionVoiceCall => 'Start a voice call';
  
    @override
 -  String get phoneIosServiceHint =>
 -      'Starts on demand after approval and stops when the task ends, closing the system’s “Automation Running” indicator.';
-+  String get proactiveActionVoiceCall => 'Start a voice call';
- 
-   @override
--  String get phoneIosSetupHint => 'Keep LocalDevVPN connected. On first use, allow control for 30 minutes.';
 +  String get proactiveTextLabel => 'What to say';
  
    @override
--  String get phoneIosReturnHint =>
--      'Return to this conversation when the task finishes, then stop the phone-control service.';
+-  String get phoneIosSetupHint => 'Keep LocalDevVPN connected. On first use, allow control for 30 minutes.';
 +  String get proactiveTextHint =>
 +      'Write the whole rule in plain words, e.g. \"If I haven\'t talked to you for a day, call me\"; \"If I use Douyin over an hour, remind me to rest\".';
  
    @override
--  String get phoneIosNeedsSetup => 'The runner is not ready. Check the local engine and developer setup.';
+-  String get phoneIosReturnHint =>
+-      'Return to this conversation when the task finishes, then stop the phone-control service.';
 +  String get proactiveUsageAccessTitle => 'Enable usage access';
-+
-+  @override
+ 
+   @override
+-  String get phoneIosNeedsSetup => 'The runner is not ready. Check the local engine and developer setup.';
 +  String get proactiveUsageAccessSub =>
 +      'Screen-time detection needs this permission; enable it in system settings and come back';
  
@@ -120082,17 +120462,26 @@ index 546fef86..18848a0f 100644
  
    @override
    String get speechCallEndNoRecognizer =>
-@@ -19818,6 +20607,9 @@ class L10nEn extends L10n {
+@@ -19818,6 +20607,18 @@ class L10nEn extends L10n {
    @override
    String get speechCallSettings => 'Call settings';
  
++  @override
++  String get speechCallCameraOn => 'Let him see';
++
++  @override
++  String get speechCallCameraOff => 'Turn the camera off';
++
++  @override
++  String get speechCallCameraFailed => 'Couldn’t open the camera: no permission, or another app is using it.';
++
 +  @override
 +  String get speechCallFloat => 'Floating window';
 +
    @override
    String get speechCallPause => 'Pause before she answers';
  
-@@ -19883,24 +20675,153 @@ class L10nEn extends L10n {
+@@ -19883,24 +20684,153 @@ class L10nEn extends L10n {
    @override
    String get speechCallVisualGlass => 'Orb';
  
@@ -120250,7 +120639,7 @@ index 546fef86..18848a0f 100644
  
    @override
    String get starPromptPlea => 'Pretty please~ It really matters!!';
-@@ -19915,7 +20836,7 @@ class L10nEn extends L10n {
+@@ -19915,7 +20845,7 @@ class L10nEn extends L10n {
    String get starPromptLater => 'Maybe later';
  
    @override
@@ -120259,7 +120648,7 @@ index 546fef86..18848a0f 100644
  
    @override
    String get hubStartPage => 'Start page';
-@@ -19946,7 +20867,7 @@ class L10nEn extends L10n {
+@@ -19946,7 +20876,7 @@ class L10nEn extends L10n {
        'The startup token arrived, but the local service port did not become ready. Check the logs.';
  
    @override
@@ -120268,7 +120657,7 @@ index 546fef86..18848a0f 100644
  
    @override
    String get stateStoragePermission => 'No storage permission to save to Downloads';
-@@ -20228,7 +21149,7 @@ class L10nEn extends L10n {
+@@ -20228,7 +21158,7 @@ class L10nEn extends L10n {
    String get statePrivateKeyTooLarge => 'File is too large to be a private key';
  
    @override
@@ -120277,7 +120666,7 @@ index 546fef86..18848a0f 100644
  
    @override
    String get stateBotOperationFailed => 'Couldn’t finish. Try again.';
-@@ -20518,7 +21439,7 @@ class L10nEn extends L10n {
+@@ -20518,7 +21448,7 @@ class L10nEn extends L10n {
    String get stateInventoryConditional => 'Conditional';
  
    @override
@@ -120286,7 +120675,7 @@ index 546fef86..18848a0f 100644
  
    @override
    String get stateBundleHeadless => 'Headless';
-@@ -20590,7 +21511,7 @@ class L10nEn extends L10n {
+@@ -20590,7 +21520,7 @@ class L10nEn extends L10n {
    String get stateRegistryMirror => 'npmmirror mirror';
  
    @override
@@ -120295,7 +120684,7 @@ index 546fef86..18848a0f 100644
  
    @override
    String get statePluginInstallCancelled => 'Installation cancelled';
-@@ -20599,7 +21520,7 @@ class L10nEn extends L10n {
+@@ -20599,7 +21529,7 @@ class L10nEn extends L10n {
    String get statePluginNoChanges => 'Nothing was changed';
  
    @override
@@ -120304,7 +120693,7 @@ index 546fef86..18848a0f 100644
  
    @override
    String get statePluginNetworkFailed => 'Can’t connect';
-@@ -21142,12 +22063,12 @@ class L10nEn extends L10n {
+@@ -21142,12 +22072,12 @@ class L10nEn extends L10n {
  
    @override
    String statePluginRuntimeIncompatible(String version) {
@@ -120319,7 +120708,7 @@ index 546fef86..18848a0f 100644
    }
  
    @override
-@@ -21198,7 +22119,7 @@ class L10nEn extends L10n {
+@@ -21198,7 +22128,7 @@ class L10nEn extends L10n {
  
    @override
    String stateSafeRepairPrompt(String what) {
@@ -120328,7 +120717,7 @@ index 546fef86..18848a0f 100644
    }
  
    @override
-@@ -21275,7 +22196,7 @@ class L10nEn extends L10n {
+@@ -21275,7 +22205,7 @@ class L10nEn extends L10n {
    String get systemActionsWaitingEngine => 'On, waiting for the local engine';
  
    @override
@@ -120337,7 +120726,7 @@ index 546fef86..18848a0f 100644
  
    @override
    String get systemActionsConnecting => 'Connecting';
-@@ -21296,11 +22217,11 @@ class L10nEn extends L10n {
+@@ -21296,11 +22226,11 @@ class L10nEn extends L10n {
    String get systemActionsRemoteHint => 'System actions only work in the local engine\'s chats';
  
    @override
@@ -120351,7 +120740,7 @@ index 546fef86..18848a0f 100644
  
    @override
    String get systemActionsCanTitle => 'What it can do';
-@@ -21407,7 +22328,7 @@ class L10nEn extends L10n {
+@@ -21407,7 +22337,7 @@ class L10nEn extends L10n {
  
    @override
    String get systemActionsDisclosureWhenBody =>
@@ -120360,7 +120749,7 @@ index 546fef86..18848a0f 100644
  
    @override
    String get systemActionsDisclosureWhoTitle => 'Who gets what';
-@@ -21433,7 +22354,7 @@ class L10nEn extends L10n {
+@@ -21433,7 +22363,7 @@ class L10nEn extends L10n {
  
    @override
    String get systemActionsHandoffNote =>
@@ -120369,7 +120758,7 @@ index 546fef86..18848a0f 100644
  
    @override
    String get systemActionsHandoffFailed => 'That didn\'t count. If the prompt is still here, press it again';
-@@ -21463,7 +22384,7 @@ class L10nEn extends L10n {
+@@ -21463,7 +22393,7 @@ class L10nEn extends L10n {
    String get systemActionsResultUnsupported => 'HarmonyOS doesn\'t support this action. Nothing ran.';
  
    @override
@@ -120378,7 +120767,7 @@ index 546fef86..18848a0f 100644
  
    @override
    String get systemActionsResultUnavailable =>
-@@ -22630,7 +23551,7 @@ class L10nEn extends L10n {
+@@ -22630,7 +23560,7 @@ class L10nEn extends L10n {
    }
  
    @override
@@ -120387,7 +120776,7 @@ index 546fef86..18848a0f 100644
  
    @override
    String get tavernStorybookContents => 'Contents';
-@@ -25490,7 +26411,7 @@ class L10nEn extends L10n {
+@@ -25490,7 +26420,7 @@ class L10nEn extends L10n {
  
    @override
    String get updateSettingsOpenFailedMessage =>
@@ -120396,7 +120785,7 @@ index 546fef86..18848a0f 100644
  
    @override
    String get updateInstallCancelled => 'Installation cancelled';
-@@ -25510,10 +26431,10 @@ class L10nEn extends L10n {
+@@ -25510,10 +26440,10 @@ class L10nEn extends L10n {
  
    @override
    String get updateSignatureMismatchMessage =>
@@ -120409,7 +120798,7 @@ index 546fef86..18848a0f 100644
  
    @override
    String get updateWrongPackageMessage => 'The wrong file was downloaded and deleted. Try again later.';
-@@ -25522,7 +26443,7 @@ class L10nEn extends L10n {
+@@ -25522,7 +26452,7 @@ class L10nEn extends L10n {
    String get updateDowngradeBlocked => 'Can’t install an older version';
  
    @override
@@ -120418,7 +120807,7 @@ index 546fef86..18848a0f 100644
  
    @override
    String get updateIncompatible => 'Incompatible with this phone';
-@@ -25575,7 +26496,7 @@ class L10nEn extends L10n {
+@@ -25575,7 +26505,7 @@ class L10nEn extends L10n {
    String get updateNoReleaseNotes => 'No release notes for this version.';
  
    @override
@@ -120427,7 +120816,7 @@ index 546fef86..18848a0f 100644
  
    @override
    String get updateNoCompatiblePackage => 'No package for this phone';
-@@ -25610,7 +26531,7 @@ class L10nEn extends L10n {
+@@ -25610,7 +26540,7 @@ class L10nEn extends L10n {
    String get updateReadyToInstall => 'Verified and ready to install.';
  
    @override
@@ -120436,7 +120825,7 @@ index 546fef86..18848a0f 100644
  
    @override
    String get updateAllowInstallMessage =>
-@@ -25684,7 +26605,7 @@ class L10nEn extends L10n {
+@@ -25684,7 +26614,7 @@ class L10nEn extends L10n {
    String get usageStatsTitle => 'Send anonymous usage stats';
  
    @override
@@ -120445,7 +120834,7 @@ index 546fef86..18848a0f 100644
  
    @override
    String get usageStatsFooter =>
-@@ -25694,7 +26615,7 @@ class L10nEn extends L10n {
+@@ -25694,7 +26624,7 @@ class L10nEn extends L10n {
    String get usageNoticeBody => 'No chats or personal info.\nTurn off anytime.';
  
    @override
@@ -120454,7 +120843,7 @@ index 546fef86..18848a0f 100644
  
    @override
    String get usageUpgradeLearn => 'Learn more';
-@@ -25839,7 +26760,7 @@ class L10nEn extends L10n {
+@@ -25839,7 +26769,7 @@ class L10nEn extends L10n {
    String get viewBalanceNoAlert => 'Off';
  
    @override
@@ -120463,7 +120852,7 @@ index 546fef86..18848a0f 100644
  
    @override
    String get viewBalanceTurnOff => 'Turn off';
-@@ -26425,7 +27346,7 @@ class L10nEn extends L10n {
+@@ -26425,7 +27355,7 @@ class L10nEn extends L10n {
    String get viewTipFolderNewChat => 'Long-press a folder in the sidebar to start a chat inside it';
  
    @override
@@ -120472,7 +120861,7 @@ index 546fef86..18848a0f 100644
  
    @override
    String get viewTipPasteImage => 'Screenshots and stickers from your keyboard can go straight into the composer';
-@@ -26452,7 +27373,7 @@ class L10nEn extends L10n {
+@@ -26452,7 +27382,7 @@ class L10nEn extends L10n {
    String get viewTipKeyboard => 'With a keyboard: Ctrl+Enter sends, Esc twice stops';
  
    @override
@@ -120481,7 +120870,7 @@ index 546fef86..18848a0f 100644
  
    @override
    String get viewTipShareSelect => 'When sharing a chat, long-press and slide to pick several messages at once';
-@@ -26693,7 +27614,7 @@ class L10nEn extends L10n {
+@@ -26693,7 +27623,7 @@ class L10nEn extends L10n {
  
    @override
    String viewContinueHeader(String value) {
@@ -120490,7 +120879,7 @@ index 546fef86..18848a0f 100644
    }
  
    @override
-@@ -26748,7 +27669,7 @@ class L10nEn extends L10n {
+@@ -26748,7 +27678,7 @@ class L10nEn extends L10n {
  
    @override
    String viewShareLinkText(String first, String second) {
@@ -120499,7 +120888,7 @@ index 546fef86..18848a0f 100644
    }
  
    @override
-@@ -26767,7 +27688,7 @@ class L10nEn extends L10n {
+@@ -26767,7 +27697,7 @@ class L10nEn extends L10n {
    }
  
    @override
@@ -120508,7 +120897,7 @@ index 546fef86..18848a0f 100644
  
    @override
    String get viewShareWebHint => 'Opens in any browser, even offline';
-@@ -26895,10 +27816,10 @@ class L10nEn extends L10n {
+@@ -26895,10 +27825,10 @@ class L10nEn extends L10n {
    String get viewShareProjectQr => 'Project QR code';
  
    @override
@@ -120521,7 +120910,7 @@ index 546fef86..18848a0f 100644
  
    @override
    String viewShareSteps(int count) {
-@@ -27559,6 +28480,9 @@ class L10nEn extends L10n {
+@@ -27559,6 +28489,9 @@ class L10nEn extends L10n {
    @override
    String get wallpaperDim => 'Dim';
  
@@ -120531,7 +120920,7 @@ index 546fef86..18848a0f 100644
    @override
    String get wallpaperReplace => 'Replace picture';
  
-@@ -27829,7 +28753,7 @@ class L10nEn extends L10n {
+@@ -27829,7 +28762,7 @@ class L10nEn extends L10n {
  
    @override
    String workshopMinApp(String version) {
@@ -120541,7 +120930,7 @@ index 546fef86..18848a0f 100644
  
    @override
 diff --git a/app/lib/l10n/gen/app_localizations_zh.dart b/app/lib/l10n/gen/app_localizations_zh.dart
-index c66b20de..127fd3e0 100644
+index c66b20de..90d07d28 100644
 --- a/app/lib/l10n/gen/app_localizations_zh.dart
 +++ b/app/lib/l10n/gen/app_localizations_zh.dart
 @@ -19,10 +19,10 @@ class L10nZh extends L10n {
@@ -121574,30 +121963,28 @@ index c66b20de..127fd3e0 100644
        'input_probe': '触摸接收核验',
        'launch': '应用启动',
        'tree': '控件树',
-@@ -12709,188 +13030,508 @@ class L10nZh extends L10n {
+@@ -12710,7 +13031,7 @@ class L10nZh extends L10n {
+ 
+   @override
+   String get phoneSelfCheckTargetScope =>
+-      '使用普通临时后台屏和固定本地目标，检查启动、控件树及一次按钮点击。文字、滚动、截图和 OCR 未测试；主屏只记录实际观察到的受扰失败，不提供通过结论。仅清理完成不证明曾创建后台屏。';
++      '使用普通临时虚拟屏和固定本地目标，检查启动、控件树及一次按钮点击。文字、滚动、截图和 OCR 未测试；主屏只记录实际观察到的受扰失败，不提供通过结论。仅清理完成不证明曾创建虚拟屏。';
+ 
+   @override
+   String get phoneSelfCheckProfileChoice => '选择下次自检（不会改变下方报告）';
+@@ -12727,170 +13048,490 @@ class L10nZh extends L10n {
    }
  
    @override
--  String get phoneSelfCheckTargetScope =>
--      '使用普通临时后台屏和固定本地目标，检查启动、控件树及一次按钮点击。文字、滚动、截图和 OCR 未测试；主屏只记录实际观察到的受扰失败，不提供通过结论。仅清理完成不证明曾创建后台屏。';
-+  String get phoneSelfCheckTargetScope =>
-+      '使用普通临时虚拟屏和固定本地目标，检查启动、控件树及一次按钮点击。文字、滚动、截图和 OCR 未测试；主屏只记录实际观察到的受扰失败，不提供通过结论。仅清理完成不证明曾创建虚拟屏。';
-+
-+  @override
-+  String get phoneSelfCheckProfileChoice => '选择下次自检（不会改变下方报告）';
-+
-+  @override
-+  String phoneSelfCheckProfile(String profile) {
-+    String _temp0 = intl.Intl.selectLogic(profile, {
-+      'probe_b': '输入接收探针（B）',
-+      'target_c1': '固定目标自检（C1）',
-+      'target_c2': '固定输入与画面自检（C2）',
-+      'other': '未知模式',
-+    });
-+    return '$_temp0';
-+  }
-+
-+  @override
+-  String phoneSelfCheckReportProfile(String profile) {
+-    String _temp0 = intl.Intl.selectLogic(profile, {
+-      'probe_b': '本次报告：输入接收探针（B）',
+-      'target_c1': '本次报告：固定目标（C1）',
+-      'target_c2': '本次报告：固定输入与画面（C2）',
+-      'other': '本次报告模式未确认',
+-    });
+-    return '$_temp0';
+-  }
 +  String phoneSelfCheckReportProfile(String profile) {
 +    String _temp0 = intl.Intl.selectLogic(profile, {
 +      'probe_b': '本次报告：输入接收探针（B）',
@@ -121913,255 +122300,234 @@ index c66b20de..127fd3e0 100644
 +
 +  @override
 +  String get teachTruncated => '，步骤太多只留前面一部分';
-+
-+  @override
-+  String get teachPause => '暂停';
-+
-+  @override
-+  String get teachEnd => '结束示范';
- 
-   @override
--  String get phoneSelfCheckProfileChoice => '选择下次自检（不会改变下方报告）';
-+  String get teachCorrect => '改正这一步';
- 
-   @override
--  String phoneSelfCheckProfile(String profile) {
--    String _temp0 = intl.Intl.selectLogic(profile, {
--      'probe_b': '输入接收探针（B）',
--      'target_c1': '固定目标自检（C1）',
--      'target_c2': '固定输入与画面自检（C2）',
--      'other': '未知模式',
--    });
--    return '$_temp0';
--  }
-+  String get teachCorrectHint => '这一步实际是什么？写清楚会写进技能（密码、验证码不存）';
- 
-   @override
--  String phoneSelfCheckReportProfile(String profile) {
--    String _temp0 = intl.Intl.selectLogic(profile, {
--      'probe_b': '本次报告：输入接收探针（B）',
--      'target_c1': '本次报告：固定目标（C1）',
--      'target_c2': '本次报告：固定输入与画面（C2）',
--      'other': '本次报告模式未确认',
--    });
--    return '$_temp0';
--  }
-+  String get teachClarify => '这一步是什么意思';
  
    @override
 -  String get phoneSelfCheckTargetC2Scope =>
 -      '使用固定本机目标核验启动、控件树、单次按钮点按、ASCII／中文 ACTION_SET_TEXT 整框替换与回读、本地图样截图和有限受控刷新；不衡量 FPS 或流畅度。有限主屏样本不能证明采样间全程无扰。OCR、触摸接收探针、滚动和返回不在本次范围。仅清理完成也不证明曾创建展示屏。';
-+  String get teachClarifyHint => '补一句说明，比如：这里是在选地址';
++  String get teachPause => '暂停';
  
    @override
 -  String phoneTaskWaiting(int taskId) {
 -    return '任务 $taskId · 等待资源';
 -  }
-+  String get teachDraftFallback => '模型没给出可用的稿子，已用本机整理的那份存进待确认';
++  String get teachEnd => '结束示范';
  
    @override
 -  String phoneTaskWaitingApp(String packageName, int seconds) {
 -    return '等待应用 $packageName，已等待 $seconds 秒。';
 -  }
-+  String get teachDraftMake => '生成技能草稿（本机）';
++  String get teachCorrect => '改正这一步';
  
    @override
 -  String phoneTaskWaitingUnknown(int seconds) {
 -    return '等待界面资源（应用身份未确认），已等待 $seconds 秒。';
 -  }
-+  String get teachDraftSaved => '草稿已存到「待确认」，收下后才进技能库';
++  String get teachCorrectHint => '这一步实际是什么？写清楚会写进技能（密码、验证码不存）';
  
    @override
 -  String phoneTaskWaitingScreen(String screen, int seconds) {
 -    return '等待$screen，已等待 $seconds 秒。';
+-  }
++  String get teachClarify => '这一步是什么意思';
+ 
+   @override
+-  String get phoneTaskMainResource => '主屏';
++  String get teachClarifyHint => '补一句说明，比如：这里是在选地址';
+ 
+   @override
+-  String get phoneTaskBackgroundResource => '后台屏';
++  String get teachDraftFallback => '模型没给出可用的稿子，已用本机整理的那份存进待确认';
+ 
+   @override
+-  String get phoneInterruptionTitle => '上次手机任务未确认结束';
++  String get teachDraftMake => '生成技能草稿（本机）';
+ 
+   @override
+-  String get phoneInterruptionLoading => '正在读取任务中断记录…';
++  String get teachDraftSaved => '草稿已存到「待确认」，收下后才进技能库';
+ 
+   @override
+-  String get phoneInterruptionStorageError => '无法保存或读取任务结束记录。请重试；这不表示后台资源已清理。';
 +  String get teachPending => '待确认草稿';
-+
-+  @override
+ 
+   @override
+-  String phoneInterruptionHint(int count) {
+-    return '有 $count 个任务中断或未能保存结束状态，操作结果可能已发生。请先核对；确认仅表示看过提示，不会恢复操作或证明后台资源已清理。';
 +  String teachPendingSub(String count) {
 +    return '$count 份；收下前不会被调用';
    }
  
    @override
--  String get phoneTaskMainResource => '主屏';
+-  String get phoneInterruptionAcknowledge => '已核对中断提示';
 +  String get teachAccept => '收下';
  
    @override
--  String get phoneTaskBackgroundResource => '后台屏';
+-  String get phoneInterruptionRetry => '重试保存或读取';
 +  String get teachDrop => '丢弃';
  
    @override
--  String get phoneInterruptionTitle => '上次手机任务未确认结束';
+-  String get phoneInterruptionActionFailed => '任务记录尚未确认，请重试';
 +  String get teachAccepted => '已收进技能库';
  
    @override
--  String get phoneInterruptionLoading => '正在读取任务中断记录…';
+-  String get phoneLocalOcrTitle => '文字识别';
 +  String get teachAcceptFailed => '收下失败';
  
    @override
--  String get phoneInterruptionStorageError => '无法保存或读取任务结束记录。请重试；这不表示后台资源已清理。';
+-  String get phoneLocalOcrUnknown => '暂时无法读取本机文字识别设置，请刷新后再试。';
 +  String get teachReviewing => '检查步骤';
  
    @override
--  String phoneInterruptionHint(int count) {
--    return '有 $count 个任务中断或未能保存结束状态，操作结果可能已发生。请先核对；确认仅表示看过提示，不会恢复操作或证明后台资源已清理。';
+-  String get phoneLocalOcrDisclosure => '识别在本机进行，截图和文字不会发给 Google；Google 的 SDK 会收集机型、应用版本、耗时等使用统计。';
 +  String teachReviewingSub(int count) {
 +    return '共 $count 步，不需要的可以删掉';
-   }
- 
-   @override
--  String get phoneInterruptionAcknowledge => '已核对中断提示';
-+  String get teachDiscard => '丢弃';
- 
-   @override
--  String get phoneInterruptionRetry => '重试保存或读取';
-+  String get teachSaveSkill => '存成技能';
- 
-   @override
--  String get phoneInterruptionActionFailed => '任务记录尚未确认，请重试';
-+  String get teachSaved => '技能已保存';
- 
-   @override
--  String get phoneLocalOcrTitle => '文字识别';
-+  String teachSaveFailed(String reason) {
-+    return '保存失败：$reason';
-+  }
- 
-   @override
--  String get phoneLocalOcrUnknown => '暂时无法读取本机文字识别设置，请刷新后再试。';
-+  String get teachPaused => '已暂停';
- 
-   @override
--  String get phoneLocalOcrDisclosure => '识别在本机进行，截图和文字不会发给 Google；Google 的 SDK 会收集机型、应用版本、耗时等使用统计。';
-+  String teachPausedSub(int count) {
-+    return '已记录 $count 步，继续前可以先自己试一遍';
 +  }
  
    @override
 -  String get phoneLocalOcrDetails =>
 -      '默认开启。关闭时，文字识别请求不会触发 SDK 加载或初始化；Remote 扫码配对会独立按需初始化共用的 SDK，不会开启文字识别。截图和识别文字可能发送给你配置的模型。关闭后不再开始新的本机文字识别；已经开始的识别可能仍在收尾。关闭不会卸载 SDK，也不承诺清除或停止发送此前积累的 SDK 统计。';
-+  String get teachResume => '继续';
++  String get teachDiscard => '丢弃';
  
    @override
 -  String get phoneBackgroundParallelTitle => '后台任务上限';
-+  String get memoryTitle => '记忆';
++  String get teachSaveSkill => '存成技能';
  
    @override
 -  String phoneBackgroundParallelStatus(int configured, int effective, int held) {
 -    return '设置上限：$configured · 当前可用上限：$effective · 已占用：$held';
--  }
-+  String get memoryNote => 'AI 会在对话和任务里自己往这里存值得记住的事；你也可以手动添加。密码、验证码、银行卡号不会被写入。';
++  String get teachSaved => '技能已保存';
++
++  @override
++  String teachSaveFailed(String reason) {
++    return '保存失败：$reason';
+   }
  
    @override
 -  String get phoneBackgroundParallelDescription => '调低上限会保留已有任务。新任务仍需等待应用和主屏资源可用。';
-+  String get memorySearchHint => '搜记忆：关键词';
++  String get teachPaused => '已暂停';
  
    @override
 -  String phoneBackgroundParallelChoice(int limit) {
 -    return '$limit 个后台任务槽位';
--  }
-+  String get memorySearchEmpty => '没有匹配的记忆';
++  String teachPausedSub(int count) {
++    return '已记录 $count 步，继续前可以先自己试一遍';
+   }
  
    @override
 -  String get phoneBackgroundParallelOff => '后台通道已关闭。保存此偏好不会开启通道。';
-+  String get memoryAddTitle => '添加一条';
++  String get teachResume => '继续';
  
    @override
 -  String get phoneBackgroundParallelUnsupported => '此设备当前无法使用后台操作。';
-+  String get memoryAddHint => '写要记住的事，比如：女朋友生日是 5 月 20 号';
++  String get memoryTitle => '记忆';
  
    @override
 -  String get phoneBackgroundParallelConnection => '建立连接后才能接纳新的后台任务。';
-+  String get memoryEmpty => '还没有记忆';
++  String get memoryNote => 'AI 会在对话和任务里自己往这里存值得记住的事；你也可以手动添加。密码、验证码、银行卡号不会被写入。';
  
    @override
 -  String get phoneBackgroundParallelBusy => '后台通道正在准备或维护，暂不能接纳新任务。';
-+  String memorySaveFailed(String reason) {
-+    return '保存失败：$reason';
-+  }
++  String get memorySearchHint => '搜记忆：关键词';
  
    @override
 -  String get phoneGateRetest => '重新检查此通道';
-+  String get memoryEditTitle => '编辑记忆';
++  String get memorySearchEmpty => '没有匹配的记忆';
  
    @override
 -  String get phoneBackgroundParallelSerial => '此连接支持一个后台槽位，设置偏好仍会保留。';
-+  String get teachAiSummarize => '让 AI 整理成草稿';
++  String get memoryAddTitle => '添加一条';
  
    @override
 -  String get phoneSkillBundlePublishedUnverified => '文件已发布，但尚未通过完整核验。不要重复保存。';
-+  String get teachAiQueued => '已交给空空整理，整理好的技能会存进技能库，去对话里看结果';
++  String get memoryAddHint => '写要记住的事，比如：女朋友生日是 5 月 20 号';
  
    @override
 -  String get phoneSkillBundleUnknown => '保存结果尚未确认，文件可能已经写入。不要重复保存。';
-+  String get teachAiSendFailed => '没发出去，请回到对话再试';
++  String get memoryEmpty => '还没有记忆';
  
    @override
 -  String phoneSkillBundleRevision(String revision) {
 -    return '路线版本：$revision';
--  }
-+  String get teachNoSession => '当前没有打开的对话，先开一个对话再试';
++  String memorySaveFailed(String reason) {
++    return '保存失败：$reason';
+   }
  
    @override
 -  String get phoneSkillReplayReview => '核对手机路线';
-+  String get proactiveTitle => '主动规则';
++  String get memoryEditTitle => '编辑记忆';
  
    @override
 -  String get phoneSkillReplaySourceChanged => '本机会话或连接已改变，请返回当前本机会话重新选择。';
-+  String get proactiveNote => '这是空空的规则库：你用大白话写的一条条指令。里面写几点，它就几点动手——提醒、打电话、关心你。';
++  String get teachAiSummarize => '让 AI 整理成草稿';
  
    @override
 -  String get phoneSkillReplayUnavailable => '此路线尚不能在当前本机安全执行。仍可按普通技能模板使用。';
-+  String get proactiveAddTitle => '添加规则';
++  String get teachAiQueued => '已交给空空整理，整理好的技能会存进技能库，去对话里看结果';
  
    @override
 -  String get phoneSkillReplayConfirm => '我已核对这条路线与本次选择的 App。';
-+  String get proactiveEmpty => '还没有规则，加一条指令试试';
++  String get teachAiSendFailed => '没发出去，请回到对话再试';
  
    @override
 -  String get phoneSkillReplayToComposer => '放入当前对话';
-+  String proactiveConditionScreen(int n) {
-+    return '玩手机超过 $n 分钟';
-+  }
++  String get teachNoSession => '当前没有打开的对话，先开一个对话再试';
  
    @override
 -  String phoneSkillReplayStartText(String request) {
 -    return '本机已选择并核对手机路线。请仅调用 mcp__phone__replay，参数 $request。若不可用或被拒绝，交回用户/模型，不要改为普通动作重放。';
-+  String proactiveConditionIdle(int n) {
-+    return '超过 $n 小时没跟空空说话';
++  String get proactiveTitle => '主动规则';
++
++  @override
++  String get proactiveNote => '这是空空的规则库：你用大白话写的一条条指令。里面写几点，它就几点动手——提醒、打电话、关心你。';
++
++  @override
++  String get proactiveAddTitle => '添加规则';
++
++  @override
++  String get proactiveEmpty => '还没有规则，加一条指令试试';
++
++  @override
++  String proactiveConditionScreen(int n) {
++    return '玩手机超过 $n 分钟';
    }
  
    @override
 -  String get phoneSkillReplayQueue => '发送路线（排队）';
++  String proactiveConditionIdle(int n) {
++    return '超过 $n 小时没跟空空说话';
++  }
+ 
+   @override
+-  String get phoneSkillReplayQueued => '路线消息已被接收或排队，尚不代表路线执行成功。';
 +  String proactiveConditionDaily(int n) {
 +    return '每天 $n 点';
 +  }
  
    @override
--  String get phoneSkillReplayQueued => '路线消息已被接收或排队，尚不代表路线执行成功。';
+-  String get phoneSkillReplaySendUncertain => '路线消息未确认发送成功；没有自动重新准备或重放。请核对原对话结果。';
 +  String get proactiveActionPopup => '弹窗提醒';
  
    @override
--  String get phoneSkillReplaySendUncertain => '路线消息未确认发送成功；没有自动重新准备或重放。请核对原对话结果。';
+-  String get phoneIosServiceTitle => 'iOS 自动化服务';
 +  String get proactiveActionNotify => '发通知';
  
    @override
--  String get phoneIosServiceTitle => 'iOS 自动化服务';
+-  String get phoneIosServiceHint => '授权后按需启动。任务结束会停止服务，系统的“Automation Running”提示也会结束。';
 +  String get proactiveActionVoiceCall => '打语音通话';
  
    @override
--  String get phoneIosServiceHint => '授权后按需启动。任务结束会停止服务，系统的“Automation Running”提示也会结束。';
+-  String get phoneIosSetupHint => '保持 LocalDevVPN 已连接，首次使用时允许 30 分钟操控。';
 +  String get proactiveTextLabel => '对你说的话';
  
    @override
--  String get phoneIosSetupHint => '保持 LocalDevVPN 已连接，首次使用时允许 30 分钟操控。';
+-  String get phoneIosReturnHint => '任务完成后回到当前对话，并停止手机操控服务。';
 +  String get proactiveTextHint => '用大白话写整条规则，比如：如果一天没理我，就给我打个语音问问；刷抖音超过一小时就提醒我休息。';
  
    @override
--  String get phoneIosReturnHint => '任务完成后回到当前对话，并停止手机操控服务。';
-+  String get proactiveUsageAccessTitle => '打开「使用情况访问」';
- 
-   @override
 -  String get phoneIosNeedsSetup => '运行器尚未就绪，请确认本机引擎和开发者环境已配置。';
++  String get proactiveUsageAccessTitle => '打开「使用情况访问」';
++
++  @override
 +  String get proactiveUsageAccessSub => '检测玩手机时长需要这个权限，去系统设置开启后回来刷新';
  
    @override
@@ -122902,17 +123268,26 @@ index c66b20de..127fd3e0 100644
  
    @override
    String get speechCallEndNoRecognizer => '通话需要能识别录音的方式：登录 DeepSeek 账号、填 API Key，或下载语音模型';
-@@ -18775,6 +19541,9 @@ class L10nZh extends L10n {
+@@ -18775,6 +19541,18 @@ class L10nZh extends L10n {
    @override
    String get speechCallSettings => '通话设置';
  
++  @override
++  String get speechCallCameraOn => '让他看见';
++
++  @override
++  String get speechCallCameraOff => '关掉摄像头';
++
++  @override
++  String get speechCallCameraFailed => '打不开相机：没有权限，或被别的应用占用。';
++
 +  @override
 +  String get speechCallFloat => '悬浮窗';
 +
    @override
    String get speechCallPause => '停顿多久算说完';
  
-@@ -18838,17 +19607,140 @@ class L10nZh extends L10n {
+@@ -18838,17 +19616,140 @@ class L10nZh extends L10n {
    @override
    String get speechCallVisualGlass => '光球';
  
@@ -123056,7 +123431,7 @@ index c66b20de..127fd3e0 100644
      );
      return '$_temp0';
    }
-@@ -18869,7 +19761,7 @@ class L10nZh extends L10n {
+@@ -18869,7 +19770,7 @@ class L10nZh extends L10n {
    String get starPromptLater => '下次再说';
  
    @override
@@ -123065,7 +123440,7 @@ index c66b20de..127fd3e0 100644
  
    @override
    String get hubStartPage => '起始页';
-@@ -18898,7 +19790,7 @@ class L10nZh extends L10n {
+@@ -18898,7 +19799,7 @@ class L10nZh extends L10n {
    String get phoneStartupPortNotReady => '已收到启动标记，但本机服务端口尚未就绪，请查看日志';
  
    @override
@@ -123074,7 +123449,7 @@ index c66b20de..127fd3e0 100644
  
    @override
    String get stateStoragePermission => '没有存储权限，存不进「下载」';
-@@ -19180,7 +20072,7 @@ class L10nZh extends L10n {
+@@ -19180,7 +20081,7 @@ class L10nZh extends L10n {
    String get statePrivateKeyTooLarge => '文件太大，不像是私钥';
  
    @override
@@ -123083,7 +123458,7 @@ index c66b20de..127fd3e0 100644
  
    @override
    String get stateBotOperationFailed => '没能完成操作，再试一次';
-@@ -19465,7 +20357,7 @@ class L10nZh extends L10n {
+@@ -19465,7 +20366,7 @@ class L10nZh extends L10n {
    String get stateInventoryConditional => '条件启用';
  
    @override
@@ -123092,7 +123467,7 @@ index c66b20de..127fd3e0 100644
  
    @override
    String get stateBundleHeadless => '无界面运行';
-@@ -19537,7 +20429,7 @@ class L10nZh extends L10n {
+@@ -19537,7 +20438,7 @@ class L10nZh extends L10n {
    String get stateRegistryMirror => 'npmmirror 镜像';
  
    @override
@@ -123101,7 +123476,7 @@ index c66b20de..127fd3e0 100644
  
    @override
    String get statePluginInstallCancelled => '已取消安装';
-@@ -19546,7 +20438,7 @@ class L10nZh extends L10n {
+@@ -19546,7 +20447,7 @@ class L10nZh extends L10n {
    String get statePluginNoChanges => '没有改动任何东西';
  
    @override
@@ -123110,7 +123485,7 @@ index c66b20de..127fd3e0 100644
  
    @override
    String get statePluginNetworkFailed => '网络连不上';
-@@ -19615,7 +20507,7 @@ class L10nZh extends L10n {
+@@ -19615,7 +20516,7 @@ class L10nZh extends L10n {
    String get statePluginUninstallFirst => '换版本需先卸载';
  
    @override
@@ -123119,7 +123494,7 @@ index c66b20de..127fd3e0 100644
  
    @override
    String get statePluginNoEntry => '这个包没有插件入口，已撤销安装';
-@@ -20026,12 +20918,12 @@ class L10nZh extends L10n {
+@@ -20026,12 +20927,12 @@ class L10nZh extends L10n {
  
    @override
    String statePluginRuntimeIncompatible(String version) {
@@ -123134,7 +123509,7 @@ index c66b20de..127fd3e0 100644
    }
  
    @override
-@@ -20082,7 +20974,7 @@ class L10nZh extends L10n {
+@@ -20082,7 +20983,7 @@ class L10nZh extends L10n {
  
    @override
    String stateSafeRepairPrompt(String what) {
@@ -123143,7 +123518,7 @@ index c66b20de..127fd3e0 100644
    }
  
    @override
-@@ -20159,7 +21051,7 @@ class L10nZh extends L10n {
+@@ -20159,7 +21060,7 @@ class L10nZh extends L10n {
    String get systemActionsWaitingEngine => '已开启，等本机引擎启动';
  
    @override
@@ -123152,7 +123527,7 @@ index c66b20de..127fd3e0 100644
  
    @override
    String get systemActionsConnecting => '正在连接';
-@@ -20180,10 +21072,10 @@ class L10nZh extends L10n {
+@@ -20180,10 +21081,10 @@ class L10nZh extends L10n {
    String get systemActionsRemoteHint => '系统操作只在本机引擎的对话里有效';
  
    @override
@@ -123165,7 +123540,7 @@ index c66b20de..127fd3e0 100644
  
    @override
    String get systemActionsCanTitle => '能做的';
-@@ -20285,7 +21177,7 @@ class L10nZh extends L10n {
+@@ -20285,7 +21186,7 @@ class L10nZh extends L10n {
    String get systemActionsDisclosureWhenTitle => '什么时候做';
  
    @override
@@ -123174,7 +123549,7 @@ index c66b20de..127fd3e0 100644
  
    @override
    String get systemActionsDisclosureWhoTitle => '发给谁';
-@@ -20309,7 +21201,7 @@ class L10nZh extends L10n {
+@@ -20309,7 +21210,7 @@ class L10nZh extends L10n {
    String get systemActionsHandoffTitle => '轮到你来操作';
  
    @override
@@ -123183,7 +123558,7 @@ index c66b20de..127fd3e0 100644
  
    @override
    String get systemActionsHandoffFailed => '这次没算上，提示如果还在可以再点一次';
-@@ -20336,7 +21228,7 @@ class L10nZh extends L10n {
+@@ -20336,7 +21237,7 @@ class L10nZh extends L10n {
    String get systemActionsResultUnsupported => '鸿蒙版不支持这个动作，没有执行。';
  
    @override
@@ -123192,7 +123567,7 @@ index c66b20de..127fd3e0 100644
  
    @override
    String get systemActionsResultUnavailable => '系统操作没开或暂时连不上，没有执行。到「设置 → 系统操作」看看。';
-@@ -21440,7 +22332,7 @@ class L10nZh extends L10n {
+@@ -21440,7 +22341,7 @@ class L10nZh extends L10n {
    }
  
    @override
@@ -123201,7 +123576,7 @@ index c66b20de..127fd3e0 100644
  
    @override
    String get tavernStorybookContents => '目录';
-@@ -24200,7 +25092,7 @@ class L10nZh extends L10n {
+@@ -24200,7 +25101,7 @@ class L10nZh extends L10n {
    String get updateSettingsOpenFailed => '没能打开系统设置';
  
    @override
@@ -123210,7 +123585,7 @@ index c66b20de..127fd3e0 100644
  
    @override
    String get updateInstallCancelled => '已取消安装';
-@@ -24218,10 +25110,10 @@ class L10nZh extends L10n {
+@@ -24218,10 +25119,10 @@ class L10nZh extends L10n {
    String get updateSignatureMismatch => '签名不一致，不能直接覆盖';
  
    @override
@@ -123223,7 +123598,7 @@ index c66b20de..127fd3e0 100644
  
    @override
    String get updateWrongPackageMessage => '下载到的文件不对，已删除，请稍后重试。';
-@@ -24230,7 +25122,7 @@ class L10nZh extends L10n {
+@@ -24230,7 +25131,7 @@ class L10nZh extends L10n {
    String get updateDowngradeBlocked => '不能降级安装';
  
    @override
@@ -123232,7 +123607,7 @@ index c66b20de..127fd3e0 100644
  
    @override
    String get updateIncompatible => '和这台手机不兼容';
-@@ -24281,7 +25173,7 @@ class L10nZh extends L10n {
+@@ -24281,7 +25182,7 @@ class L10nZh extends L10n {
    String get updateNoReleaseNotes => '这个版本没有写更新说明。';
  
    @override
@@ -123241,7 +123616,7 @@ index c66b20de..127fd3e0 100644
  
    @override
    String get updateNoCompatiblePackage => '没有适合本机的安装包';
-@@ -24316,7 +25208,7 @@ class L10nZh extends L10n {
+@@ -24316,7 +25217,7 @@ class L10nZh extends L10n {
    String get updateReadyToInstall => '校验通过，可以安装了。';
  
    @override
@@ -123250,7 +123625,7 @@ index c66b20de..127fd3e0 100644
  
    @override
    String get updateAllowInstallMessage => '在系统设置里打开「安装未知应用」，回来后自动继续。';
-@@ -24344,7 +25236,7 @@ class L10nZh extends L10n {
+@@ -24344,7 +25245,7 @@ class L10nZh extends L10n {
  
    @override
    String get updateExportApkMessage =>
@@ -123259,7 +123634,7 @@ index c66b20de..127fd3e0 100644
  
    @override
    String updateExportApkDone(String path) {
-@@ -24389,7 +25281,7 @@ class L10nZh extends L10n {
+@@ -24389,7 +25290,7 @@ class L10nZh extends L10n {
    String get usageStatsTitle => '发送匿名使用统计';
  
    @override
@@ -123268,7 +123643,7 @@ index c66b20de..127fd3e0 100644
  
    @override
    String get usageStatsFooter =>
-@@ -24399,7 +25291,7 @@ class L10nZh extends L10n {
+@@ -24399,7 +25300,7 @@ class L10nZh extends L10n {
    String get usageNoticeBody => '不含对话和个人信息，可随时关闭';
  
    @override
@@ -123277,7 +123652,7 @@ index c66b20de..127fd3e0 100644
  
    @override
    String get usageUpgradeLearn => '了解';
-@@ -25054,7 +25946,7 @@ class L10nZh extends L10n {
+@@ -25054,7 +25955,7 @@ class L10nZh extends L10n {
    String get viewTipFolderNewChat => '长按侧栏的文件夹，可以直接在里面开新对话';
  
    @override
@@ -123286,7 +123661,7 @@ index c66b20de..127fd3e0 100644
  
    @override
    String get viewTipPasteImage => '输入法里的截图和贴图，可以直接贴进输入框';
-@@ -25081,7 +25973,7 @@ class L10nZh extends L10n {
+@@ -25081,7 +25982,7 @@ class L10nZh extends L10n {
    String get viewTipKeyboard => '接了键盘：Ctrl+Enter 发送，连按两次 Esc 停止';
  
    @override
@@ -123295,7 +123670,7 @@ index c66b20de..127fd3e0 100644
  
    @override
    String get viewTipShareSelect => '分享对话时长按再滑动，可以一次选中多条消息';
-@@ -25318,7 +26210,7 @@ class L10nZh extends L10n {
+@@ -25318,7 +26219,7 @@ class L10nZh extends L10n {
  
    @override
    String viewContinueHeader(String value) {
@@ -123304,7 +123679,7 @@ index c66b20de..127fd3e0 100644
    }
  
    @override
-@@ -25372,7 +26264,7 @@ class L10nZh extends L10n {
+@@ -25372,7 +26273,7 @@ class L10nZh extends L10n {
  
    @override
    String viewShareLinkText(String first, String second) {
@@ -123313,7 +123688,7 @@ index c66b20de..127fd3e0 100644
    }
  
    @override
-@@ -25389,7 +26281,7 @@ class L10nZh extends L10n {
+@@ -25389,7 +26290,7 @@ class L10nZh extends L10n {
    }
  
    @override
@@ -123322,7 +123697,7 @@ index c66b20de..127fd3e0 100644
  
    @override
    String get viewShareWebHint => '任何浏览器都能打开，不用联网';
-@@ -25515,10 +26407,10 @@ class L10nZh extends L10n {
+@@ -25515,10 +26416,10 @@ class L10nZh extends L10n {
    String get viewShareProjectQr => '项目主页二维码';
  
    @override
@@ -123335,7 +123710,7 @@ index c66b20de..127fd3e0 100644
  
    @override
    String viewShareSteps(int count) {
-@@ -25560,7 +26452,7 @@ class L10nZh extends L10n {
+@@ -25560,7 +26461,7 @@ class L10nZh extends L10n {
  
    @override
    String viewSharePluginTitle(String value) {
@@ -123344,7 +123719,7 @@ index c66b20de..127fd3e0 100644
    }
  
    @override
-@@ -26148,6 +27040,9 @@ class L10nZh extends L10n {
+@@ -26148,6 +27049,9 @@ class L10nZh extends L10n {
    @override
    String get wallpaperDim => '压暗';
  
@@ -123354,7 +123729,7 @@ index c66b20de..127fd3e0 100644
    @override
    String get wallpaperReplace => '更换图片';
  
-@@ -26203,7 +27098,7 @@ class L10nZh extends L10n {
+@@ -26203,7 +27107,7 @@ class L10nZh extends L10n {
    String get searchKwWallpaper => '背景,背景图,聊天背景,自定义背景,换背景,模糊,壁纸图片';
  
    @override
@@ -123363,7 +123738,7 @@ index c66b20de..127fd3e0 100644
  
    @override
    String get webSshAppOnly => '经 SSH 隧道的地址只能在 App 内打开';
-@@ -26414,7 +27309,7 @@ class L10nZh extends L10n {
+@@ -26414,7 +27318,7 @@ class L10nZh extends L10n {
  
    @override
    String workshopMinApp(String version) {
@@ -126635,7 +127010,7 @@ index 8c086cd3..4a285193 100644
      "placeholders": {
        "skill": {
 diff --git a/app/lib/l10n/parts/speech_en.arb b/app/lib/l10n/parts/speech_en.arb
-index 1b20cf24..f5ff2c0c 100644
+index 1b20cf24..5c4d07f3 100644
 --- a/app/lib/l10n/parts/speech_en.arb
 +++ b/app/lib/l10n/parts/speech_en.arb
 @@ -16,7 +16,7 @@
@@ -126656,15 +127031,18 @@ index 1b20cf24..f5ff2c0c 100644
    "speechCallEndNoRecognizer": "A call needs a recognizer that takes recordings: sign in to DeepSeek, add an API key, or download the voice model",
    "speechCallEndBackground": "Calls end when the app goes to the background",
    "speechCallEndFailed": "Recording failed; the call has ended",
-@@ -113,6 +113,7 @@
+@@ -113,6 +113,10 @@
    "speechCallEarpiece": "Earpiece",
    "speechBackdropTitle": "Call background",
    "speechCallSettings": "Call settings",
++  "speechCallCameraOn": "Let him see",
++  "speechCallCameraOff": "Turn the camera off",
++  "speechCallCameraFailed": "Couldn’t open the camera: no permission, or another app is using it.",
 +  "speechCallFloat": "Floating window",
    "speechCallPause": "Pause before she answers",
    "speechCallPauseQuick": "Short",
    "speechCallPauseNormal": "Medium",
-@@ -134,5 +135,46 @@
+@@ -134,5 +138,46 @@
    "speechCallVisualRing": "Ring",
    "speechCallVisualMono": "Line",
    "speechCallVisualGlass": "Orb",
@@ -126713,7 +127091,7 @@ index 1b20cf24..f5ff2c0c 100644
 +  "devConfigDefault": "Default: {defaultValue}"
  }
 diff --git a/app/lib/l10n/parts/speech_zh.arb b/app/lib/l10n/parts/speech_zh.arb
-index 3822fa20..a1d893db 100644
+index 3822fa20..408315ba 100644
 --- a/app/lib/l10n/parts/speech_zh.arb
 +++ b/app/lib/l10n/parts/speech_zh.arb
 @@ -16,7 +16,7 @@
@@ -126734,15 +127112,18 @@ index 3822fa20..a1d893db 100644
    "speechCallEndNoRecognizer": "通话需要能识别录音的方式：登录 DeepSeek 账号、填 API Key，或下载语音模型",
    "speechCallEndBackground": "切到后台时通话会结束",
    "speechCallEndFailed": "录音出错，通话已结束",
-@@ -113,6 +113,7 @@
+@@ -113,6 +113,10 @@
    "speechCallEarpiece": "听筒",
    "speechBackdropTitle": "通话背景",
    "speechCallSettings": "通话设置",
++  "speechCallCameraOn": "让他看见",
++  "speechCallCameraOff": "关掉摄像头",
++  "speechCallCameraFailed": "打不开相机：没有权限，或被别的应用占用。",
 +  "speechCallFloat": "悬浮窗",
    "speechCallPause": "停顿多久算说完",
    "speechCallPauseQuick": "快",
    "speechCallPauseNormal": "适中",
-@@ -134,5 +135,46 @@
+@@ -134,5 +138,46 @@
    "speechCallVisualRing": "光环",
    "speechCallVisualMono": "细线",
    "speechCallVisualGlass": "光球",
@@ -130000,19 +130381,87 @@ index 00000000..67e204d0
 +    }
 +  }
 +}
+diff --git a/app/lib/speech/call/camera_self.dart b/app/lib/speech/call/camera_self.dart
+new file mode 100644
+index 00000000..cf99a8f7
+--- /dev/null
++++ b/app/lib/speech/call/camera_self.dart
+@@ -0,0 +1,55 @@
++// 通话里的自拍小窗：本地实时预览，说话时取最近一帧随消息带给模型。
++// 原生是悬浮窗（android/.../camera/CameraSelf.kt）：预览和取帧用同一个相机会话，
++// 不用每次开关相机。
++
++import 'dart:typed_data';
++
++import 'package:flutter/services.dart';
++
++class CameraSelf {
++  CameraSelf([MethodChannel? channel]) : _channel = channel ?? const MethodChannel('dsh/phone');
++
++  final MethodChannel _channel;
++
++  /// [front] 省略 = 沿用上次用过的镜头（原生记住）。
++  Future<bool> show({bool? front}) async {
++    try {
++      return await _channel.invokeMethod<bool>('cameraSelfShow', {'front': front}) ?? false;
++    } on PlatformException {
++      return false;
++    }
++  }
++
++  Future<void> hide() async {
++    try {
++      await _channel.invokeMethod<void>('cameraSelfHide');
++    } on PlatformException {
++      // 关不掉就当作已关：下次开场会重新判断。
++    }
++  }
++
++  Future<bool> flip() async {
++    try {
++      return await _channel.invokeMethod<bool>('cameraSelfFlip') ?? false;
++    } on PlatformException {
++      return false;
++    }
++  }
++
++  Future<bool> running() async {
++    try {
++      return await _channel.invokeMethod<bool>('cameraSelfRunning') ?? false;
++    } on PlatformException {
++      return false;
++    }
++  }
++
++  /// 最近一帧 JPEG；没开或太久没更新时为 null。
++  Future<Uint8List?> grab() async {
++    try {
++      return await _channel.invokeMethod<Uint8List>('cameraSelfGrab');
++    } on PlatformException {
++      return null;
++    }
++  }
++}
 diff --git a/app/lib/speech/call/chat_call.dart b/app/lib/speech/call/chat_call.dart
-index b9b8ffab..22601ff6 100644
+index b9b8ffab..ee98c86b 100644
 --- a/app/lib/speech/call/chat_call.dart
 +++ b/app/lib/speech/call/chat_call.dart
-@@ -9,6 +9,7 @@ import 'package:dsh_client/dsh_client.dart';
+@@ -4,11 +4,14 @@
+ // read in order (「我查一下」 before a tool call is said too).
+ 
+ import 'dart:async';
++import 'dart:typed_data';
+ 
+ import 'package:dsh_client/dsh_client.dart';
  import 'package:flutter_riverpod/flutter_riverpod.dart';
  
++import '../../state/attachments.dart';
  import '../../state/chat_state.dart';
 +import '../../voice/wake_word.dart' show diagWake;
  import '../../state/hosts_state.dart';
  import '../../state/notify_state.dart';
  import 'voice_call.dart';
-@@ -29,7 +30,14 @@ class ChatCallConversation implements CallConversation {
+@@ -29,7 +32,14 @@ class ChatCallConversation implements CallConversation {
    bool _tracking = false;
    bool _sawRunning = false;
    String _last = '';
@@ -130027,8 +130476,12 @@ index b9b8ffab..22601ff6 100644
  
    @override
    Stream<CallReply> get replies => _replies.stream;
-@@ -58,11 +66,25 @@ class ChatCallConversation implements CallConversation {
-   Future<bool> send(String text) async {
+@@ -55,14 +65,28 @@ class ChatCallConversation implements CallConversation {
+   }
+ 
+   @override
+-  Future<bool> send(String text) async {
++  Future<bool> send(String text, {Uint8List? image}) async {
      final id = await _session();
      // The call ended while its conversation was made: nothing to follow.
 -    if (id == null || _disposed) return false;
@@ -130055,7 +130508,7 @@ index b9b8ffab..22601ff6 100644
      // Hung up while the conversation caught up: it is not sent.
      if (_disposed) return false;
      state = _container.read(chatProvider(id));
-@@ -73,11 +95,17 @@ class ChatCallConversation implements CallConversation {
+@@ -73,11 +97,23 @@ class ChatCallConversation implements CallConversation {
      _tracking = true;
      _sawRunning = state.running;
      _last = '';
@@ -130070,11 +130523,17 @@ index b9b8ffab..22601ff6 100644
 +      // 以前走默认 SendMode.now，在跑的回合里会被改判成 steer（下一步生效）——她正在干活、
 +      // 没在出声的时候，你开口就成了"排队"，看着就像换了套机制（17:15 现场：两次 turn done
 +      // 都是 chars=0，那是被语音打断取消的；而干活中说的话全被排进了插话队列）。
-+      ok = await chat.send(text, mode: SendMode.interrupt);
++      ok = await chat.send(
++        text,
++        attachments: image == null
++            ? const <DraftAttachment>[]
++            : <DraftAttachment>[DraftAttachment(name: 'call-frame.jpg', bytes: image, mediaType: 'image/jpeg')],
++        mode: SendMode.interrupt,
++      );
      }
      if (!ok) {
        _tracking = false;
-@@ -92,25 +120,84 @@ class ChatCallConversation implements CallConversation {
+@@ -92,25 +128,84 @@ class ChatCallConversation implements CallConversation {
      return true;
    }
  
@@ -130169,7 +130628,7 @@ index b9b8ffab..22601ff6 100644
      if (!_replies.isClosed) _replies.add(CallReply(_last, done: true));
    }
  
-@@ -119,6 +206,8 @@ class ChatCallConversation implements CallConversation {
+@@ -119,6 +214,8 @@ class ChatCallConversation implements CallConversation {
      final id = _id;
      _tracking = false;
      _idle?.cancel();
@@ -130178,7 +130637,7 @@ index b9b8ffab..22601ff6 100644
      if (id == null) return;
      if (_container.read(chatProvider(id)).running) await _container.read(chatProvider(id).notifier).cancel();
    }
-@@ -127,6 +216,8 @@ class ChatCallConversation implements CallConversation {
+@@ -127,6 +224,8 @@ class ChatCallConversation implements CallConversation {
    void dispose() {
      _disposed = true;
      _idle?.cancel();
@@ -130204,7 +130663,7 @@ index a361bf55..a7f48c05 100644
    await audio.end(id);
  }
 diff --git a/app/lib/speech/call/voice_call.dart b/app/lib/speech/call/voice_call.dart
-index d97ef1a0..12dde25f 100644
+index d97ef1a0..62c99ffa 100644
 --- a/app/lib/speech/call/voice_call.dart
 +++ b/app/lib/speech/call/voice_call.dart
 @@ -18,9 +18,12 @@
@@ -130220,7 +130679,7 @@ index d97ef1a0..12dde25f 100644
  import '../speech_out.dart';
  import '../voice_cloud.dart';
  import 'turn_words.dart';
-@@ -48,13 +51,17 @@ enum CallEnd { hungUp, permission, microphone, noRecognizer, background, failed
+@@ -48,19 +51,24 @@ enum CallEnd { hungUp, permission, microphone, noRecognizer, background, failed
  
  /// The reply to what was last sent, so far.
  class CallReply {
@@ -130239,7 +130698,15 @@ index d97ef1a0..12dde25f 100644
  }
  
  /// Where a call's messages go and its replies come from.
-@@ -89,13 +96,42 @@ class CallTurn {
+ abstract class CallConversation {
+   /// Sends what the person said; false when it could not go.
+-  Future<bool> send(String text);
++  /// [image] 是这次说话时相机的一帧（开了「让他看见」才有），随消息带给模型。
++  Future<bool> send(String text, {Uint8List? image});
+ 
+   /// The reply to the last [send], as it grows.
+   Stream<CallReply> get replies;
+@@ -89,16 +97,46 @@ class CallTurn {
    final bool cut;
  }
  
@@ -130282,7 +130749,17 @@ index d97ef1a0..12dde25f 100644
      this.permission,
      this.cutNote,
      this.thinkingCue,
-@@ -119,6 +155,9 @@ class VoiceCallController extends ChangeNotifier {
++    this.captureFrame,
+     this.confirmAfter = const Duration(milliseconds: 1600),
+     this.cueAfter = const Duration(milliseconds: 1200),
+   });
+@@ -116,9 +154,15 @@ class VoiceCallController extends ChangeNotifier {
+   /// Plays the soft "still thinking" sound.
+   final Future<void> Function()? thinkingCue;
+ 
++  /// 说话那一刻取一帧（相机小窗开着才有）；拿不到就不带图。
++  final Future<Uint8List?> Function()? captureFrame;
++
    final SpeechAudio audio;
    final CallConversation conversation;
  
@@ -130292,7 +130769,7 @@ index d97ef1a0..12dde25f 100644
    /// The recognizer for this call; null when none can be had (the call ends).
    final Future<VoiceCloud?> Function() recognizer;
  
-@@ -188,6 +227,8 @@ class VoiceCallController extends ChangeNotifier {
+@@ -188,6 +232,8 @@ class VoiceCallController extends ChangeNotifier {
  
    /// The recognition under way when she was skipped before speaking.
    int _hushed = 0;
@@ -130301,7 +130778,7 @@ index d97ef1a0..12dde25f 100644
    bool _disposed = false;
  
    final _turns = <CallTurn>[];
-@@ -290,6 +331,8 @@ class VoiceCallController extends ChangeNotifier {
+@@ -290,6 +336,8 @@ class VoiceCallController extends ChangeNotifier {
      switch (started) {
        case CallStart.ok:
          unawaited(const DiagnosticsChannel().recordVoiceStage('capture_started'));
@@ -130310,7 +130787,7 @@ index d97ef1a0..12dde25f 100644
          if (audio.requiresSpeakerAck) {
            // A newer control can supersede this request while the call starts.
            // start() still waits for the current acknowledgement or call end.
-@@ -301,6 +344,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -301,6 +349,7 @@ class VoiceCallController extends ChangeNotifier {
            _speaker = await audio.speaker(_speaker);
          }
          _set(CallPhase.listening);
@@ -130318,7 +130795,7 @@ index d97ef1a0..12dde25f 100644
        case CallStart.permission:
          _end(CallEnd.permission);
        case CallStart.microphone || CallStart.unavailable:
-@@ -338,6 +382,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -338,6 +387,7 @@ class VoiceCallController extends ChangeNotifier {
          }
          _set(CallPhase.hearing);
        case Utterance(:final wav, :final duration):
@@ -130326,7 +130803,7 @@ index d97ef1a0..12dde25f 100644
          unawaited(const DiagnosticsChannel().recordVoiceStage('utterance_ready'));
          // Finished before [confirmAfter]: the words decide.
          _overTimer?.cancel();
-@@ -400,11 +445,21 @@ class VoiceCallController extends ChangeNotifier {
+@@ -400,11 +450,21 @@ class VoiceCallController extends ChangeNotifier {
        return;
      }
      _heard = text.trim();
@@ -130348,7 +130825,21 @@ index d97ef1a0..12dde25f 100644
      _turn++;
      // Skipped while this was being made out: it still goes, its reply is not read.
      final hushed = mine == _hushed;
-@@ -432,15 +487,74 @@ class VoiceCallController extends ChangeNotifier {
+@@ -423,7 +483,12 @@ class VoiceCallController extends ChangeNotifier {
+       _cueTimer = Timer(cueAfter, _cue);
+       _set(CallPhase.thinking);
+     }
+-    final sent = await conversation.send(message);
++    Uint8List? frame;
++    final grab = captureFrame;
++    if (grab != null) {
++      frame = await grab().timeout(const Duration(seconds: 2), onTimeout: () => null);
++    }
++    final sent = await conversation.send(message, image: frame);
+     if (_phase == CallPhase.ended) return;
+     if (!sent) {
+       _replyDone = true;
+@@ -432,15 +497,74 @@ class VoiceCallController extends ChangeNotifier {
      }
    }
  
@@ -130429,7 +130920,7 @@ index d97ef1a0..12dde25f 100644
        if (_turns.isNotEmpty) _turns.last = CallTurn(_turns.last.you, her: text);
        notifyListeners();
      }
-@@ -496,15 +610,26 @@ class VoiceCallController extends ChangeNotifier {
+@@ -496,15 +620,26 @@ class VoiceCallController extends ChangeNotifier {
      unawaited(thinkingCue?.call());
    }
  
@@ -130456,7 +130947,7 @@ index d97ef1a0..12dde25f 100644
            if (_phase == CallPhase.thinking || _phase == CallPhase.listening) _set(CallPhase.speaking);
          case SpeechOutLevel(:final value):
            _voiceLevel = value;
-@@ -517,9 +642,22 @@ class VoiceCallController extends ChangeNotifier {
+@@ -517,9 +652,22 @@ class VoiceCallController extends ChangeNotifier {
              _set(CallPhase.listening);
            }
          case SpeechOutFailed(:final error):
@@ -130479,7 +130970,7 @@ index d97ef1a0..12dde25f 100644
            if (_phase == CallPhase.speaking || _phase == CallPhase.thinking) _set(CallPhase.listening);
        }
      });
-@@ -587,6 +725,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -587,6 +735,7 @@ class VoiceCallController extends ChangeNotifier {
        if (ready != null) {
          _initialSpeaker = null;
          _set(CallPhase.listening);
@@ -130487,7 +130978,7 @@ index d97ef1a0..12dde25f 100644
          ready.complete();
          return;
        }
-@@ -619,6 +758,18 @@ class VoiceCallController extends ChangeNotifier {
+@@ -619,6 +768,18 @@ class VoiceCallController extends ChangeNotifier {
      _set(CallPhase.listening);
    }
  
@@ -130506,7 +130997,7 @@ index d97ef1a0..12dde25f 100644
    void hangUp() => _end(CallEnd.hungUp);
  
    /// The app went to the background: Android gives a backgrounded app no
-@@ -628,6 +779,8 @@ class VoiceCallController extends ChangeNotifier {
+@@ -628,6 +789,8 @@ class VoiceCallController extends ChangeNotifier {
    }
  
    void _end(CallEnd why) {
@@ -130515,7 +131006,7 @@ index d97ef1a0..12dde25f 100644
      if (_phase == CallPhase.ended) return;
      if (audio.requiresSpeakerAck) _speakerRequest++;
      unawaited(const DiagnosticsChannel().recordVoiceStage('call_ended', code: why.index));
-@@ -635,6 +788,8 @@ class VoiceCallController extends ChangeNotifier {
+@@ -635,6 +798,8 @@ class VoiceCallController extends ChangeNotifier {
      _overTimer?.cancel();
      _cueTimer?.cancel();
      _stopVoice();
@@ -130524,7 +131015,7 @@ index d97ef1a0..12dde25f 100644
      unawaited(audio.stopCall());
      unawaited(_replySub?.cancel());
      unawaited(_audioSub?.cancel());
-@@ -649,6 +804,12 @@ class VoiceCallController extends ChangeNotifier {
+@@ -649,6 +814,12 @@ class VoiceCallController extends ChangeNotifier {
        unawaited(const DiagnosticsChannel().recordVoiceStage('listening'));
      }
      _phase = phase;
@@ -138583,10 +139074,10 @@ index 172e773b..04097e70 100644
          // The microphone opens only for an app on screen; the shortcut's
          // intent can arrive a beat before Flutter hears it is resumed.
 diff --git a/app/lib/ui/speech/voice_call_page.dart b/app/lib/ui/speech/voice_call_page.dart
-index 2f99689f..2c93d318 100644
+index 2f99689f..60515342 100644
 --- a/app/lib/ui/speech/voice_call_page.dart
 +++ b/app/lib/ui/speech/voice_call_page.dart
-@@ -13,10 +13,13 @@ import 'dart:math' as math;
+@@ -13,10 +13,14 @@ import 'dart:math' as math;
  import 'dart:ui' as ui;
  
  import 'package:flutter/material.dart';
@@ -138596,12 +139087,13 @@ index 2f99689f..2c93d318 100644
  import '../../companion/companion_voice.dart';
 +import '../../app_navigator.dart';
 +import '../../speech/call/active_call.dart';
++import '../../speech/call/camera_self.dart';
 +import '../../state/phone_state.dart';
 +import '../phone/virtual_screen_host.dart' show globalHandOver;
  import '../../companion/companion_voice_source.dart';
  import '../../l10n/l10n.dart';
  import '../../performance/performance_state.dart';
-@@ -26,6 +29,8 @@ import '../../speech/call/thinking_cue.dart';
+@@ -26,6 +30,8 @@ import '../../speech/call/thinking_cue.dart';
  import '../../speech/call/voice_call.dart';
  import '../../speech/deepseek_speech.dart';
  import '../../speech/read_aloud.dart';
@@ -138610,7 +139102,7 @@ index 2f99689f..2c93d318 100644
  import '../../speech/speech_audio.dart';
  import '../../speech/speech_out.dart';
  import '../../speech/speech_settings.dart';
-@@ -47,11 +52,14 @@ import '../../usage/usage_stats.dart';
+@@ -47,11 +53,14 @@ import '../../usage/usage_stats.dart';
  import '../../voice/live_words.dart';
  import '../../voice/live_words_model.dart';
  import '../../voice/streaming_pcm.dart';
@@ -138625,7 +139117,7 @@ index 2f99689f..2c93d318 100644
  
  /// Opens a call with the main chat's conversation. [session] gives its id,
  /// creating it for a new chat; [title] heads the page.
-@@ -59,16 +67,214 @@ Future<void> openChatCall(
+@@ -59,16 +68,214 @@ Future<void> openChatCall(
    BuildContext context, {
    required String title,
    required Future<String?> Function() session,
@@ -138844,7 +139336,7 @@ index 2f99689f..2c93d318 100644
        transitionsBuilder: (_, animation, _, child) {
          final curve = CurvedAnimation(parent: animation, curve: AppMotion.enter, reverseCurve: AppMotion.exit);
          // Opening: the page rises out of the dark.
-@@ -79,16 +285,29 @@ Future<void> openChatCall(
+@@ -79,16 +286,29 @@ Future<void> openChatCall(
        },
      ),
    );
@@ -138877,7 +139369,16 @@ index 2f99689f..2c93d318 100644
    @override
    ConsumerState<VoiceCallPage> createState() => _VoiceCallPageState();
  }
-@@ -118,35 +337,70 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -101,6 +321,8 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+     duration: const Duration(milliseconds: 1100),
+   );
+   Timer? _leave;
++  final _camera = CameraSelf();
++  bool _cameraOn = false;
+   DateTime? _since;
+   CallPhase _shown = CallPhase.starting;
+ 
+@@ -118,35 +340,70 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
    /// and the page comes in without its staggered rise.
    bool _still = false;
  
@@ -138961,9 +139462,12 @@ index 2f99689f..2c93d318 100644
        ),
        // The saved ones, not the defaults shown while they load (a first call after launch).
        choices: () async {
-@@ -165,6 +419,9 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -164,7 +421,12 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+         // Asked again after the settings: her voice may have begun meanwhile.
          if ((await callSettings.ready()).cue && _call.cueStill) await playThinkingCue(audio);
        },
++      // 开了「让他看见」就有帧；没开时它几毫秒就返回 null，不拖慢说话。
++      captureFrame: () => _camera.grab(),
      )..addListener(_changed);
 +      // 注册成全局唯一通话；点悬浮球弹回的入口 openChatCall 已经挂好。
 +      ActiveCall.instance.attach(_call, start: DateTime.now(), conv: widget.conversation);
@@ -138971,7 +139475,7 @@ index 2f99689f..2c93d318 100644
      // Changed in 通话设置 (or anywhere) during the call: from the next sentence on.
      ref.listenManual(speechVoiceSettingsProvider, (_, _) => unawaited(_settleVoice()));
      ref.listenManual(voiceSettingsProvider, (_, _) => unawaited(_call.refreshRecognizer()));
-@@ -172,7 +429,57 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -172,7 +434,57 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
      ref.listenManual(callSettingsProvider.select((s) => s.pause), (_, pause) => _call.setPause(pause));
      HapticFeedback.mediumImpact();
      _enter.forward();
@@ -139029,7 +139533,7 @@ index 2f99689f..2c93d318 100644
    }
  
    /// Live captions, once the call listens, when the streaming model is on the phone.
-@@ -209,25 +516,59 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -209,34 +521,86 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
  
    int _settling = 0;
  
@@ -139101,7 +139605,34 @@ index 2f99689f..2c93d318 100644
      } on Object {
        // Without live captions the call goes on as before.
        _live = null;
-@@ -265,6 +606,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+     }
+   }
+ 
++  Future<void> _toggleCamera() async {
++    if (_cameraOn) {
++      await _camera.hide();
++      if (mounted) setState(() => _cameraOn = false);
++      return;
++    }
++    final ok = await _camera.show();
++    if (!mounted) return;
++    setState(() => _cameraOn = ok);
++    if (!ok) {
++      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(context.l10n.speechCallCameraFailed)));
++    }
++  }
++
+   void _changed() {
+     if (!mounted) return;
+     final phase = _call.phase;
++    if (phase == CallPhase.ended && _cameraOn) {
++      _cameraOn = false;
++      unawaited(_camera.hide());
++    }
+     if (phase != _shown) {
+       _arrived(phase);
+       _shown = phase;
+@@ -265,6 +629,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
      switch (phase) {
        case CallPhase.listening when _since == null:
          _since = DateTime.now();
@@ -139109,7 +139640,7 @@ index 2f99689f..2c93d318 100644
          HapticFeedback.lightImpact();
          // Anonymous usage statistics: a call got through (the microphone is on).
          ref.read(usageStatsProvider.notifier).count(UsageCount.call);
-@@ -313,22 +655,108 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -313,22 +678,108 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
  
    @override
    void didChangeAppLifecycleState(AppLifecycleState state) {
@@ -139223,7 +139754,7 @@ index 2f99689f..2c93d318 100644
    void _hangUp() {
      HapticFeedback.heavyImpact();
      _call.hangUp();
-@@ -459,6 +887,8 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -459,6 +910,8 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
  
    @override
    Widget build(BuildContext context) {
@@ -139232,7 +139763,16 @@ index 2f99689f..2c93d318 100644
      final l10n = context.l10n;
      final theme = Theme.of(context);
      _still = AppMotion.reduced(context);
-@@ -645,6 +1075,17 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -558,6 +1011,8 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+                           live: !ended && _since != null,
+                           blur: keyBlur,
+                           onTranscript: _openTranscript,
++                          cameraOn: _cameraOn,
++                          onCamera: _toggleCamera,
+                           onBackdrop: ended
+                               ? null
+                               // Trying voices out plays on her speaker: she stops this reply first.
+@@ -645,6 +1100,17 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
                          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                          crossAxisAlignment: CrossAxisAlignment.end,
                          children: [
@@ -139250,7 +139790,7 @@ index 2f99689f..2c93d318 100644
                            _rise(
                              0.4,
                              CallKey(
-@@ -658,7 +1099,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -658,7 +1124,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
                              distance: 28,
                            ),
                            _rise(
@@ -139259,6 +139799,39 @@ index 2f99689f..2c93d318 100644
                              HangUpKey(
                                key: const ValueKey('call-hang-up'),
                                icon: AppIcons.hangUp,
+@@ -703,6 +1169,8 @@ class _TopBar extends StatelessWidget {
+     required this.live,
+     required this.blur,
+     required this.onTranscript,
++    required this.cameraOn,
++    required this.onCamera,
+     required this.onBackdrop,
+   });
+ 
+@@ -711,6 +1179,8 @@ class _TopBar extends StatelessWidget {
+   final bool live;
+   final bool blur;
+   final VoidCallback onTranscript;
++  final bool cameraOn;
++  final VoidCallback onCamera;
+   final VoidCallback? onBackdrop;
+ 
+   @override
+@@ -767,6 +1237,14 @@ class _TopBar extends StatelessWidget {
+             ),
+           ),
+           const SizedBox(width: 10),
++          _RoundKey(
++            key: const ValueKey('call-camera'),
++            icon: AppIcons.camera,
++            label: cameraOn ? l10n.speechCallCameraOff : l10n.speechCallCameraOn,
++            blur: blur,
++            onTap: onCamera,
++          ),
++          const SizedBox(width: 10),
+           _RoundKey(
+             key: const ValueKey('call-backdrop'),
+             icon: AppIcons.settings,
 diff --git a/app/lib/ui/theme/app_icons.dart b/app/lib/ui/theme/app_icons.dart
 index 0d611ff7..a10a74ef 100644
 --- a/app/lib/ui/theme/app_icons.dart
@@ -141014,6 +141587,27 @@ index 00000000..bb2746df
 +    expect(callStartsHidden(fromRule: false, hiddenSetting: false), isFalse);
 +  });
 +}
+diff --git a/app/test/speech/speech_fakes.dart b/app/test/speech/speech_fakes.dart
+index 973caa65..eb99e930 100644
+--- a/app/test/speech/speech_fakes.dart
++++ b/app/test/speech/speech_fakes.dart
+@@ -153,11 +153,15 @@ class FakeConversation implements CallConversation {
+   void reply(String text, {bool done = false}) => _replies.add(CallReply(text, done: done));
+ 
+   @override
+-  Future<bool> send(String text) async {
++  Future<bool> send(String text, {Uint8List? image}) async {
+     sent.add(text);
++    if (image != null) sentImages++;
+     return accept;
+   }
+ 
++  /// 带图发送的次数（通话里开相机时应该等于说话次数）。
++  int sentImages = 0;
++
+   @override
+   Stream<CallReply> get replies => _replies.stream;
+ 
 diff --git a/app/tool/guide_sync.py b/app/tool/guide_sync.py
 index 5e86021c..2ce10517 100644
 --- a/app/tool/guide_sync.py
