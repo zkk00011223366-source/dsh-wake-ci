@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Wed, 02 Dec 2026 23:34:00 +0800
+Date: Thu, 03 Dec 2026 00:04:00 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 524 files changed, 40615 insertions(+), 2815 deletions(-)
+ 524 files changed, 40651 insertions(+), 2815 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -765,10 +765,10 @@ index 00000000..90a77cf0
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/CallOverlay.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/CallOverlay.kt
 new file mode 100644
-index 00000000..76800bd4
+index 00000000..f27c2bab
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/CallOverlay.kt
-@@ -0,0 +1,446 @@
+@@ -0,0 +1,447 @@
 +package io.github.ccch1mneyyy.dsh_app.call
 +
 +import android.annotation.SuppressLint
@@ -1009,7 +1009,8 @@ index 00000000..76800bd4
 +            collapsed = toCollapsed
 +            val w = if (toCollapsed) sliverW else cardW
 +            val h = if (toCollapsed) sliverH else cardH
-+            val at = EdgeSnap.position(dock, w, h, area, margin)
++            // 收起成条时贴死屏幕边（和相机黄条、虚拟屏红条一个位置）。
++            val at = EdgeSnap.position(dock, w, h, area, if (toCollapsed) 0 else margin)
 +            lp.width = w
 +            lp.height = h
 +            lp.x = at.x
@@ -4170,7 +4171,7 @@ index 612f94d1..34f0079c 100644
  }
  
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
-index 2fc7cd59..78e21823 100644
+index 2fc7cd59..a28ae372 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
 @@ -52,6 +52,8 @@ import java.util.concurrent.TimeUnit
@@ -5130,7 +5131,7 @@ index 2fc7cd59..78e21823 100644
      }
  
      override fun a11yState(): A11yState = when {
-@@ -999,18 +1776,121 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -999,18 +1776,125 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
          else -> A11yState.DISABLED
      }
  
@@ -5157,10 +5158,7 @@ index 2fc7cd59..78e21823 100644
 +        // 屏能建就在执行时按需建；建不出来由后面的错误提示说清楚，不静默降级。
 +        // 默认操作屏三选一：main / background（后台屏，不弹窗）/ virtual（虚拟屏，弹窗）。
 +        // AI 的明确指令（background 参数）优先级更高，在 backgroundTarget 里已先行判断。
-+        val target = runCatching {
-+            app.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
-+                .getString("flutter.virtual_screen_target", "virtual") ?: "virtual"
-+        }.getOrDefault("main")
++        val target = channelSetting()
 +        PhoneRegistry.backgroundSilent = target == "background"
 +        // 【4bn】设置变了就解除"通道粘性"：否则本轮已经粘在 virtual/silent/main 上，
 +        // 用户改完设置下一个任务还是老通道（用户："设置要真实有效"）。
@@ -5175,11 +5173,18 @@ index 2fc7cd59..78e21823 100644
 +        // AI 明确选的通道覆盖回设置值（真机 03:16 全程 channel=virtual 就是这么来的）。
 +        io.github.ccch1mneyyy.dsh_app.wake.WakeTrace.log(
 +            "vscreen: default target=" + target + " silent=" + PhoneRegistry.backgroundSilent)
++        // 设成「自动」时这里不预设：由模型每次自己挑（工具层会要求它明确选）。
 +        val value = target == "virtual" || target == "background"
 +        prefersBackgroundValue = value
 +        prefersBackgroundAt = now
 +        return value
 +    }
++
++    /** 设置里的默认屏原值（main / virtual / background / auto）。 */
++    override fun channelSetting(): String = runCatching {
++        app.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
++            .getString("flutter.virtual_screen_target", "virtual") ?: "virtual"
++    }.getOrDefault("virtual")
 +
      override fun backgroundUnavailable(): String {
          val reason = (backgroundStatus()["reason"] as? String)?.let { "（$it）" } ?: ""
@@ -5254,7 +5259,7 @@ index 2fc7cd59..78e21823 100644
  
      override fun notifyFix(kind: String) = notifyFixFor(tasks, kind)
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt
-index 6c701851..0cef945b 100644
+index 6c701851..bed9e48b 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt
 @@ -1,9 +1,12 @@
@@ -5270,7 +5275,7 @@ index 6c701851..0cef945b 100644
  import java.time.ZoneId
  import java.util.concurrent.atomic.AtomicReference
  
-@@ -13,8 +16,81 @@ enum class A11yState { CONNECTED, ENABLED_NOT_CONNECTED, DISABLED }
+@@ -13,8 +16,83 @@ enum class A11yState { CONNECTED, ENABLED_NOT_CONNECTED, DISABLED }
  interface PhoneEnv {
      /** The master switch. */
      fun enabled(): Boolean
@@ -5297,6 +5302,8 @@ index 6c701851..0cef945b 100644
 +    fun cameraFlip(): Boolean = false
 +    /** 打开视频画面（摄像头小窗）；没权限或被占用返回 false。 */
 +    fun cameraOn(): Boolean = false
++    /** 设置里的「默认操作屏」原值：main / virtual / background / auto。 */
++    fun channelSetting(): String = "virtual"
 +    /** 从已经开着的视频画面里取一帧（没有就 null）。 */
 +    fun cameraGrab(): ByteArray? = null
 +    fun proactiveAlarmSet(
@@ -5353,7 +5360,7 @@ index 6c701851..0cef945b 100644
      fun gate(): UserGate?
      fun driver(screen: PhoneScreen): PhoneDriver?
      fun driver(screen: PhoneScreen, owner: PhoneTasks.Owner): PhoneDriver? = driver(screen)
-@@ -23,6 +99,20 @@ interface PhoneEnv {
+@@ -23,6 +101,20 @@ interface PhoneEnv {
      fun a11yState(): A11yState
      /** Why the background display can't be used, as a sentence for the model. */
      fun backgroundUnavailable(): String
@@ -5374,7 +5381,7 @@ index 6c701851..0cef945b 100644
      fun system(): SystemApi
      fun androidShell(): PhoneShellExecutor? = null
      fun uiText(): PhoneUiText = PhoneUiText.DEFAULT
-@@ -55,7 +145,7 @@ class PhoneCore(
+@@ -55,7 +147,7 @@ class PhoneCore(
      },
  ) {
      private val ui: PhoneUiText get() = env.uiText()
@@ -5383,7 +5390,7 @@ index 6c701851..0cef945b 100644
  
      // An abandoned body may overlap a later execution of the same Owner. Keep its display
      // serial with that body, not a mutable Core-wide field or a fresh lookup when say runs.
-@@ -64,12 +154,26 @@ class PhoneCore(
+@@ -64,12 +156,26 @@ class PhoneCore(
      /** The overlay's status line; 免确认 stays visible the whole time nothing is asked. */
      private fun say(owner: PhoneTasks.Owner, text: String) {
          if (!current(owner)) return
@@ -5411,7 +5418,7 @@ index 6c701851..0cef945b 100644
  
      /**
       * The task's last hard refusal (密码框, 系统设置, 不碰名单), for the `handoff` that usually
-@@ -97,15 +201,30 @@ class PhoneCore(
+@@ -97,15 +203,30 @@ class PhoneCore(
          internal val replayOutcomes: PhoneSkillOutcomes? = null,
          internal val replayDriver: PhoneDriver? = null,
          private val replayApp: PhoneAppIdentity? = null,
@@ -5443,7 +5450,7 @@ index 6c701851..0cef945b 100644
      }
  
      /** Only a first claimed native Selection reaches this path; public args never construct it. */
-@@ -119,28 +238,29 @@ class PhoneCore(
+@@ -119,28 +240,29 @@ class PhoneCore(
          val app = PhoneAppIdentity(selection.app.packageName, selection.app.uid)
          val originalDriver = if (screen == PhoneScreen.BACKGROUND) {
              env.existingReplayDriver(owner, app)?.takeIf { it.screen == PhoneScreen.BACKGROUND }
@@ -5477,7 +5484,7 @@ index 6c701851..0cef945b 100644
          } else when (val result = driverFor(screen, owner)) {
              is Either.Left -> return stop(result.value)
              is Either.Right -> result.value
-@@ -255,7 +375,9 @@ class PhoneCore(
+@@ -255,7 +377,9 @@ class PhoneCore(
              // l10n:keep agent tool result
              return ToolOutput("没有这个手机工具：$name。可用：${PhoneToolCatalog.names.joinToString("、")}", isError = true)
          }
@@ -5488,7 +5495,7 @@ index 6c701851..0cef945b 100644
              // l10n:keep agent tool result
              return ToolOutput("手机操控已在 DSH 设置里关闭。请用户在 设置 → 手机操控 里打开后重启引擎。", isError = true)
          }
-@@ -361,7 +483,7 @@ class PhoneCore(
+@@ -361,7 +485,7 @@ class PhoneCore(
              // MAIN already excludes other app holders. Resolve again after waiting for it,
              // keeping the originally selected package if its label or launcher has changed.
              val refreshMain = name == PhoneToolCatalog.INTENT ||
@@ -5497,7 +5504,7 @@ index 6c701851..0cef945b 100644
              val call = if (prepared != null && !refreshMain) prepared else when (
                  val result = prepare(name, a, owner, prepared?.requestedApp)
              ) {
-@@ -383,6 +505,30 @@ class PhoneCore(
+@@ -383,6 +507,30 @@ class PhoneCore(
                  PhoneToolCatalog.TAP, PhoneToolCatalog.TYPE, PhoneToolCatalog.SCROLL, PhoneToolCatalog.TAP_XY -> act(name, a, scope, owner)
                  PhoneToolCatalog.KEY -> key(a, owner)
                  PhoneToolCatalog.HANDOFF -> handoff(a, scope, owner)
@@ -5528,7 +5535,7 @@ index 6c701851..0cef945b 100644
                  // l10n:keep agent tool result
                  else -> Out("没有这个手机工具：$name", error = true)
              }
-@@ -391,6 +537,673 @@ class PhoneCore(
+@@ -391,6 +539,673 @@ class PhoneCore(
          }
      }
  
@@ -6202,7 +6209,7 @@ index 6c701851..0cef945b 100644
      private fun current(owner: PhoneTasks.Owner): Boolean =
          tasks.isCurrent(owner) && !Thread.currentThread().isInterrupted
  
-@@ -400,7 +1213,7 @@ class PhoneCore(
+@@ -400,7 +1215,7 @@ class PhoneCore(
          // Arbitrary system effects cannot become an implicitly verified UI replay route.
          skillTrace.markIncomplete(owner, PhoneTaskTrace.Gap.UNCERTAIN_RESULT)
          val result = PhoneAndroidShell.run(request, owner, tasks, scope, env.androidShell(),
@@ -6211,7 +6218,7 @@ index 6c701851..0cef945b 100644
          val successfulExit = when (val code = result["exitCode"]) {
              is Int -> code == 0
              is Long -> code == 0L
-@@ -457,18 +1270,15 @@ class PhoneCore(
+@@ -457,18 +1272,15 @@ class PhoneCore(
              PhoneToolCatalog.ANDROID_SHELL -> {
                  if (PhoneAndroidShell.parse(a) == null) return Either.Left(Out(
                      Json.write(PhoneAndroidShell.failure("invalidArguments")), error = true))
@@ -6231,7 +6238,24 @@ index 6c701851..0cef945b 100644
                      UrlPolicy.check(url)?.let {
                          return Either.Left(Out(it, error = true, summary = ui.get("phone_log_open_url", "打开链接"), decision = "refused:url")) // l10n:keep test default
                      }
-@@ -496,7 +1306,6 @@ class PhoneCore(
+@@ -482,6 +1294,16 @@ class PhoneCore(
+                         is Either.Right -> result.value
+                     }
+                     requestedApp = selected
++                    // 默认操作屏设成「自动」：每次由你按任务挑，不许含糊过去。
++                    val bgArg = a.str("background")
++                    if (env.channelSetting() == "auto" && (bgArg == null || bgArg == "auto")) {
++                        return Either.Left(Out(
++                            "默认操作屏设成了「自动」，这一次你得自己定：background=main（在手机上做，机主看得见，"
++                                + "适合要他看着、要他当场确认、或很快做完的事）还是 background=virtual（在虚拟屏里做，"
++                                + "适合跑一阵、会刷屏、或不想打扰他的事）。选好再调一次 open。",
++                            error = true,
++                        ))
++                    }
+                     launch = when (val result = env.system().prepareLaunch(selected)) {
+                         is Either.Left -> return Either.Left(Out(result.value, error = true))
+                         is Either.Right -> result.value
+@@ -496,7 +1318,6 @@ class PhoneCore(
                      is Either.Right -> parsed.value
                  }
                  val kind = a.str("kind") ?: ""
@@ -6239,7 +6263,7 @@ index 6c701851..0cef945b 100644
                  val appQuery = when (spec) {
                      is IntentSpec.Share -> spec.app
                      is IntentSpec.Settings -> spec.app
-@@ -516,15 +1325,23 @@ class PhoneCore(
+@@ -516,15 +1337,23 @@ class PhoneCore(
              }
          }
          if (!current(owner)) return Either.Left(stoppedOut(name))
@@ -6266,7 +6290,7 @@ index 6c701851..0cef945b 100644
          val plan = checkNotNull(call.launch)
          if (url != null) {
              val summary = ui.get("phone_log_open_url_scheme", "打开链接 %1\$s:", url.substringBefore(':')) // l10n:keep test default
-@@ -543,63 +1360,342 @@ class PhoneCore(
+@@ -543,63 +1372,342 @@ class PhoneCore(
          // An explicit package is still subject to app rules even when its handler UID is unknown.
          val app = (plan.target as? SystemTarget.Known)?.app
              ?: checkNotNull(call.requestedApp)
@@ -6622,7 +6646,7 @@ index 6c701851..0cef945b 100644
      }
  
      /** The handler is a dispatch fact. Only the following read describes the actual foreground UI. */
-@@ -690,7 +1786,6 @@ class PhoneCore(
+@@ -690,7 +1798,6 @@ class PhoneCore(
      private fun intent(call: PreparedCall, scope: SerialWorker.Scope, owner: PhoneTasks.Owner): Out {
          if (!current(owner)) return stoppedOut("intent")
          val kind = call.args.str("kind") ?: ""
@@ -6630,7 +6654,7 @@ index 6c701851..0cef945b 100644
          val subject = call.requestedApp.takeIf { kind == "share" }
          subject?.let { subject ->
              safety.checkOpen(subject.packageName, subject.label)?.let {
-@@ -728,7 +1823,7 @@ class PhoneCore(
+@@ -728,7 +1835,7 @@ class PhoneCore(
              is SafetyGate.Result.Go -> Unit
          }
          if (!current(owner)) return stoppedOut(summary)
@@ -6639,7 +6663,7 @@ index 6c701851..0cef945b 100644
      }
  
      /** Consent may wait; recheck the fixed request's app rules at start admission. */
-@@ -803,6 +1898,23 @@ class PhoneCore(
+@@ -803,6 +1910,23 @@ class PhoneCore(
  
      /** The driver for [screen], or the sentence explaining why there is none. */
      private fun driverFor(screen: PhoneScreen, owner: PhoneTasks.Owner): Either<String, PhoneDriver> {
@@ -6663,7 +6687,7 @@ index 6c701851..0cef945b 100644
          val d = env.driver(screen, owner) ?: return Either.Left(unavailable(screen))
          val av = try {
              d.availability()
-@@ -816,8 +1928,210 @@ class PhoneCore(
+@@ -816,8 +1940,210 @@ class PhoneCore(
          return Either.Right(d)
      }
  
@@ -6874,7 +6898,7 @@ index 6c701851..0cef945b 100644
      /** Admission uses the same argument coercion and routing as the actual tool body. */
      fun requiredScreens(name: String, args: Map<String, Any?>): Either<String, List<PhoneScreen>> {
          return requiredScreens(name, Args(args))
-@@ -825,10 +2139,11 @@ class PhoneCore(
+@@ -825,10 +2151,11 @@ class PhoneCore(
  
      private fun requiredScreens(name: String, a: Args): Either<String, List<PhoneScreen>> {
          return when (name) {
@@ -6889,7 +6913,7 @@ index 6c701851..0cef945b 100644
              // Arbitrary system commands take the main/global unknown-app lease, without reading a screen.
              PhoneToolCatalog.INTENT, PhoneToolCatalog.ANDROID_SHELL -> Either.Right(listOf(PhoneScreen.MAIN))
              PhoneToolCatalog.HANDOFF -> Either.Right(if (lastScreen == PhoneScreen.BACKGROUND)
-@@ -852,13 +2167,9 @@ class PhoneCore(
+@@ -852,13 +2179,9 @@ class PhoneCore(
          if (id == null) return Either.Left("缺少 $parameterName（屏幕号，如 s7）。先调用 screen 拿到屏幕号。")
          return PhoneScreen.ofScreenId(id)?.let { Either.Right(it) }
              // l10n:keep agent tool result
@@ -6904,7 +6928,7 @@ index 6c701851..0cef945b 100644
      /** Every returned observation passes the final read policy before a driver candidate is
       * committed. This also covers post-action and stale-refresh frames, not just screen(). */
      private fun returnedScreen(driver: PhoneDriver, snapshot: ScreenSnapshot, owner: PhoneTasks.Owner,
-@@ -871,21 +2182,60 @@ class PhoneCore(
+@@ -871,21 +2194,60 @@ class PhoneCore(
  
      private fun screen(a: Args, owner: PhoneTasks.Owner): Out {
          if (!current(owner)) return stoppedOut("screen")
@@ -6974,7 +6998,7 @@ index 6c701851..0cef945b 100644
          return Out(
              // l10n:keep agent tool result
              if (refused) "没有读取这个屏幕的内容。" else "",
-@@ -897,6 +2247,40 @@ class PhoneCore(
+@@ -897,6 +2259,40 @@ class PhoneCore(
          )
      }
  
@@ -7015,7 +7039,7 @@ index 6c701851..0cef945b 100644
      private fun collect(a: Args, owner: PhoneTasks.Owner): Out {
          if (!current(owner)) return stoppedOut("collect")
          val sid = a.str("screen")
-@@ -912,7 +2296,6 @@ class PhoneCore(
+@@ -912,7 +2308,6 @@ class PhoneCore(
              is Either.Left -> return Out(d.value, error = true, summary = summary, decision = "unavailable")
              is Either.Right -> d.value
          }
@@ -7023,7 +7047,7 @@ index 6c701851..0cef945b 100644
          lastScreen = which
          val pkg = driver.foregroundPackage()
          safety.checkRead(pkg, null)?.let { return Out(it.message, error = true, app = pkg, summary = summary, decision = "refused:${it.rule}") }
-@@ -993,7 +2376,6 @@ class PhoneCore(
+@@ -993,7 +2388,6 @@ class PhoneCore(
              is Either.Right -> route.value
          }
          if (!current(owner)) return stoppedOut(summary)
@@ -7031,7 +7055,7 @@ index 6c701851..0cef945b 100644
          val driver = when (val d = driverFor(which, owner)) {
              is Either.Left -> return Out(d.value, error = true, summary = summary, decision = "unavailable")
              is Either.Right -> d.value
-@@ -1027,7 +2409,7 @@ class PhoneCore(
+@@ -1027,7 +2421,7 @@ class PhoneCore(
              }
              val failure = AtomicReference<SafetyGate.Verdict.Refuse?>(null)
              fun allowed(): Boolean {
@@ -7040,7 +7064,7 @@ index 6c701851..0cef945b 100644
                  if (failure.get() != null) return false
                  (verdict() as? SafetyGate.Verdict.Refuse)?.let { failure.compareAndSet(null, it) }
                  return failure.get() == null
-@@ -1129,7 +2511,6 @@ class PhoneCore(
+@@ -1129,7 +2523,6 @@ class PhoneCore(
              is Either.Left -> return Out(d.value, error = true, summary = summary, decision = "unavailable")
              is Either.Right -> d.value
          }
@@ -7048,7 +7072,7 @@ index 6c701851..0cef945b 100644
          lastScreen = which
          val visual = (action as? PhoneAction.TapXY)?.let { driver.coordinateTarget(it) }
          val target: TargetInfo? = if (id != null && kind != WriteKind.TAP_XY) {
-@@ -1235,14 +2616,14 @@ class PhoneCore(
+@@ -1235,14 +2628,14 @@ class PhoneCore(
      /** The element no longer matches its snapshot: refuse and show the screen as it is now. */
      private fun stale(driver: PhoneDriver, sid: String, summary: String, owner: PhoneTasks.Owner, refusal: String? = null): Out {
          val now = try {
@@ -7066,7 +7090,7 @@ index 6c701851..0cef945b 100644
                      else returnedScreen(driver, observed, owner)
                  }
              }
-@@ -1270,8 +2651,13 @@ class PhoneCore(
+@@ -1270,8 +2663,13 @@ class PhoneCore(
              "home" -> PhoneAction.GlobalKey.HOME
              "recents" -> PhoneAction.GlobalKey.RECENTS
              "notifications" -> PhoneAction.GlobalKey.NOTIFICATIONS
@@ -7081,7 +7105,7 @@ index 6c701851..0cef945b 100644
          }
          val sid = a.str("screen")
          val which = if (sid == null) {
-@@ -1287,13 +2673,22 @@ class PhoneCore(
+@@ -1287,13 +2685,22 @@ class PhoneCore(
              is Either.Left -> return Out(d.value, error = true, summary = summary, decision = "unavailable")
              is Either.Right -> d.value
          }
@@ -7105,7 +7129,7 @@ index 6c701851..0cef945b 100644
          }))
          if (!current(owner)) return stoppedOut(summary)
          val action = PhoneAction.Key(sid ?: "${which.prefix}0", key)
-@@ -1314,6 +2709,22 @@ class PhoneCore(
+@@ -1314,6 +2721,22 @@ class PhoneCore(
          } catch (e: Throwable) { skillTrace.fail(ticket); throw e }
      }
  
@@ -7128,7 +7152,7 @@ index 6c701851..0cef945b 100644
      private fun handoff(a: Args, scope: SerialWorker.Scope, owner: PhoneTasks.Owner): Out {
          if (!current(owner)) return stoppedOut("handoff")
          // l10n:keep agent tool result
-@@ -1362,6 +2773,7 @@ class PhoneCore(
+@@ -1362,6 +2785,7 @@ class PhoneCore(
          summary = summary, decision = "stopped")
  
      companion object {
@@ -7136,7 +7160,7 @@ index 6c701851..0cef945b 100644
          internal const val REPLAY = "replay"
          internal const val FOCUS_TEXT = "focus_text"
  
-@@ -1370,6 +2782,9 @@ class PhoneCore(
+@@ -1370,6 +2794,9 @@ class PhoneCore(
          const val PAUSE_WAIT_MS = 600_000L
          const val HANDOFF_MS = 600_000L
  
@@ -8719,7 +8743,7 @@ index a09015e7..f099f843 100644
          /** No confirmation surface is reachable, so this one action did not run. */
          // l10n:keep agent no-gate protocol
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
-index cbfb0de3..62d0fd26 100644
+index cbfb0de3..e46d5921 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
 @@ -22,8 +22,29 @@ object PhoneToolCatalog {
@@ -8795,7 +8819,7 @@ index cbfb0de3..62d0fd26 100644
              linkedMapOf(
                  // l10n:keep agent tool catalog
                  "command" to str("完整 Android sh 命令，UTF-8 最多 2048 字节；不带 adb shell 前缀，不继承 Ubuntu 路径、环境或工作目录"),
-@@ -79,14 +118,22 @@ object PhoneToolCatalog {
+@@ -79,14 +118,31 @@ object PhoneToolCatalog {
          Tool(
              OPEN,
              // l10n:keep agent tool catalog
@@ -8811,16 +8835,25 @@ index cbfb0de3..62d0fd26 100644
 +                // 三态，默认 auto：模型只有"用户明确要求某块屏"时才填 virtual/main，
 +                // 平时不传 = 按设置开关（之前用布尔值，模型几乎总会填，把开关盖掉了）。
 +                "background" to enum(listOf("auto", "virtual", "silent", "main"),
-+                    "**一律填 auto 或直接省略。** 通道由系统按设置决定（含「默认隐藏」），"
-+                        + "不许自己把设置翻译成 virtual/silent/main——那会盖掉用户设置。"
-+                        + "只有用户**明确说出**「用虚拟屏/用主屏/用后台屏」时才填对应值。"
-+                        + "virtual=显示状态：悬浮窗口直接出现；"
-+                        + "silent=隐藏状态：窗口收成贴边条，只出条不弹窗，点条唤回窗口；"
-+                        + "main=主屏：主屏上不出现任何悬浮物"),
++                    "**默认一律填 auto 或直接省略**，通道按设置走（含「默认隐藏」），别把设置翻译成 "
++                        + "virtual/silent/main 去盖掉它。"
++                        + "用户**明确说出**「用虚拟屏/用主屏/用后台屏」时才填对应值。"
++                        + "**设置是「自动」（工具会提示你选）时：**每件事你自己判断——要机主看着、要他当场确认、"
++                        + "或很快就做完的走 main；跑一阵、会刷屏、或不想打扰他的走 virtual（要收成条就 silent）。"
++                        + "**两块屏的特点（选之前先对照）：**"
++                        + "main=主屏，是机主此刻正在用的那块屏：他看得见全过程，能当场确认/扫码/人脸/按指纹；"
++                        + "但你一操作就会顶到他——挡住/顶掉他正在看的视频、正在玩的游戏、正在手动点的界面，"
++                        + "打断他手上的事。要在他眼前做、要他配合，才用主屏。"
++                        + "virtual=虚拟屏：在后台自己跑，不占也不动他主屏，他能继续看视频、继续手动操作，"
++                        + "两边互不影响；代价是要 Shizuku/ADB 授权，而且**有些东西装不进虚拟屏**——"
++                        + "对多屏敏感的应用（银行、支付、部分游戏风控）、需要系统级确认或 DRM 的页面，"
++                        + "在虚拟屏里会异常或直接起不来，这类只能回主屏做。"
++                        + "silent=虚拟屏（隐藏态，只出贴边条）：同上，但默认不弹窗、不打扰，点条才展开。"
++                        + "**拿不准就问一句，别猜。**"),
              ),
              emptyList(),
          ),
-@@ -159,7 +206,7 @@ object PhoneToolCatalog {
+@@ -159,7 +215,7 @@ object PhoneToolCatalog {
          Tool(
              CLIPBOARD,
              // l10n:keep agent tool catalog
@@ -8829,7 +8862,7 @@ index cbfb0de3..62d0fd26 100644
              // l10n:keep agent tool catalog
              linkedMapOf("set" to str("要写入的文字"), "get" to bool("读取剪贴板")),
              emptyList(),
-@@ -167,14 +214,17 @@ object PhoneToolCatalog {
+@@ -167,14 +223,17 @@ object PhoneToolCatalog {
          Tool(
              SCREEN,
              // l10n:keep agent tool catalog
@@ -8849,7 +8882,7 @@ index cbfb0de3..62d0fd26 100644
              ),
              emptyList(),
          ),
-@@ -204,7 +254,10 @@ object PhoneToolCatalog {
+@@ -204,7 +263,10 @@ object PhoneToolCatalog {
          Tool(
              TYPE,
              // l10n:keep agent tool catalog
@@ -8861,7 +8894,7 @@ index cbfb0de3..62d0fd26 100644
              linkedMapOf(
                  "screen" to SCREEN_ID,
                  // l10n:keep agent tool catalog
-@@ -232,7 +285,7 @@ object PhoneToolCatalog {
+@@ -232,7 +294,7 @@ object PhoneToolCatalog {
          Tool(
              KEY,
              // l10n:keep agent tool catalog
@@ -8870,7 +8903,7 @@ index cbfb0de3..62d0fd26 100644
              // l10n:keep agent tool catalog
              linkedMapOf("key" to enum(KEYS, "按键"), "screen" to str("屏幕号；省略时作用于主屏")),
              listOf("key"),
-@@ -240,10 +293,10 @@ object PhoneToolCatalog {
+@@ -240,10 +302,10 @@ object PhoneToolCatalog {
          Tool(
              TAP_XY,
              // l10n:keep agent tool catalog
@@ -8883,7 +8916,7 @@ index cbfb0de3..62d0fd26 100644
                  // l10n:keep agent tool catalog
                  "x" to int("横坐标（像素，从 0 开始）"),
                  // l10n:keep agent tool catalog
-@@ -262,11 +315,224 @@ object PhoneToolCatalog {
+@@ -262,11 +324,224 @@ object PhoneToolCatalog {
          Tool(
              HANDOFF,
              // l10n:keep agent tool catalog
@@ -9109,7 +9142,7 @@ index cbfb0de3..62d0fd26 100644
          Tool(
              DIAGNOSTICS,
              // l10n:keep agent tool catalog
-@@ -283,7 +549,7 @@ object PhoneToolCatalog {
+@@ -283,7 +558,7 @@ object PhoneToolCatalog {
  
      val names: List<String> = tools.map { it.name }
  
@@ -18222,10 +18255,10 @@ index 00000000..19aecfea
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/vscreen/VirtualScreenOverlay.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/vscreen/VirtualScreenOverlay.kt
 new file mode 100644
-index 00000000..a0b989a2
+index 00000000..32e7068f
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/vscreen/VirtualScreenOverlay.kt
-@@ -0,0 +1,3163 @@
+@@ -0,0 +1,3165 @@
 +package io.github.ccch1mneyyy.dsh_app.phone.vscreen
 +
 +import io.github.ccch1mneyyy.dsh_app.phone.PhoneRegistry
@@ -19817,10 +19850,12 @@ index 00000000..a0b989a2
 +        val margin = (10 * px).roundToInt()
 +        // 窗口 = 画面：高度不再给把手留空间（把手是独立窗口）。
 +        // 全屏不按贴边位置摆：钉在安全区左上角。
++        // 条形态贴死屏幕边（和通话绿条、相机黄条一致）；窗口仍留边距。
++        val edge = if (next == Shape.SLIVER) 0 else margin
 +        val at = if (next == Shape.EXPAND && fullscreen) {
 +            WindowPos(EdgeSnap.minX(area, margin), EdgeSnap.minY(area, margin))
 +        } else {
-+            EdgeSnap.position(dock, w, h, area, margin)
++            EdgeSnap.position(dock, w, h, area, edge)
 +        }
 +        lp.width = w
 +        lp.height = h
@@ -132886,10 +132921,10 @@ index c089d192..5f01b451 100644
        skippedVersion: () => prefs.getString(_skippedKey),
 diff --git a/app/lib/state/virtual_screen_state.dart b/app/lib/state/virtual_screen_state.dart
 new file mode 100644
-index 00000000..86d8ed29
+index 00000000..603ad5e4
 --- /dev/null
 +++ b/app/lib/state/virtual_screen_state.dart
-@@ -0,0 +1,462 @@
+@@ -0,0 +1,463 @@
 +import 'dart:async';
 +
 +import 'package:flutter/services.dart';
@@ -132965,7 +133000,8 @@ index 00000000..86d8ed29
 +/// 截止时间过了还没起来 → 本次不再弹窗，继续只剩球（再按一次【切换】或点眼睛才恢复）。
 +DateTime? vscreenAwaitPictureUntil;
 +
-+enum VirtualScreenTarget { main, background, virtual }
++/// 默认操作屏：主屏 / 后台屏（隐藏的虚拟屏）/ 虚拟屏 / 自动（由它按任务自己挑）。
++enum VirtualScreenTarget { main, background, virtual, auto }
 +
 +final virtualScreenSettingsProvider =
 +    NotifierProvider<VirtualScreenSettingsController, VirtualScreenSettings>(VirtualScreenSettingsController.new);
@@ -134916,7 +134952,7 @@ index 00000000..efac9517
 +  }
 +}
 diff --git a/app/lib/ui/phone/dnd_mode_page.dart b/app/lib/ui/phone/dnd_mode_page.dart
-index 3a23e526..abee1c96 100644
+index 3a23e526..c45ce762 100644
 --- a/app/lib/ui/phone/dnd_mode_page.dart
 +++ b/app/lib/ui/phone/dnd_mode_page.dart
 @@ -16,8 +16,8 @@ import '../common/row_marks.dart';
@@ -134992,7 +135028,7 @@ index 3a23e526..abee1c96 100644
      final waiting = using == PhonePrivilegedMode.root && bg.root.starting;
      final open = _open ?? (bg.effectiveReady ? PhonePrivilegedMode.off : using);
      final choices = <Widget>[
-@@ -276,36 +239,101 @@ class _PhoneDndPageState extends ConsumerState<PhoneDndPage> {
+@@ -276,36 +239,108 @@ class _PhoneDndPageState extends ConsumerState<PhoneDndPage> {
                  subtitle: bg.effectiveReady ? l10n.phoneReady : (waiting ? bg.effectiveReason : null),
                  trailing: TextButton(onPressed: _ready ? _close : null, child: Text(l10n.commonClose)),
                ),
@@ -135018,7 +135054,11 @@ index 3a23e526..abee1c96 100644
 +              // 原来的「后台屏」不是第三条通道——它就是隐藏态的虚拟屏，现在变成
 +              // 虚拟屏下面那个「默认隐藏（只留黄条）」开关。
 +              // AI 的明确指令（background=main/virtual/silent）仍然优先于这里。
-+              for (final option in const [VirtualScreenTarget.main, VirtualScreenTarget.virtual])
++              for (final option in const [
++                VirtualScreenTarget.main,
++                VirtualScreenTarget.virtual,
++                VirtualScreenTarget.auto,
++              ])
                  ListPageRow(
 -                  leading: const SizedBox(),
 -                  title: l10n.phonePreviewTitle,
@@ -135032,6 +135072,7 @@ index 3a23e526..abee1c96 100644
 +                  title: switch (option) {
 +                    VirtualScreenTarget.main => '默认操作：主屏',
 +                    VirtualScreenTarget.virtual => '默认操作：虚拟屏',
++                    VirtualScreenTarget.auto => '默认操作：自动选择主屏幕/虚拟屏',
 +                    _ => '默认操作：虚拟屏',
 +                  },
 +                  subtitle: switch (option) {
@@ -135039,6 +135080,8 @@ index 3a23e526..abee1c96 100644
 +                    VirtualScreenTarget.virtual => hidden
 +                        ? '任务在虚拟屏里做；默认隐藏，只出黄条，点条展开'
 +                        : '任务在虚拟屏里做，悬浮窗自动弹出',
++                    VirtualScreenTarget.auto => '每件事由它判断：要你看着、要你当场确认、很快就做完的走主屏；'
++                        '跑一阵、会刷屏、不想打扰你的走虚拟屏',
 +                    _ => null,
 +                  },
 +                  subtitleMaxLines: 2,
@@ -135116,7 +135159,7 @@ index 3a23e526..abee1c96 100644
          if (_error case final error? when error != bg.effectiveReason) PhoneNote(tone: NoteTone.warn, text: error),
          if (bg.keep.enabled && _keepStatus(bg.keep).$1 != null)
            PhoneNote(
-@@ -327,66 +355,6 @@ class _PhoneDndPageState extends ConsumerState<PhoneDndPage> {
+@@ -327,66 +362,6 @@ class _PhoneDndPageState extends ConsumerState<PhoneDndPage> {
            children: [
              if (using != PhonePrivilegedMode.off && bg.privileged != null)
                ListPageCard(margin: _groupMargin, children: [_keepRow(using, bg.keep)]),
