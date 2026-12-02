@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Thu, 03 Dec 2026 02:53:21 +0800
+Date: Thu, 03 Dec 2026 02:54:42 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 525 files changed, 41160 insertions(+), 2829 deletions(-)
+ 525 files changed, 41180 insertions(+), 2829 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -1437,10 +1437,10 @@ index 00000000..8cd274ec
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/camera/CameraSelf.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/camera/CameraSelf.kt
 new file mode 100644
-index 00000000..5794ec14
+index 00000000..1535c011
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/camera/CameraSelf.kt
-@@ -0,0 +1,634 @@
+@@ -0,0 +1,640 @@
 +package io.github.ccch1mneyyy.dsh_app.camera
 +
 +import android.annotation.SuppressLint
@@ -1530,10 +1530,16 @@ index 00000000..5794ec14
 +    /** 当前用的是哪颗镜头：front / back。 */
 +    fun facingName(): String = if (front) "front" else "back"
 +
++    /** 最近一次换镜头的时间（开机毫秒）：Dart 轮询它来补发提示。 */
++    @Volatile
++    var lastFlipAt: Long = 0L
++        private set
++
 +    fun flip(): Boolean {
 +        val w = window ?: return false
 +        front = !front
 +        w.reopen(front)
++        lastFlipAt = android.os.SystemClock.elapsedRealtime()
 +        return true
 +    }
 +
@@ -7221,7 +7227,7 @@ index 6c701851..bed9e48b 100644
          private val WRITES = setOf(FOCUS_TEXT, PhoneToolCatalog.TAP, PhoneToolCatalog.TYPE, PhoneToolCatalog.TAP_XY, PhoneToolCatalog.OPEN)
          /** An uncertain effect call tightens draft eligibility; it does not prove input was dispatched. */
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
-index 4a76535f..c3065a68 100644
+index 4a76535f..0c252db9 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 @@ -1,8 +1,20 @@
@@ -8037,7 +8043,7 @@ index 4a76535f..c3065a68 100644
              "acknowledgeTaskInterruption" -> async(result) {
                  (call.argument<Any?>("batchToken") as? String)?.let(control::acknowledgeTaskInterruption) == true
              }
-@@ -237,9 +952,164 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -237,9 +952,165 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  if (enabled == null) result.success(false)
                  else async(result, shortControl = true) { control.setSkillSavePrompt(enabled) }
              }
@@ -8070,6 +8076,7 @@ index 4a76535f..c3065a68 100644
 +            "cameraSelfFlip" -> result.success(CameraSelf.flip())
 +            "cameraSelfRunning" -> result.success(CameraSelf.isRunning())
 +            "cameraSelfFacing" -> result.success(CameraSelf.facingName())
++            "cameraSelfFlipAt" -> result.success(CameraSelf.lastFlipAt)
 +            "cameraSelfGrab" -> result.success(CameraSelf.grab())
 +            "lockPrefs" -> result.success(mapOf(
 +                "lockScreenOps" to control.lockScreenOpsOn(), "autoUnlock" to control.autoUnlockOn()))
@@ -8202,7 +8209,7 @@ index 4a76535f..c3065a68 100644
              "discardSkillReplay" -> {
                  val args = call.arguments as? Map<*, *>
                  val id = args?.get("invocation") as? String
-@@ -249,6 +1119,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -249,6 +1120,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  result.success(if (removed) mapOf("kind" to "discarded") else replayRejected("stale"))
              }
              "setBackgroundPreview" -> result.success(control.preview.setEnabled(call.argument<Boolean>("enabled") == true))
@@ -8306,7 +8313,7 @@ index 4a76535f..c3065a68 100644
              "setBackgroundKeep" -> {
                  val selected = call.argument<String>("mode").orEmpty()
                  val enabled = call.argument<Boolean>("enabled") == true
-@@ -388,6 +1355,165 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -388,6 +1356,165 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          control.skillDrafts.clientCurrent(value.client) && control.skillDrafts.currentEpoch() == value.epoch &&
          value.origin.runtime.phoneSkillOriginCurrent(value.origin)
  
@@ -131243,10 +131250,10 @@ index 00000000..29bb1ec3
 +}
 diff --git a/app/lib/speech/call/camera_self.dart b/app/lib/speech/call/camera_self.dart
 new file mode 100644
-index 00000000..079d5bd9
+index 00000000..659e243e
 --- /dev/null
 +++ b/app/lib/speech/call/camera_self.dart
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,73 @@
 +// 通话里的自拍小窗：本地实时预览，说话时取最近一帧随消息带给模型。
 +// 原生是悬浮窗（android/.../camera/CameraSelf.kt）：预览和取帧用同一个相机会话，
 +// 不用每次开关相机。
@@ -131291,6 +131298,15 @@ index 00000000..079d5bd9
 +      return await _channel.invokeMethod<String>('cameraSelfFacing') ?? '';
 +    } on Object {
 +      return '';
++    }
++  }
++
++  /// 最近一次换镜头的时间戳（开机毫秒）；0 = 还没换过。
++  Future<int> flipAt() async {
++    try {
++      return await _channel.invokeMethod<int>('cameraSelfFlipAt') ?? 0;
++    } on Object {
++      return 0;
 +    }
 +  }
 +
@@ -131532,7 +131548,7 @@ index a361bf55..a7f48c05 100644
    await audio.end(id);
  }
 diff --git a/app/lib/speech/call/voice_call.dart b/app/lib/speech/call/voice_call.dart
-index d97ef1a0..985d79cf 100644
+index d97ef1a0..75431b42 100644
 --- a/app/lib/speech/call/voice_call.dart
 +++ b/app/lib/speech/call/voice_call.dart
 @@ -18,9 +18,15 @@
@@ -131712,7 +131728,7 @@ index d97ef1a0..985d79cf 100644
      if (_phase == CallPhase.ended) return;
      if (!sent) {
        _replyDone = true;
-@@ -432,15 +501,175 @@ class VoiceCallController extends ChangeNotifier {
+@@ -432,15 +501,179 @@ class VoiceCallController extends ChangeNotifier {
      }
    }
  
@@ -131762,17 +131778,20 @@ index d97ef1a0..985d79cf 100644
 +        return;
 +      }
 +      if (!running) return;
++      // 换镜头：原生侧会打时间戳，变了就发提示（比比对镜头状态可靠）。
++      final flipAt = await CameraSelf().flipAt();
 +      final lens = await CameraSelf().facing();
-+      if (lens.isEmpty) return;
 +      if (!_sawCamera) {
 +        _sawCamera = true;
 +        _lens = lens;
++        _flipSeen = flipAt;
 +        return;
 +      }
-+      if (_lens.isNotEmpty && lens != _lens) {
++      if (flipAt != _flipSeen) {
++        _flipSeen = flipAt;
 +        _lens = lens;
-+        await cameraFlipped(lens);
-+      } else {
++        if (lens.isNotEmpty) await cameraFlipped(lens);
++      } else if (lens.isNotEmpty) {
 +        _lens = lens;
 +      }
 +    });
@@ -131811,6 +131830,7 @@ index d97ef1a0..985d79cf 100644
 +  /// 轮询放在控制器里（页面收起后仍然活着），才收得到这些动作。
 +  Timer? _camWatch;
 +  String _lens = '';
++  int _flipSeen = 0;
 +  bool _sawCamera = false;
 +  bool _proactive = false;
 +  Timer? _silenceTimer;
@@ -131894,7 +131914,7 @@ index d97ef1a0..985d79cf 100644
        if (_turns.isNotEmpty) _turns.last = CallTurn(_turns.last.you, her: text);
        notifyListeners();
      }
-@@ -496,15 +725,26 @@ class VoiceCallController extends ChangeNotifier {
+@@ -496,15 +729,26 @@ class VoiceCallController extends ChangeNotifier {
      unawaited(thinkingCue?.call());
    }
  
@@ -131921,7 +131941,7 @@ index d97ef1a0..985d79cf 100644
            if (_phase == CallPhase.thinking || _phase == CallPhase.listening) _set(CallPhase.speaking);
          case SpeechOutLevel(:final value):
            _voiceLevel = value;
-@@ -517,9 +757,22 @@ class VoiceCallController extends ChangeNotifier {
+@@ -517,9 +761,22 @@ class VoiceCallController extends ChangeNotifier {
              _set(CallPhase.listening);
            }
          case SpeechOutFailed(:final error):
@@ -131944,7 +131964,7 @@ index d97ef1a0..985d79cf 100644
            if (_phase == CallPhase.speaking || _phase == CallPhase.thinking) _set(CallPhase.listening);
        }
      });
-@@ -587,6 +840,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -587,6 +844,7 @@ class VoiceCallController extends ChangeNotifier {
        if (ready != null) {
          _initialSpeaker = null;
          _set(CallPhase.listening);
@@ -131952,7 +131972,7 @@ index d97ef1a0..985d79cf 100644
          ready.complete();
          return;
        }
-@@ -619,6 +873,18 @@ class VoiceCallController extends ChangeNotifier {
+@@ -619,6 +877,18 @@ class VoiceCallController extends ChangeNotifier {
      _set(CallPhase.listening);
    }
  
@@ -131971,7 +131991,7 @@ index d97ef1a0..985d79cf 100644
    void hangUp() => _end(CallEnd.hungUp);
  
    /// The app went to the background: Android gives a backgrounded app no
-@@ -628,13 +894,21 @@ class VoiceCallController extends ChangeNotifier {
+@@ -628,13 +898,21 @@ class VoiceCallController extends ChangeNotifier {
    }
  
    void _end(CallEnd why) {
@@ -131993,7 +132013,7 @@ index d97ef1a0..985d79cf 100644
      unawaited(audio.stopCall());
      unawaited(_replySub?.cancel());
      unawaited(_audioSub?.cancel());
-@@ -649,6 +923,13 @@ class VoiceCallController extends ChangeNotifier {
+@@ -649,6 +927,13 @@ class VoiceCallController extends ChangeNotifier {
        unawaited(const DiagnosticsChannel().recordVoiceStage('listening'));
      }
      _phase = phase;
