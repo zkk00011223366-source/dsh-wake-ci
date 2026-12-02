@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Wed, 02 Dec 2026 23:00:40 +0800
+Date: Wed, 02 Dec 2026 23:03:43 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 524 files changed, 40558 insertions(+), 2815 deletions(-)
+ 524 files changed, 40563 insertions(+), 2815 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -131311,7 +131311,7 @@ index a361bf55..a7f48c05 100644
    await audio.end(id);
  }
 diff --git a/app/lib/speech/call/voice_call.dart b/app/lib/speech/call/voice_call.dart
-index d97ef1a0..a350efca 100644
+index d97ef1a0..39ffb198 100644
 --- a/app/lib/speech/call/voice_call.dart
 +++ b/app/lib/speech/call/voice_call.dart
 @@ -18,9 +18,14 @@
@@ -131437,15 +131437,16 @@ index d97ef1a0..a350efca 100644
          if (audio.requiresSpeakerAck) {
            // A newer control can supersede this request while the call starts.
            // start() still waits for the current acknowledgement or call end.
-@@ -301,6 +351,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -301,6 +351,8 @@ class VoiceCallController extends ChangeNotifier {
            _speaker = await audio.speaker(_speaker);
          }
          _set(CallPhase.listening);
 +        ActiveCall.eventSink?.call('started');
++        unawaited(_offerPacing());
        case CallStart.permission:
          _end(CallEnd.permission);
        case CallStart.microphone || CallStart.unavailable:
-@@ -338,6 +389,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -338,6 +390,7 @@ class VoiceCallController extends ChangeNotifier {
          }
          _set(CallPhase.hearing);
        case Utterance(:final wav, :final duration):
@@ -131453,7 +131454,7 @@ index d97ef1a0..a350efca 100644
          unawaited(const DiagnosticsChannel().recordVoiceStage('utterance_ready'));
          // Finished before [confirmAfter]: the words decide.
          _overTimer?.cancel();
-@@ -400,11 +452,21 @@ class VoiceCallController extends ChangeNotifier {
+@@ -400,11 +453,21 @@ class VoiceCallController extends ChangeNotifier {
        return;
      }
      _heard = text.trim();
@@ -131475,7 +131476,7 @@ index d97ef1a0..a350efca 100644
      _turn++;
      // Skipped while this was being made out: it still goes, its reply is not read.
      final hushed = mine == _hushed;
-@@ -423,7 +485,12 @@ class VoiceCallController extends ChangeNotifier {
+@@ -423,7 +486,12 @@ class VoiceCallController extends ChangeNotifier {
        _cueTimer = Timer(cueAfter, _cue);
        _set(CallPhase.thinking);
      }
@@ -131489,7 +131490,7 @@ index d97ef1a0..a350efca 100644
      if (_phase == CallPhase.ended) return;
      if (!sent) {
        _replyDone = true;
-@@ -432,15 +499,123 @@ class VoiceCallController extends ChangeNotifier {
+@@ -432,15 +500,127 @@ class VoiceCallController extends ChangeNotifier {
      }
    }
  
@@ -131500,7 +131501,6 @@ index d97ef1a0..a350efca 100644
 +    if (_phase == CallPhase.ended) return;
 +    // 视频通话：它有眼睛了。什么时候再开口、隔多久，都由它自己定：
 +    // 它可以在这一轮里用 set_proactive_silence 定自己下一次停顿的秒数，不设就不主动开口。
-+    _eyes = true;
 +    expectReply();
 +    if (_phase != CallPhase.ended) _set(CallPhase.thinking);
 +    Uint8List? frame;
@@ -131520,13 +131520,10 @@ index d97ef1a0..a350efca 100644
 +    );
 +  }
 +
-+  /// 机主把摄像头关了：告诉它一声，并把「有眼睛」的节奏停掉。
-+  /// 打开有提示、关闭没有的话，它会一直以为自己还看得见。
++  /// 机主把摄像头关了：告诉它一声。
++  /// 节奏不替它清零——想安静下来，它自己把秒数设 0。
 +  Future<void> cameraClosed() async {
 +    if (_phase == CallPhase.ended) return;
-+    _eyes = false;
-+    _silenceTimer?.cancel();
-+    _silenceTimer = null;
 +    await conversation.send('$callCueMark（摄像头已经关掉了，你现在看不到画面了。）');
 +  }
 +
@@ -131545,8 +131542,6 @@ index d97ef1a0..a350efca 100644
 +  /// 主动陪伴来电：AI 说完进入等待后，机主沉默 [proactiveSilence] 就递一句「继续说」，
 +  /// 让 AI 持续主动说话、观察机主回应；机主一开口或通话结束立即停表。
 +  Duration _proactiveSilence = const Duration(seconds: 8);
-+  /// 视频通话里摄像头开着 = 它有眼睛了。
-+  bool _eyes = false;
 +  bool _proactive = false;
 +  Timer? _silenceTimer;
 +
@@ -131563,10 +131558,20 @@ index d97ef1a0..a350efca 100644
 +    _silenceTimer = Timer(_proactiveSilence, _nudge);
 +  }
 +
-+  /// 视频通话里有眼睛时的节奏：秒数由它自己用 set_proactive_silence 定。
++  /// 接通时说一次（不可见、不当成必须回应的回合）：要不要主动开口、隔多久，
++  /// 是它自己的事。语音通话和视频通话一样。
++  Future<void> _offerPacing() async {
++    if (_proactive || _phase != CallPhase.listening) return;
++    await conversation.send(
++      '$callCueMark（通话接通了。要不要主动说话、隔多久说，都由你定：'
++      '想隔一会儿主动开口，就调用 set_proactive_silence 设一个秒数；不想就一直等机主说话。）',
++    );
++  }
++
++  /// 通话里的节奏：秒数由它自己用 set_proactive_silence 定，0 = 不主动开口。
 +  /// 没设（0）就不主动开口——什么时候说话是它的事，不是钟的事。
 +  Future<void> _armPacedSilence() async {
-+    if (!_eyes || _proactive) return;
++    if (_proactive) return;
 +    final seconds = await ProactiveChannel().silenceSeconds();
 +    if (seconds <= 0 || _disposed || _phase != CallPhase.listening) return;
 +    _silenceTimer?.cancel();
@@ -131619,7 +131624,7 @@ index d97ef1a0..a350efca 100644
        if (_turns.isNotEmpty) _turns.last = CallTurn(_turns.last.you, her: text);
        notifyListeners();
      }
-@@ -496,15 +671,26 @@ class VoiceCallController extends ChangeNotifier {
+@@ -496,15 +676,26 @@ class VoiceCallController extends ChangeNotifier {
      unawaited(thinkingCue?.call());
    }
  
@@ -131646,7 +131651,7 @@ index d97ef1a0..a350efca 100644
            if (_phase == CallPhase.thinking || _phase == CallPhase.listening) _set(CallPhase.speaking);
          case SpeechOutLevel(:final value):
            _voiceLevel = value;
-@@ -517,9 +703,22 @@ class VoiceCallController extends ChangeNotifier {
+@@ -517,9 +708,22 @@ class VoiceCallController extends ChangeNotifier {
              _set(CallPhase.listening);
            }
          case SpeechOutFailed(:final error):
@@ -131669,7 +131674,7 @@ index d97ef1a0..a350efca 100644
            if (_phase == CallPhase.speaking || _phase == CallPhase.thinking) _set(CallPhase.listening);
        }
      });
-@@ -587,6 +786,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -587,6 +791,7 @@ class VoiceCallController extends ChangeNotifier {
        if (ready != null) {
          _initialSpeaker = null;
          _set(CallPhase.listening);
@@ -131677,7 +131682,7 @@ index d97ef1a0..a350efca 100644
          ready.complete();
          return;
        }
-@@ -619,6 +819,18 @@ class VoiceCallController extends ChangeNotifier {
+@@ -619,6 +824,18 @@ class VoiceCallController extends ChangeNotifier {
      _set(CallPhase.listening);
    }
  
@@ -131696,7 +131701,7 @@ index d97ef1a0..a350efca 100644
    void hangUp() => _end(CallEnd.hungUp);
  
    /// The app went to the background: Android gives a backgrounded app no
-@@ -628,13 +840,19 @@ class VoiceCallController extends ChangeNotifier {
+@@ -628,13 +845,19 @@ class VoiceCallController extends ChangeNotifier {
    }
  
    void _end(CallEnd why) {
@@ -131716,7 +131721,7 @@ index d97ef1a0..a350efca 100644
      unawaited(audio.stopCall());
      unawaited(_replySub?.cancel());
      unawaited(_audioSub?.cancel());
-@@ -649,6 +867,13 @@ class VoiceCallController extends ChangeNotifier {
+@@ -649,6 +872,13 @@ class VoiceCallController extends ChangeNotifier {
        unawaited(const DiagnosticsChannel().recordVoiceStage('listening'));
      }
      _phase = phase;
