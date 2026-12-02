@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Wed, 02 Dec 2026 16:03:45 +0800
+Date: Wed, 02 Dec 2026 17:32:41 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 522 files changed, 40297 insertions(+), 2814 deletions(-)
+ 522 files changed, 40339 insertions(+), 2814 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -1293,10 +1293,10 @@ index 00000000..ce123ba0
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/VoiceCallEntryActivity.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/VoiceCallEntryActivity.kt
 new file mode 100644
-index 00000000..76593883
+index 00000000..d3b1c9a2
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/VoiceCallEntryActivity.kt
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,59 @@
 +package io.github.ccch1mneyyy.dsh_app.call
 +
 +import android.app.Activity
@@ -1318,12 +1318,13 @@ index 00000000..76593883
 +    override fun onCreate(savedInstanceState: Bundle?) {
 +        super.onCreate(savedInstanceState)
 +        val fromRule = intent?.getBooleanExtra(ShortcutsPlugin.EXTRA_FROM_RULE, false) == true
++        val video = intent?.getBooleanExtra(ShortcutsPlugin.EXTRA_VIDEO, false) == true
 +        val text = intent?.getStringExtra(ShortcutsPlugin.EXTRA_TEXT).orEmpty()
 +        val silence = intent?.getIntExtra(ShortcutsPlugin.EXTRA_SILENCE, 0) ?: 0
 +        val hidden = runCatching { PhoneRegistry.proactiveCallHidden(applicationContext) }.getOrDefault(false)
 +        WakeTrace.log("entry: hidden=$hidden fromRule=$fromRule text=${text.length}")
 +        val delivered = hidden && runCatching {
-+            PhoneRegistry.proactive?.emitCall(text, silence, fromRule) == true
++            PhoneRegistry.proactive?.emitCall(text, silence, fromRule, video) == true
 +        }.getOrDefault(false)
 +        if (delivered) {
 +            runCatching { CallOverlay.show(this, 0, startCollapsed = true) }
@@ -1337,6 +1338,7 @@ index 00000000..76593883
 +                        .putExtra(ShortcutsPlugin.EXTRA_TEXT, text)
 +                        .putExtra(ShortcutsPlugin.EXTRA_SILENCE, silence)
 +                        .putExtra(ShortcutsPlugin.EXTRA_FROM_RULE, fromRule)
++                        .putExtra(ShortcutsPlugin.EXTRA_VIDEO, video)
 +                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
 +                )
 +            }
@@ -2336,10 +2338,10 @@ index 00000000..429814fc
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt
 new file mode 100644
-index 00000000..063632b2
+index 00000000..1b950fbc
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/companion/ProactiveCare.kt
-@@ -0,0 +1,457 @@
+@@ -0,0 +1,459 @@
 +package io.github.ccch1mneyyy.dsh_app.companion
 +
 +
@@ -2467,7 +2469,7 @@ index 00000000..063632b2
 +     * 透明入口（AI 键 / 隐藏来电共用）：让 Dart 无页面起通话。
 +     * [text] 为空时 Dart 念唤醒招呼；规则来电传规则文案当开场白。
 +     */
-+    fun emitCall(text: String, silence: Int, fromRule: Boolean): Boolean {
++    fun emitCall(text: String, silence: Int, fromRule: Boolean, video: Boolean = false): Boolean {
 +        val sink = callEvents ?: return false
 +        val session = pendingSession ?: ruleSessionId ?: ""
 +        pendingSession = null
@@ -2477,6 +2479,7 @@ index 00000000..063632b2
 +                "silence" to silence,
 +                "fromRule" to fromRule,
 +                "session" to session,
++                "video" to video,
 +            ),
 +        )
 +        return true
@@ -2486,10 +2489,10 @@ index 00000000..063632b2
 +     * 模型 voice_call 工具的路由（第一层：机主让它打电话）：跟规则来电分开——
 +     * 不进规则专用对话、不开沉默续话，按「机主自己发起」的通话走。
 +     */
-+    fun voiceCallText(text: String): Boolean {
++    fun voiceCallText(text: String, video: Boolean = false): Boolean {
 +        val rule = Rule(UUID.randomUUID().toString(), "dailyAt", 0, "voiceCall", text)
 +        // 巡检正在进行时模型调的工具，就是规则来电：落在规则对话里，按规则断句续话。
-+        voiceCall(rule, fromRule = ruleSessionId != null)
++        voiceCall(rule, fromRule = ruleSessionId != null, video = video)
 +        return true
 +    }
 +
@@ -2681,15 +2684,15 @@ index 00000000..063632b2
 +        if (!asked) notify(rule)
 +    }
 +
-+    private fun voiceCall(rule: Rule, fromRule: Boolean = true, session: String? = null) {
++    private fun voiceCall(rule: Rule, fromRule: Boolean = true, session: String? = null, video: Boolean = false) {
 +        // 模型工具的 voice_call 在 dsh-phone-1 线程上调用；startActivity 要求主线程，
 +        // 否则抛 @UiThread RuntimeException、电话根本没起来（08:23 实测三次全废）。
 +        val target = session ?: ruleSessionId
-+        if (Looper.myLooper() == Looper.getMainLooper()) launchCall(rule, fromRule, target)
-+        else main.post { launchCall(rule, fromRule, target) }
++        if (Looper.myLooper() == Looper.getMainLooper()) launchCall(rule, fromRule, target, video)
++        else main.post { launchCall(rule, fromRule, target, video) }
 +    }
 +
-+    private fun launchCall(rule: Rule, fromRule: Boolean, session: String?) {
++    private fun launchCall(rule: Rule, fromRule: Boolean, session: String?, video: Boolean = false) {
 +        pendingSession = session
 +        // 记呼叫任务：跟踪这通的结果，未回复状态会随评估消息带给模型。
 +        callTasks.getOrPut(rule.id) { CallTask(rule) }
@@ -2713,6 +2716,7 @@ index 00000000..063632b2
 +                    if (fromRule) silenceSeconds().toInt() else 0,
 +                )
 +                .putExtra(io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_FROM_RULE, fromRule)
++                .putExtra(io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_VIDEO, video)
 +                .putExtra(io.github.ccch1mneyyy.dsh_app.shortcuts.ShortcutsPlugin.EXTRA_SESSION, session)
 +                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 +            context.startActivity(intent)
@@ -4094,7 +4098,7 @@ index 612f94d1..34f0079c 100644
  }
  
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
-index 2fc7cd59..8eec9325 100644
+index 2fc7cd59..bd9bf6da 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
 @@ -52,6 +52,8 @@ import java.util.concurrent.TimeUnit
@@ -4965,7 +4969,7 @@ index 2fc7cd59..8eec9325 100644
 +            ?: mapOf("ok" to false, "reason" to "unavailable"))
 +    }
 +
-+    override fun proactiveVoiceCall(text: String, done: (Boolean) -> Unit) {
++    override fun proactiveVoiceCall(text: String, video: Boolean, done: (Boolean) -> Unit) {
 +        // 只发一次：不重试、不二次拉起（用户 21:2x：等 4 秒再拉起没有意义）。
 +        // 最多等 2 秒看通话是否真的起来，用来给模型一个诚实的结论。
 +        // 已经有一通在通话中：不再新开一个界面（用户 07:5x：反复冒通话界面很烦）。
@@ -4982,7 +4986,7 @@ index 2fc7cd59..8eec9325 100644
 +            // 一律走"后台通话"，不用 startActivity：App 在后台时拉起界面会被系统静默拦掉，
 +            // 那条路看起来成功，实际什么都没发生。
 +            when {
-+                care != null -> care.voiceCallText(text)
++                care != null -> care.voiceCallText(text, video)
 +                else -> {
 +                    val intent = android.content.Intent(app, io.github.ccch1mneyyy.dsh_app.MainActivity::class.java)
 +                        .setAction("io.github.ccch1mneyyy.kongkong.action.VOICE_CALL")
@@ -5153,7 +5157,7 @@ index 2fc7cd59..8eec9325 100644
  
      override fun notifyFix(kind: String) = notifyFixFor(tasks, kind)
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt
-index 6c701851..654a50ef 100644
+index 6c701851..7c9f73d5 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt
 @@ -1,9 +1,12 @@
@@ -5174,7 +5178,7 @@ index 6c701851..654a50ef 100644
      /** The master switch. */
      fun enabled(): Boolean
 +    /** 主动陪伴：发起语音来电（开场白即文案）；done 收 true/false。 */
-+    fun proactiveVoiceCall(text: String, done: (Boolean) -> Unit) {}
++    fun proactiveVoiceCall(text: String, video: Boolean = false, done: (Boolean) -> Unit) {}
 +    fun setProactiveSilence(seconds: Int, done: (Map<String, Any?>) -> Unit) {}
 +
 +    /** 感官：日历/应用时长/通话记录（模型判断主动规则的依据）。 */
@@ -5783,14 +5787,14 @@ index 6c701851..654a50ef 100644
 +    }
 +
 +    private fun voiceCallTool(a: Args, scope: SerialWorker.Scope, owner: PhoneTasks.Owner): Out {
-+        if (!a.onlyKeys("text")) return Out("语音来电工具参数不对：只用 text。", error = true)
++        if (!a.onlyKeys("text", "video")) return Out("语音来电工具参数不对：只用 text/video。", error = true)
 +        // 空开场白 = 只拨通、不说话（规则没要求开口时就这样）。
 +        val text = a.str("text")?.trim().orEmpty()
 +        if (text.length > 200) return Out("开场白太长（最多 200 字）。", error = true)
 +        io.github.ccch1mneyyy.dsh_app.wake.WakeTrace.log("voice_call: tool called text=${text.length}字")
 +        val gate = java.util.concurrent.CountDownLatch(1)
 +        val result = AtomicReference<Boolean>()
-+        env.proactiveVoiceCall(text) { ok -> result.set(ok); gate.countDown() }
++        env.proactiveVoiceCall(text, a.strictBool("video") == true) { ok -> result.set(ok); gate.countDown() }
 +        val waited = runCatching { gate.await(10, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault(false)
 +        // 2 秒内确认到就是拨出；没确认到不等于没拨——通话可能还在连接，
 +        // 所以这里不下"失败"的结论，免得它急着重拨（2 秒只是回报窗口，不影响通话本身）。
@@ -8583,7 +8587,7 @@ index a09015e7..f099f843 100644
          /** No confirmation surface is reachable, so this one action did not run. */
          // l10n:keep agent no-gate protocol
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
-index cbfb0de3..f86c3c56 100644
+index cbfb0de3..1ee2fdbb 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
 @@ -22,8 +22,27 @@ object PhoneToolCatalog {
@@ -8745,7 +8749,7 @@ index cbfb0de3..f86c3c56 100644
                  // l10n:keep agent tool catalog
                  "x" to int("横坐标（像素，从 0 开始）"),
                  // l10n:keep agent tool catalog
-@@ -262,11 +313,206 @@ object PhoneToolCatalog {
+@@ -262,11 +313,210 @@ object PhoneToolCatalog {
          Tool(
              HANDOFF,
              // l10n:keep agent tool catalog
@@ -8882,6 +8886,10 @@ index cbfb0de3..f86c3c56 100644
 +            "主动给机主打语音来电（响铃式全屏通话，接通后你说的话就是开场白）。用户写的主动陪伴规则判断需要打电话时调用它；不要在用户正在通话或明确要求别打扰时打。打不打、打几次、多久重拨，完全按规则文字来，没有额外上限。规则只要求打通、没要求你开口时，text 留空：接通后安静等机主先说。",
 +            mapOf(
 +                "text" to str("接通后要说的开场白/提醒内容；规则没要求说话就留空"),
++                "video" to mapOf(
++                    "type" to "boolean",
++                    "description" to "true = 视频通话：接通后自动打开摄像头，你能看到机主这边；省略 = 普通语音通话。",
++                ),
 +            ),
 +            emptyList(),
 +        ),
@@ -8953,7 +8961,7 @@ index cbfb0de3..f86c3c56 100644
          Tool(
              DIAGNOSTICS,
              // l10n:keep agent tool catalog
-@@ -283,7 +529,7 @@ object PhoneToolCatalog {
+@@ -283,7 +533,7 @@ object PhoneToolCatalog {
  
      val names: List<String> = tools.map { it.name }
  
@@ -22627,7 +22635,7 @@ index d2e531f3..550773c2 100644
              ACTION_SCREENSHOT -> ShortcutsPlugin.KIND_SCREENSHOT
              else -> null
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/shortcuts/ShortcutsPlugin.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/shortcuts/ShortcutsPlugin.kt
-index cbcc8f18..d1eddb3a 100644
+index cbcc8f18..beab0b9f 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/shortcuts/ShortcutsPlugin.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/shortcuts/ShortcutsPlugin.kt
 @@ -139,6 +139,11 @@ class ShortcutsPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHa
@@ -22642,7 +22650,7 @@ index cbcc8f18..d1eddb3a 100644
          if (kind == KIND_SCREENSHOT) {
              val event = ScreenshotEntry.event(context.cacheDir, token,
                  intent.getStringExtra(EXTRA_TOKEN), intent.getStringExtra(EXTRA_PATH)) ?: return true
-@@ -146,13 +151,19 @@ class ShortcutsPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHa
+@@ -146,13 +151,21 @@ class ShortcutsPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHa
              return true
          }
          // Consumed either way: an entry without our token goes nowhere.
@@ -22661,10 +22669,12 @@ index cbcc8f18..d1eddb3a 100644
 +            // 主动陪伴来电：机主沉默几秒后继续说话的间隔（0=没带，取默认）。
 +            "silence" to intent.getIntExtra(EXTRA_SILENCE, 0),
 +            "fromRule" to intent.getBooleanExtra(EXTRA_FROM_RULE, false),
++            // 视频通话：接通后自动开摄像头。
++            "video" to intent.getBooleanExtra(EXTRA_VIDEO, false),
          )
          if (ready) methods.invokeMethod("entry", event) else pending += event
          return true
-@@ -160,17 +171,20 @@ class ShortcutsPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHa
+@@ -160,17 +173,21 @@ class ShortcutsPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHa
  
      companion object {
          const val CHANNEL = "dsh/shortcuts"
@@ -22683,6 +22693,7 @@ index cbcc8f18..d1eddb3a 100644
 +        const val EXTRA_TEXT = "io.github.ccch1mneyyy.kongkong.entry.TEXT"
 +        const val EXTRA_SILENCE = "io.github.ccch1mneyyy.kongkong.entry.SILENCE"
 +        const val EXTRA_FROM_RULE = "io.github.ccch1mneyyy.kongkong.entry.FROM_RULE"
++        const val EXTRA_VIDEO = "io.github.ccch1mneyyy.kongkong.entry.VIDEO"
 +        const val EXTRA_PATH = "io.github.ccch1mneyyy.kongkong.entry.PATH"
 +        const val EXTRA_TOKEN = "io.github.ccch1mneyyy.kongkong.entry.TOKEN"
 +        private const val EXTRA_TAKEN = "io.github.ccch1mneyyy.kongkong.entry.TAKEN"
@@ -128255,10 +128266,10 @@ index 7190dae5..61132c11 100644
      "placeholders": {
        "version": {
 diff --git a/app/lib/links/launcher_entries.dart b/app/lib/links/launcher_entries.dart
-index d0e32a53..3a7f54db 100644
+index d0e32a53..abd95323 100644
 --- a/app/lib/links/launcher_entries.dart
 +++ b/app/lib/links/launcher_entries.dart
-@@ -31,6 +31,13 @@ sealed class LauncherEntry {
+@@ -31,6 +31,14 @@ sealed class LauncherEntry {
      return switch (raw['kind']) {
        'new' => NewChatEntry(text: text),
        'voice' => NewChatEntry(voice: true, text: text),
@@ -128268,11 +128279,12 @@ index d0e32a53..3a7f54db 100644
 +      'call' => NewChatEntry(call: true, text: text,
 +          silenceSeconds: (raw['silence'] as num?)?.toInt() ?? 0,
 +          fromRule: raw['fromRule'] == true,
-+          session: sessionId is String ? sessionId : ''),
++          session: sessionId is String ? sessionId : '',
++          video: raw['video'] == true),
        'screenshot' when path is String && path.startsWith('/') && !path.contains('\u0000') => ScreenshotEntry(path),
        'chat' when sessionId is String && sessionId.isNotEmpty => OpenChatEntry(
          HostRef.decode(host is String ? host : null),
-@@ -43,10 +50,29 @@ sealed class LauncherEntry {
+@@ -43,10 +51,33 @@ sealed class LauncherEntry {
  
  /// A new conversation; [voice] starts dictation in its composer.
  class NewChatEntry extends LauncherEntry {
@@ -128284,6 +128296,7 @@ index d0e32a53..3a7f54db 100644
 +    this.silenceSeconds = 0,
 +    this.fromRule = false,
 +    this.session = '',
++    this.video = false,
 +  });
 +
 +  /// 语音通话: open the call itself, not just the composer (the AI key's shortcut).
@@ -128293,6 +128306,9 @@ index d0e32a53..3a7f54db 100644
  
 +  /// 主动陪伴来电：机主沉默几秒后继续说话（0=默认 8 秒）。
 +  final int silenceSeconds;
++
++  /// 视频通话：接通后自动打开摄像头。
++  final bool video;
 +
 +  /// 主动规则打来的电话：默认以细条出现，且走规则专用会话。
 +  final bool fromRule;
@@ -139455,7 +139471,7 @@ index 216e55cc..5a8ae0d1 100644
                        ),
                        // 模式 and 网页模式, quietly: the one solid element stays 新对话.
 diff --git a/app/lib/ui/shell/system_entry_host.dart b/app/lib/ui/shell/system_entry_host.dart
-index 172e773b..04097e70 100644
+index 172e773b..44a6d492 100644
 --- a/app/lib/ui/shell/system_entry_host.dart
 +++ b/app/lib/ui/shell/system_entry_host.dart
 @@ -36,10 +36,21 @@ import '../../state/attachments.dart';
@@ -139488,7 +139504,7 @@ index 172e773b..04097e70 100644
    VoidCallback? _offFiles;
  
    @override
-@@ -62,6 +74,17 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
+@@ -62,6 +74,18 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
      super.initState();
      _shares = ref.read(shareIntakeProvider).shares.listen((share) => unawaited(_onShare(share)));
      _entries = ref.read(launcherBridgeProvider).entries.listen((entry) => unawaited(_onEntry(entry)));
@@ -139501,12 +139517,13 @@ index 172e773b..04097e70 100644
 +        // 来源由原生带过来：AI 键 = 机主自己发起，规则来电 = 规则专用会话。
 +        fromRule: (m['fromRule'] as bool?) ?? false,
 +        session: (m['session'] as String?) ?? '',
++        video: (m['video'] as bool?) ?? false,
 +      )));
 +    });
      _offFiles = ref.read(linkRouterProvider).registerFileFallback(_onFile);
      ref.listenManual(recentShortcutsProvider, (_, recents) {
        if (recents != null) {
-@@ -74,6 +97,7 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
+@@ -74,6 +98,7 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
    void dispose() {
      unawaited(_shares?.cancel());
      unawaited(_entries?.cancel());
@@ -139514,7 +139531,7 @@ index 172e773b..04097e70 100644
      _offFiles?.call();
      super.dispose();
    }
-@@ -138,8 +162,127 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
+@@ -138,8 +163,128 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
      return totalAttachmentBytes(draft?.attachments ?? const []);
    }
  
@@ -139522,7 +139539,7 @@ index 172e773b..04097e70 100644
 +  /// 不是固定念几句就完：机主不说话时通话侧会持续递话，AI 一直主动说、观察回应。
    Future<void> _onEntry(LauncherEntry entry) async {
      switch (entry) {
-+      case NewChatEntry(call: true, :final text, :final silenceSeconds):
++      case NewChatEntry(call: true, :final text, :final silenceSeconds, :final video):
 +        // 语音通话 from the AI key: the call page is the first thing shown — no chat page
 +        // underneath, no flash of one. The session is resolved here (current one, or a fresh
 +        // one when 开新对话 is set) and the phrase is said once the page is up.
@@ -139638,12 +139655,13 @@ index 172e773b..04097e70 100644
 +          proactiveSilenceSeconds: silenceSeconds,
 +          startMinimized: startHidden,
 +          session: () async => sessionId,
++          video: video,
 +        );
        case NewChatEntry(:final voice, :final text):
          // The microphone opens only for an app on screen; the shortcut's
          // intent can arrive a beat before Flutter hears it is resumed.
 diff --git a/app/lib/ui/speech/voice_call_page.dart b/app/lib/ui/speech/voice_call_page.dart
-index 2f99689f..d55d09bc 100644
+index 2f99689f..22d0a74d 100644
 --- a/app/lib/ui/speech/voice_call_page.dart
 +++ b/app/lib/ui/speech/voice_call_page.dart
 @@ -13,10 +13,14 @@ import 'dart:math' as math;
@@ -139686,7 +139704,7 @@ index 2f99689f..d55d09bc 100644
  
  /// Opens a call with the main chat's conversation. [session] gives its id,
  /// creating it for a new chat; [title] heads the page.
-@@ -59,16 +68,214 @@ Future<void> openChatCall(
+@@ -59,16 +68,226 @@ Future<void> openChatCall(
    BuildContext context, {
    required String title,
    required Future<String?> Function() session,
@@ -139695,6 +139713,8 @@ index 2f99689f..d55d09bc 100644
 +  bool startMinimized = false,
 +  /// 本地直接念的一句台词（不经过模型、不会把指令念出来）。
 +  String? speakLine,
++  /// 视频通话：接通后自动打开摄像头。
++  bool video = false,
  }) async {
    final container = ProviderScope.containerOf(context, listen: false);
    container.read(readAloudProvider.notifier).stop();
@@ -139742,12 +139762,13 @@ index 2f99689f..d55d09bc 100644
 +    await startCallHeadless(container, conversation,
 +        firstWords: firstWords,
 +        proactiveSilenceSeconds: proactiveSilenceSeconds,
-+        speakLine: speakLine);
++        speakLine: speakLine,
++        video: video);
 +    return;
 +  }
 +  await _pushCallRoute(container, conversation, title,
 +      firstWords: firstWords, proactiveSilenceSeconds: proactiveSilenceSeconds,
-+      startMinimized: startMinimized, speakLine: speakLine);
++      startMinimized: startMinimized, speakLine: speakLine, video: video);
 +  // 「正在通话的会话」标记改在通话结束时清（见 _changed）：
 +  // 收起只是页面离开，通话还活着，标记必须保留。
 +}
@@ -139761,6 +139782,7 @@ index 2f99689f..d55d09bc 100644
 +  String? firstWords,
 +  int? proactiveSilenceSeconds,
 +  String? speakLine,
++  bool video = false,
 +}) async {
 +  final active = ActiveCall.instance;
 +  if (active.live) return;
@@ -139838,6 +139860,12 @@ index 2f99689f..d55d09bc 100644
 +    return;
 +  }
 +  diagWake('headless: started phase=' + call.phase.name);
++  if (video) {
++    // 模型自己发起的视频通话：接通即开摄像头，并先递一帧过去。
++    unawaited(CameraSelf().show().then((ok) {
++      if (ok) unawaited(call.cameraOpened());
++    }));
++  }
 +  // 直接念一句：不经过模型，就不会把“指令/收到”这类过程话念出来。
 +  final line = speakLine?.trim() ?? '';
 +  if (line.isNotEmpty) {
@@ -139870,6 +139898,7 @@ index 2f99689f..d55d09bc 100644
 +  int? proactiveSilenceSeconds,
 +  bool startMinimized = false,
 +  String? speakLine,
++  bool video = false,
 +}) async {
 +  // 点球弹回时 App 可能刚被拉起、导航器还没就绪：等一小会儿重试，别静默失败
 +  // （用户实测：球点了、页没来、条和球都被收掉了，什么都看不见）。
@@ -139901,11 +139930,12 @@ index 2f99689f..d55d09bc 100644
 +          firstWords: firstWords,
 +          proactiveSilenceSeconds: proactiveSilenceSeconds,
 +          startMinimized: startMinimized,
-+          speakLine: speakLine),
++          speakLine: speakLine,
++          video: video),
        transitionsBuilder: (_, animation, _, child) {
          final curve = CurvedAnimation(parent: animation, curve: AppMotion.enter, reverseCurve: AppMotion.exit);
          // Opening: the page rises out of the dark.
-@@ -79,16 +286,29 @@ Future<void> openChatCall(
+@@ -79,16 +298,32 @@ Future<void> openChatCall(
        },
      ),
    );
@@ -139917,7 +139947,7 @@ index 2f99689f..d55d09bc 100644
 -  const VoiceCallPage({super.key, required this.title, required this.conversation});
 +  const VoiceCallPage({super.key, required this.title, required this.conversation,
 +      this.firstWords, this.proactiveSilenceSeconds, this.startMinimized = false,
-+      this.speakLine});
++      this.speakLine, this.video = false});
  
    final String title;
    final CallConversation conversation;
@@ -139935,10 +139965,13 @@ index 2f99689f..d55d09bc 100644
 +  /// 本地直接念的一句台词（不经过模型，避免把指令念出来）。
 +  final String? speakLine;
 +
++  /// 视频通话：接通后自动打开摄像头。
++  final bool video;
++
    @override
    ConsumerState<VoiceCallPage> createState() => _VoiceCallPageState();
  }
-@@ -101,6 +321,8 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -101,6 +336,8 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
      duration: const Duration(milliseconds: 1100),
    );
    Timer? _leave;
@@ -139947,7 +139980,7 @@ index 2f99689f..d55d09bc 100644
    DateTime? _since;
    CallPhase _shown = CallPhase.starting;
  
-@@ -118,35 +340,70 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -118,35 +355,70 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
    /// and the page comes in without its staggered rise.
    bool _still = false;
  
@@ -140031,7 +140064,7 @@ index 2f99689f..d55d09bc 100644
        ),
        // The saved ones, not the defaults shown while they load (a first call after launch).
        choices: () async {
-@@ -164,15 +421,71 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -164,15 +436,71 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
          // Asked again after the settings: her voice may have begun meanwhile.
          if ((await callSettings.ready()).cue && _call.cueStill) await playThinkingCue(audio);
        },
@@ -140103,7 +140136,7 @@ index 2f99689f..d55d09bc 100644
    }
  
    /// Live captions, once the call listens, when the streaming model is on the phone.
-@@ -209,34 +522,97 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -209,34 +537,106 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
  
    int _settling = 0;
  
@@ -140138,7 +140171,16 @@ index 2f99689f..d55d09bc 100644
      final asr = ref.read(streamingAsrProvider);
      final found = liveWordsModel(ref);
 -    await _call.start();
-+    if (!_reuse) await _call.start();
++    if (!_reuse) {
++      await _call.start();
++      if (widget.video) {
++        final ok = await _camera.show();
++        if (ok && mounted) {
++          setState(() => _cameraOn = true);
++          unawaited(_call.cameraOpened());
++        }
++      }
++    }
 +    // 唤醒招呼在 initState 里已经立即开口（见 _greetNow），这里不再重复。
      try {
        final chosen = await found;
@@ -140213,7 +140255,7 @@ index 2f99689f..d55d09bc 100644
      if (phase != _shown) {
        _arrived(phase);
        _shown = phase;
-@@ -265,6 +641,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -265,6 +665,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
      switch (phase) {
        case CallPhase.listening when _since == null:
          _since = DateTime.now();
@@ -140221,7 +140263,7 @@ index 2f99689f..d55d09bc 100644
          HapticFeedback.lightImpact();
          // Anonymous usage statistics: a call got through (the microphone is on).
          ref.read(usageStatsProvider.notifier).count(UsageCount.call);
-@@ -313,22 +690,108 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -313,22 +714,108 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
  
    @override
    void didChangeAppLifecycleState(AppLifecycleState state) {
@@ -140335,7 +140377,7 @@ index 2f99689f..d55d09bc 100644
    void _hangUp() {
      HapticFeedback.heavyImpact();
      _call.hangUp();
-@@ -459,6 +922,8 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -459,6 +946,8 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
  
    @override
    Widget build(BuildContext context) {
@@ -140344,7 +140386,7 @@ index 2f99689f..d55d09bc 100644
      final l10n = context.l10n;
      final theme = Theme.of(context);
      _still = AppMotion.reduced(context);
-@@ -558,6 +1023,8 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -558,6 +1047,8 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
                            live: !ended && _since != null,
                            blur: keyBlur,
                            onTranscript: _openTranscript,
@@ -140353,7 +140395,7 @@ index 2f99689f..d55d09bc 100644
                            onBackdrop: ended
                                ? null
                                // Trying voices out plays on her speaker: she stops this reply first.
-@@ -645,6 +1112,17 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -645,6 +1136,17 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
                          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                          crossAxisAlignment: CrossAxisAlignment.end,
                          children: [
@@ -140371,7 +140413,7 @@ index 2f99689f..d55d09bc 100644
                            _rise(
                              0.4,
                              CallKey(
-@@ -658,7 +1136,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
+@@ -658,7 +1160,7 @@ class _VoiceCallPageState extends ConsumerState<VoiceCallPage> with WidgetsBindi
                              distance: 28,
                            ),
                            _rise(
@@ -140380,7 +140422,7 @@ index 2f99689f..d55d09bc 100644
                              HangUpKey(
                                key: const ValueKey('call-hang-up'),
                                icon: AppIcons.hangUp,
-@@ -703,6 +1181,8 @@ class _TopBar extends StatelessWidget {
+@@ -703,6 +1205,8 @@ class _TopBar extends StatelessWidget {
      required this.live,
      required this.blur,
      required this.onTranscript,
@@ -140389,7 +140431,7 @@ index 2f99689f..d55d09bc 100644
      required this.onBackdrop,
    });
  
-@@ -711,6 +1191,8 @@ class _TopBar extends StatelessWidget {
+@@ -711,6 +1215,8 @@ class _TopBar extends StatelessWidget {
    final bool live;
    final bool blur;
    final VoidCallback onTranscript;
@@ -140398,7 +140440,7 @@ index 2f99689f..d55d09bc 100644
    final VoidCallback? onBackdrop;
  
    @override
-@@ -767,6 +1249,14 @@ class _TopBar extends StatelessWidget {
+@@ -767,6 +1273,14 @@ class _TopBar extends StatelessWidget {
              ),
            ),
            const SizedBox(width: 10),
