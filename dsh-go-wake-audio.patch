@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Wed, 02 Dec 2026 23:11:14 +0800
+Date: Wed, 02 Dec 2026 23:34:00 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 524 files changed, 40606 insertions(+), 2815 deletions(-)
+ 524 files changed, 40615 insertions(+), 2815 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -1436,10 +1436,10 @@ index 00000000..8cd274ec
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/camera/CameraSelf.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/camera/CameraSelf.kt
 new file mode 100644
-index 00000000..dc3397bd
+index 00000000..7c9ab6c3
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/camera/CameraSelf.kt
-@@ -0,0 +1,598 @@
+@@ -0,0 +1,606 @@
 +package io.github.ccch1mneyyy.dsh_app.camera
 +
 +import android.annotation.SuppressLint
@@ -1571,8 +1571,8 @@ index 00000000..dc3397bd
 +            fullW = (dm.widthPixels * 0.30f).roundToInt()
 +            fullH = (fullW * 4f / 3f).roundToInt()
 +            barW = (20 * px).roundToInt()
-+            // 收起后的黄条和窗口一样高（用户要求：长度等于窗口高度）。
-+            barH = fullH
++            // 收起后的黄条：20×50 的胶囊，和虚拟屏红条、通话绿条同一规格。
++            barH = (50 * px).roundToInt()
 +            val margin = (12 * px).roundToInt()
 +            val params = WindowManager.LayoutParams(
 +                fullW, fullH,
@@ -1801,17 +1801,19 @@ index 00000000..dc3397bd
 +            } else context.resources.displayMetrics
 +            fullW = (dm.widthPixels * 0.30f).roundToInt()
 +            fullH = (fullW * 4f / 3f).roundToInt()
-+            barH = fullH
++            barH = (50 * px).roundToInt()
 +            val view = root ?: return
 +            val p = lp ?: return
-+            p.width = fullW
-+            p.height = fullH
++            val w = if (collapsed) barW else fullW
++            val h = if (collapsed) barH else fullH
++            p.width = w
++            p.height = h
 +            p.x = if (collapsed) {
-+                if (collapsedLeft) -(fullW - barW) else dm.widthPixels - barW
++                if (collapsedLeft) 0 else dm.widthPixels - barW
 +            } else {
 +                p.x.coerceIn(0, (dm.widthPixels - fullW).coerceAtLeast(0))
 +            }
-+            p.y = p.y.coerceIn(0, (dm.heightPixels - fullH).coerceAtLeast(0))
++            p.y = p.y.coerceIn(0, (dm.heightPixels - h).coerceAtLeast(0))
 +            runCatching { manager.updateViewLayout(view, p) }
 +            WakeTrace.log("camera-self: reflow ${dm.widthPixels}x${dm.heightPixels} collapsed=$collapsed x=${p.x}")
 +        }
@@ -1851,9 +1853,9 @@ index 00000000..dc3397bd
 +            val view = root ?: return
 +            val p = lp ?: return
 +            collapsed = !expanded
-+            // 窗口始终整块大小：收起只把它挪出屏幕并盖一层黄色，预览不停（取帧还要用）。
-+            p.width = fullW
-+            p.height = fullH
++            // 收起把窗口本身缩成胶囊，和另外两条一个样子；展开恢复整块。
++            p.width = if (expanded) fullW else barW
++            p.height = if (expanded) fullH else barH
 +            p.x = atX
 +            p.y = atY
 +            view.layoutParams = p
@@ -1925,8 +1927,14 @@ index 00000000..dc3397bd
 +                        if (collapsed) {
 +                            val moved = abs(e.rawX - barDownX) + abs(e.rawY - barDownY)
 +                            if (barDragging) {
-+                                // 拖过就别展开；位置记下来，下次还在原处。
-+                                prefs.edit().putInt(KEY_Y, params.y).apply()
++                                // 拖过就别展开；松手吸回最近的一侧（和通话绿条一致），纵向位置保留。
++                                params.x = if (params.x + params.width / 2 < dm.widthPixels / 2) {
++                                    0
++                                } else {
++                                    dm.widthPixels - params.width
++                                }
++                                runCatching { manager.updateViewLayout(view, params) }
++                                prefs.edit().putInt(KEY_X, params.x).putInt(KEY_Y, params.y).apply()
 +                            } else if (moved < 24 * px) {
 +                                expand(dm)
 +                            }
@@ -1950,9 +1958,9 @@ index 00000000..dc3397bd
 +        private fun collapse(dm: android.util.DisplayMetrics, toLeft: Boolean) {
 +            val p = lp ?: return
 +            collapsedLeft = toLeft
-+            val y = p.y.coerceIn(0, (dm.heightPixels - fullH).coerceAtLeast(0))
-+            // 整块挪出屏幕，只留 barW 露在外：预览继续出帧，取帧不受影响。
-+            val atX = if (toLeft) -(fullW - barW) else dm.widthPixels - barW
++            val y = p.y.coerceIn(0, (dm.heightPixels - barH).coerceAtLeast(0))
++            // 贴住屏幕边：窗口缩成 barW 宽，左边就贴 0，右边就贴屏幕右缘。
++            val atX = if (toLeft) 0 else dm.widthPixels - barW
 +            applyShape(expanded = false, atX = atX, atY = y)
 +            WakeTrace.log("camera-self: collapsed ${if (toLeft) "left" else "right"}")
 +        }
@@ -17527,7 +17535,7 @@ index 00000000..43226775
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/vscreen/CloseActionReceiver.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/vscreen/CloseActionReceiver.kt
 new file mode 100644
-index 00000000..bab973e8
+index 00000000..76e78555
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/vscreen/CloseActionReceiver.kt
 @@ -0,0 +1,79 @@
@@ -17566,8 +17574,8 @@ index 00000000..bab973e8
 +            return
 +        }
 +        val enabled = runCatching {
-+            // v2 §8.5：默认打开（真机回归要用它），设置里仍可关掉。
-+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_ENABLED, true)
++            // 默认关闭（用户 23:3x）：调试广播不该随时能改条长/切窗口；要真机调试再手动打开。
++            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_ENABLED, false)
 +        }.getOrDefault(false)
 +        if (!enabled) {
 +            WakeTrace.log("vscreen: action rejected source=debug reason=debugOff")
@@ -18214,10 +18222,10 @@ index 00000000..19aecfea
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/vscreen/VirtualScreenOverlay.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/vscreen/VirtualScreenOverlay.kt
 new file mode 100644
-index 00000000..f6dcdb42
+index 00000000..a0b989a2
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/vscreen/VirtualScreenOverlay.kt
-@@ -0,0 +1,3162 @@
+@@ -0,0 +1,3163 @@
 +package io.github.ccch1mneyyy.dsh_app.phone.vscreen
 +
 +import io.github.ccch1mneyyy.dsh_app.phone.PhoneRegistry
@@ -21354,7 +21362,8 @@ index 00000000..f6dcdb42
 +
 +
 +    private fun sliverBackground(px: Float) = GradientDrawable().apply {
-+        cornerRadius = 6 * px
++        // 和通话绿条、相机黄条统一：20dp 宽、两端半圆。
++        cornerRadius = 10 * px
 +        // 虚拟屏吸边条：红色（用户 22:22），和通话的绿色区分开。
 +        setColor(0xCCEF5350.toInt())
 +    }
