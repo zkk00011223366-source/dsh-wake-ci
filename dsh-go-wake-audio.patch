@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Thu, 03 Dec 2026 03:10:22 +0800
+Date: Thu, 03 Dec 2026 03:11:37 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 525 files changed, 41238 insertions(+), 2829 deletions(-)
+ 525 files changed, 41252 insertions(+), 2829 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -4227,7 +4227,7 @@ index 612f94d1..34f0079c 100644
  }
  
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
-index 2fc7cd59..8623eeb9 100644
+index 2fc7cd59..9633275b 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
 @@ -52,6 +52,8 @@ import java.util.concurrent.TimeUnit
@@ -4456,7 +4456,7 @@ index 2fc7cd59..8623eeb9 100644
              "a11yKeeper" to keeperStatus(),
              "task" to tasks.snapshot().toMap(),
              "taskInterruption" to taskJournal.status(),
-@@ -943,16 +1017,732 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -943,16 +1017,733 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
      override fun shownControls(): TaskControls? =
          displaySelection.controls { task, owner, reason -> stopOwner(task, owner, reason) }
  
@@ -4857,8 +4857,9 @@ index 2fc7cd59..8623eeb9 100644
 +    override fun cameraGrab(): ByteArray? = io.github.ccch1mneyyy.dsh_app.camera.CameraSelf.grab()
 +
 +    override fun setReadAloud(on: Boolean) {
++        // 只写临时覆盖：机主的开关仍是默认值，他一动开关覆盖就清掉。
 +        app.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
-+            .edit().putBoolean("flutter.speech_auto_read_replies", on).apply()
++            .edit().putString("flutter.speech_auto_read_override", if (on) "on" else "off").apply()
 +    }
 +
 +    override fun cameraOff(): Boolean {
@@ -5191,7 +5192,7 @@ index 2fc7cd59..8623eeb9 100644
      override fun isLocked(): Boolean {
          val km = app.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
          val power = app.getSystemService(Context.POWER_SERVICE) as PowerManager
-@@ -990,7 +1780,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -990,7 +1781,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
          if (screen != PhoneScreen.BACKGROUND) return null
          background.endTask(owner.taskId)
          // l10n:keep agent stop reason
@@ -5200,7 +5201,7 @@ index 2fc7cd59..8623eeb9 100644
      }
  
      override fun a11yState(): A11yState = when {
-@@ -999,18 +1789,125 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -999,18 +1790,125 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
          else -> A11yState.DISABLED
      }
  
@@ -132188,15 +132189,18 @@ index b8918b40..5757683a 100644
      if (_ended) return;
      if (last is SpeechOutFailed) unawaited(const DiagnosticsChannel().recordVoiceStage('failed'));
 diff --git a/app/lib/speech/speech_settings.dart b/app/lib/speech/speech_settings.dart
-index 7dfbb157..f8ac7716 100644
+index 7dfbb157..38685c9d 100644
 --- a/app/lib/speech/speech_settings.dart
 +++ b/app/lib/speech/speech_settings.dart
-@@ -31,6 +31,40 @@ class SpeechVoiceSettingsController extends VoiceOutputSettingsController {
+@@ -31,6 +31,53 @@ class SpeechVoiceSettingsController extends VoiceOutputSettingsController {
    CompanionVoiceSettings get defaults => const CompanionVoiceSettings(source: CompanionVoiceSource.deepseek);
  }
  
 +/// 自动朗读回复：新回复一到就念（默认关）。和通话朗读无关。
 +const speechAutoReadKey = 'speech_auto_read_replies';
++
++/// 模型临时覆盖朗读开关："on"/"off"/空=不覆盖。机主一动开关就清空。
++const speechAutoReadOverrideKey = 'speech_auto_read_override';
 +
 +class AutoReadRepliesController extends Notifier<bool> {
 +  Timer? _sync;
@@ -132208,7 +132212,7 @@ index 7dfbb157..f8ac7716 100644
 +    // 定时对一下，改完两秒内生效。
 +    _sync = Timer.periodic(const Duration(seconds: 2), (_) async {
 +      final prefs = await SharedPreferences.getInstance();
-+      final on = prefs.getBool(speechAutoReadKey) ?? false;
++      final on = _effective(prefs);
 +      if (ref.mounted && on != state) state = on;
 +    });
 +    ref.onDispose(() { _sync?.cancel(); _sync = null; });
@@ -132217,13 +132221,23 @@ index 7dfbb157..f8ac7716 100644
 +
 +  Future<void> _restore() async {
 +    final prefs = await SharedPreferences.getInstance();
-+    state = prefs.getBool(speechAutoReadKey) ?? false;
++    state = _effective(prefs);
 +  }
 +
++  /// 机主设的是默认值；模型可以用覆盖临时改。覆盖在，覆盖优先。
++  bool _effective(SharedPreferences prefs) {
++    final override = prefs.getString(speechAutoReadOverrideKey) ?? '';
++    if (override == 'on') return true;
++    if (override == 'off') return false;
++    return prefs.getBool(speechAutoReadKey) ?? false;
++  }
++
++  /// 机主自己点开关：写默认值，并清掉模型的临时覆盖。
 +  Future<void> set(bool on) async {
 +    state = on;
 +    final prefs = await SharedPreferences.getInstance();
 +    await prefs.setBool(speechAutoReadKey, on);
++    await prefs.remove(speechAutoReadOverrideKey);
 +  }
 +}
 +
@@ -132232,7 +132246,7 @@ index 7dfbb157..f8ac7716 100644
  final speechVoiceSettingsProvider = NotifierProvider<SpeechVoiceSettingsController, CompanionVoiceSettings?>(
    SpeechVoiceSettingsController.new,
  );
-@@ -143,6 +177,7 @@ class CallSettings {
+@@ -143,6 +190,7 @@ class CallSettings {
      this.cue = true,
      this.visual = CallVisual.glass,
      this.pause = CallPause.normal,
@@ -132240,7 +132254,7 @@ index 7dfbb157..f8ac7716 100644
    });
  
    /// Speaking over her stops her (else what is said while she talks is ignored).
-@@ -167,6 +202,10 @@ class CallSettings {
+@@ -167,6 +215,10 @@ class CallSettings {
    /// How long a pause ends what the person says.
    final CallPause pause;
  
@@ -132251,7 +132265,7 @@ index 7dfbb157..f8ac7716 100644
    CallSettings copyWith({
      bool? bargeIn,
      bool? spoken,
-@@ -176,6 +215,7 @@ class CallSettings {
+@@ -176,6 +228,7 @@ class CallSettings {
      bool? cue,
      CallVisual? visual,
      CallPause? pause,
@@ -132259,7 +132273,7 @@ index 7dfbb157..f8ac7716 100644
    }) => CallSettings(
      bargeIn: bargeIn ?? this.bargeIn,
      spoken: spoken ?? this.spoken,
-@@ -185,6 +225,7 @@ class CallSettings {
+@@ -185,6 +238,7 @@ class CallSettings {
      cue: cue ?? this.cue,
      visual: visual ?? this.visual,
      pause: pause ?? this.pause,
@@ -132267,7 +132281,7 @@ index 7dfbb157..f8ac7716 100644
    );
  }
  
-@@ -213,6 +254,7 @@ class CallSettingsController extends Notifier<CallSettings> {
+@@ -213,6 +267,7 @@ class CallSettingsController extends Notifier<CallSettings> {
          cue: json['cue'] != false,
          visual: CallVisual.values.asNameMap()[json['visual']] ?? CallVisual.glass,
          pause: CallPause.values.asNameMap()[json['pause']] ?? CallPause.normal,
@@ -132275,7 +132289,7 @@ index 7dfbb157..f8ac7716 100644
        );
      } on Object {
        // Defaults for this run.
-@@ -253,6 +295,7 @@ class CallSettingsController extends Notifier<CallSettings> {
+@@ -253,6 +308,7 @@ class CallSettingsController extends Notifier<CallSettings> {
          'cue': next.cue,
          'visual': next.visual.name,
          'pause': next.pause.name,
