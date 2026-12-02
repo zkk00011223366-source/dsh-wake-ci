@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Wed, 02 Dec 2026 08:24:37 +0800
+Date: Wed, 02 Dec 2026 08:26:32 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 478 files changed, 37853 insertions(+), 1672 deletions(-)
+ 478 files changed, 37919 insertions(+), 1672 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -120916,10 +120916,10 @@ index f7b0da28..fcb9d2fd 100644
  
 diff --git a/app/lib/phone/proactive_channel.dart b/app/lib/phone/proactive_channel.dart
 new file mode 100644
-index 00000000..e9b5b9c0
+index 00000000..b7e14ea4
 --- /dev/null
 +++ b/app/lib/phone/proactive_channel.dart
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,152 @@
 +// 主动陪伴的通道封装：规则列表/添加/删除 + 使用情况访问状态。
 +
 +import 'package:flutter/services.dart';
@@ -121039,6 +121039,15 @@ index 00000000..e9b5b9c0
 +          .map((e) => (e as Map).cast<String, Object?>());
 +
 +  /// 取走排队的到点事件（取完清空）。App 被闹钟叫醒、Dart 刚起来时用。
++  /// 已设的规则闹钟（id / ruleId / at / repeat / text）。
++  Future<List<Map<String, Object?>>> alarms() async {
++    final value = await _invoke('proactiveAlarms');
++    return [
++      for (final e in (value as List? ?? const []))
++        if (e is Map) e.cast<String, Object?>(),
++    ];
++  }
++
 +  Future<List<Map<String, Object?>>> takeFires() async {
 +    final value = await _invoke('proactiveTakeFires');
 +    return [
@@ -121065,10 +121074,10 @@ index 00000000..e9b5b9c0
 +}
 diff --git a/app/lib/phone/proactive_scheduler.dart b/app/lib/phone/proactive_scheduler.dart
 new file mode 100644
-index 00000000..d7b38ec6
+index 00000000..32138872
 --- /dev/null
 +++ b/app/lib/phone/proactive_scheduler.dart
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,279 @@
 +// 主动规则：规则里写几点就几点。
 +//
 +// 时间由模型自己从规则原文里解析、自己调 proactive_alarm 设成系统闹钟；
@@ -121098,6 +121107,9 @@ index 00000000..d7b38ec6
 +  StreamSubscription<Map<String, Object?>>? _fireSub;
 +  AppLifecycleListener? _lifecycle;
 +  bool _draining = false;
++  bool _repairing = false;
++  /// 最近催过设闹钟的规则：同一进程内 5 分钟内不重复催。
++  final _nudgedAt = <String, DateTime>{};
 +
 +  @override
 +  bool build() {
@@ -121119,6 +121131,8 @@ index 00000000..d7b38ec6
 +    // 闹钟把 App 拉起来、或者从后台回前台：把排队的到点事件取走。
 +    _lifecycle ??= AppLifecycleListener(onResume: () => unawaited(_drain()));
 +    unawaited(_drain());
++    // 启动时补一次：升级前留下的、或加规则时引擎没起来的规则，没有闹钟就永远不响。
++    unawaited(repairOrphans());
 +  }
 +
 +  /// 取走开机以来排队的到点事件（原生那边取完就清）。
@@ -121145,6 +121159,7 @@ index 00000000..d7b38ec6
 +      return;
 +    }
 +    await _channel.setRuleSession(sessionId);
++    _nudgedAt[ruleId] = DateTime.now();
 +    final sent = await _send(
 +      sessionId,
 +      '【主动规则刚保存，不要当成用户消息回复】\n'
@@ -121159,6 +121174,55 @@ index 00000000..d7b38ec6
 +      return;
 +    }
 +    unawaited(_finishTurn(sessionId));
++  }
++
++  /// 孤儿规则自检：有规则但一个闹钟都没有，让它按规则里写的时间补设。
++  /// 只在两个时机跑：App 启动、打开「主动规则」页。没有孤儿就一次模型都不叫。
++  Future<void> repairOrphans() async {
++    if (_repairing) return;
++    _repairing = true;
++    try {
++      final rules = await _channel.rules();
++      if (rules.isEmpty) return;
++      final alarms = await _channel.alarms();
++      final armed = {for (final a in alarms) (a['ruleId'] as String? ?? '')};
++      final now = DateTime.now();
++      final orphans = [
++        for (final r in rules)
++          if (!armed.contains(r.id) &&
++              (now.difference(_nudgedAt[r.id] ?? DateTime.fromMillisecondsSinceEpoch(0)) >
++                  const Duration(minutes: 5)))
++            r,
++      ];
++      if (orphans.isEmpty) return;
++      final sessionId = await _waitSession();
++      if (sessionId == null) {
++        diagWake('rule-alarm: repair no session');
++        return;
++      }
++      await _channel.setRuleSession(sessionId);
++      final body = orphans.map((r) => '- id=${r.id}：${r.text}').join('\n');
++      final sent = await _send(
++        sessionId,
++        '【主动规则自检，不要当成用户消息回复】\n'
++        '下面这些规则现在一个触发闹钟都没有，不会响：\n$body\n'
++        '逐条用 proactive_alarm 按规则里写的时间补设；规则里没写具体时间的，回一句不用设就行。'
++        '设完只回复设了哪几个时间点。',
++      );
++      if (!sent) {
++        diagWake('rule-alarm: repair send failed');
++        await _channel.endRuleTurn();
++        return;
++      }
++      for (final r in orphans) {
++        _nudgedAt[r.id] = now;
++      }
++      unawaited(_finishTurn(sessionId));
++    } catch (e) {
++      diagWake('rule-alarm: repair ${e.runtimeType}');
++    } finally {
++      _repairing = false;
++    }
 +  }
 +
 +  /// 闹钟到点：把「执行哪一句」投进规则对话。
@@ -127043,10 +127107,10 @@ index 00000000..d492a5bd
 +}
 diff --git a/app/lib/ui/phone/proactive_page.dart b/app/lib/ui/phone/proactive_page.dart
 new file mode 100644
-index 00000000..42296755
+index 00000000..2f3153c4
 --- /dev/null
 +++ b/app/lib/ui/phone/proactive_page.dart
-@@ -0,0 +1,180 @@
+@@ -0,0 +1,182 @@
 +// 主动陪伴设置页：规则列表 + 手动添加规则（条件 + 动作 + 文案）+ 使用情况访问引导。
 +
 +import 'dart:async';
@@ -127077,6 +127141,8 @@ index 00000000..42296755
 +  void initState() {
 +    super.initState();
 +    unawaited(_refresh());
++    // 打开这个页面时补一次自检：加规则时 Engine 没起来的那些规则，这里救回来。
++    unawaited(ref.read(proactiveSchedulerProvider.notifier).repairOrphans());
 +  }
 +
 +  /// 规则刚保存/改完：让模型按里面的时间把闹钟设好（不设就永远不响）。
