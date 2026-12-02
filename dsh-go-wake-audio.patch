@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Wed, 02 Dec 2026 09:03:07 +0800
+Date: Wed, 02 Dec 2026 10:05:02 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 478 files changed, 37993 insertions(+), 1672 deletions(-)
+ 478 files changed, 38022 insertions(+), 1672 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -121075,10 +121075,10 @@ index 00000000..b7e14ea4
 +}
 diff --git a/app/lib/phone/proactive_scheduler.dart b/app/lib/phone/proactive_scheduler.dart
 new file mode 100644
-index 00000000..076734ba
+index 00000000..0a31a5bb
 --- /dev/null
 +++ b/app/lib/phone/proactive_scheduler.dart
-@@ -0,0 +1,310 @@
+@@ -0,0 +1,323 @@
 +// 主动规则：规则里写几点就几点。
 +//
 +// 时间由模型自己从规则原文里解析、自己调 proactive_alarm 设成系统闹钟；
@@ -121309,8 +121309,21 @@ index 00000000..076734ba
 +    return null;
 +  }
 +
++  /// 正在进行的“找/建规则对话”：并发进来共用同一次，避免建出两条。
++  Future<String?>? _ensuring;
++
 +  /// 保证“只有一条规则对话”。
-+  Future<String?> _ensureRuleSession(HostConnection conn) async {
++  Future<String?> _ensureRuleSession(HostConnection conn) {
++    final running = _ensuring;
++    if (running != null) return running;
++    final future = _ensureRuleSessionOnce(conn);
++    _ensuring = future;
++    return future.whenComplete(() {
++      if (identical(_ensuring, future)) _ensuring = null;
++    });
++  }
++
++  Future<String?> _ensureRuleSessionOnce(HostConnection conn) async {
 +    final stored = await _ruleSession();
 +    if (stored != null && await _sessionAlive(conn, stored)) return stored;
 +
@@ -121432,10 +121445,10 @@ index 00000000..0140e772
 +}
 diff --git a/app/lib/phone/rule_session.dart b/app/lib/phone/rule_session.dart
 new file mode 100644
-index 00000000..99ca6e2e
+index 00000000..43133847
 --- /dev/null
 +++ b/app/lib/phone/rule_session.dart
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,59 @@
 +import 'package:shared_preferences/shared_preferences.dart';
 +
 +/// 主动规则专用的一条对话：文字评估和规则发起的语音通话都用这一条，
@@ -121448,8 +121461,24 @@ index 00000000..99ca6e2e
 +
 +  static const prefKey = 'proactiveRuleSession';
 +
++  /// 正在进行的创建：多个入口同时发现“没有会话”时共用这一次，只有一条能建出来。
++  static Future<String?>? _pending;
++
 +  /// 记着的会话 id；没有就调 [create] 建一条并记下。返回 null 表示拿不到。
++  /// 并发调用只会建一条：删掉规则对话后启动自检和到点投递同时进来，也不会变成两条。
 +  static Future<String?> resolve({required Future<String?> Function() create}) async {
++    final running = _pending;
++    if (running != null) return running;
++    final future = _resolveOnce(create);
++    _pending = future;
++    try {
++      return await future;
++    } finally {
++      if (identical(_pending, future)) _pending = null;
++    }
++  }
++
++  static Future<String?> _resolveOnce(Future<String?> Function() create) async {
 +    final prefs = await SharedPreferences.getInstance();
 +    final stored = prefs.getString(prefKey);
 +    if (stored != null && stored.isNotEmpty) return stored;
