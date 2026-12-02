@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Thu, 03 Dec 2026 04:22:06 +0800
+Date: Thu, 03 Dec 2026 04:24:21 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 526 files changed, 41371 insertions(+), 2831 deletions(-)
+ 526 files changed, 41380 insertions(+), 2831 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -131597,7 +131597,7 @@ index a361bf55..a7f48c05 100644
    await audio.end(id);
  }
 diff --git a/app/lib/speech/call/voice_call.dart b/app/lib/speech/call/voice_call.dart
-index d97ef1a0..112f1ce7 100644
+index d97ef1a0..eedb9e6b 100644
 --- a/app/lib/speech/call/voice_call.dart
 +++ b/app/lib/speech/call/voice_call.dart
 @@ -18,9 +18,15 @@
@@ -131724,16 +131724,23 @@ index d97ef1a0..112f1ce7 100644
          if (audio.requiresSpeakerAck) {
            // A newer control can supersede this request while the call starts.
            // start() still waits for the current acknowledgement or call end.
-@@ -301,6 +352,8 @@ class VoiceCallController extends ChangeNotifier {
+@@ -301,6 +352,15 @@ class VoiceCallController extends ChangeNotifier {
            _speaker = await audio.speaker(_speaker);
          }
          _set(CallPhase.listening);
++        // 通话先起、摄像头已经在跑（视频通话默认隐藏）：也立刻开始盯。
++        unawaited(() async {
++          if (await CameraSelf().running()) {
++            _sawCamera = true;
++            _watchCamera();
++          }
++        }());
 +        ActiveCall.eventSink?.call('started');
 +        unawaited(_offerPacing());
        case CallStart.permission:
          _end(CallEnd.permission);
        case CallStart.microphone || CallStart.unavailable:
-@@ -338,6 +391,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -338,6 +398,7 @@ class VoiceCallController extends ChangeNotifier {
          }
          _set(CallPhase.hearing);
        case Utterance(:final wav, :final duration):
@@ -131741,7 +131748,7 @@ index d97ef1a0..112f1ce7 100644
          unawaited(const DiagnosticsChannel().recordVoiceStage('utterance_ready'));
          // Finished before [confirmAfter]: the words decide.
          _overTimer?.cancel();
-@@ -400,11 +454,21 @@ class VoiceCallController extends ChangeNotifier {
+@@ -400,11 +461,21 @@ class VoiceCallController extends ChangeNotifier {
        return;
      }
      _heard = text.trim();
@@ -131763,7 +131770,7 @@ index d97ef1a0..112f1ce7 100644
      _turn++;
      // Skipped while this was being made out: it still goes, its reply is not read.
      final hushed = mine == _hushed;
-@@ -423,7 +487,12 @@ class VoiceCallController extends ChangeNotifier {
+@@ -423,7 +494,12 @@ class VoiceCallController extends ChangeNotifier {
        _cueTimer = Timer(cueAfter, _cue);
        _set(CallPhase.thinking);
      }
@@ -131777,7 +131784,7 @@ index d97ef1a0..112f1ce7 100644
      if (_phase == CallPhase.ended) return;
      if (!sent) {
        _replyDone = true;
-@@ -432,21 +501,196 @@ class VoiceCallController extends ChangeNotifier {
+@@ -432,21 +508,196 @@ class VoiceCallController extends ChangeNotifier {
      }
    }
  
@@ -131981,7 +131988,7 @@ index d97ef1a0..112f1ce7 100644
        if (out == null) {
          // Nothing to say (the turn only ran tools, or was stopped).
          if (_phase == CallPhase.thinking) _set(CallPhase.listening);
-@@ -496,15 +740,26 @@ class VoiceCallController extends ChangeNotifier {
+@@ -496,15 +747,26 @@ class VoiceCallController extends ChangeNotifier {
      unawaited(thinkingCue?.call());
    }
  
@@ -132008,7 +132015,7 @@ index d97ef1a0..112f1ce7 100644
            if (_phase == CallPhase.thinking || _phase == CallPhase.listening) _set(CallPhase.speaking);
          case SpeechOutLevel(:final value):
            _voiceLevel = value;
-@@ -517,9 +772,22 @@ class VoiceCallController extends ChangeNotifier {
+@@ -517,9 +779,22 @@ class VoiceCallController extends ChangeNotifier {
              _set(CallPhase.listening);
            }
          case SpeechOutFailed(:final error):
@@ -132031,7 +132038,7 @@ index d97ef1a0..112f1ce7 100644
            if (_phase == CallPhase.speaking || _phase == CallPhase.thinking) _set(CallPhase.listening);
        }
      });
-@@ -587,6 +855,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -587,6 +862,7 @@ class VoiceCallController extends ChangeNotifier {
        if (ready != null) {
          _initialSpeaker = null;
          _set(CallPhase.listening);
@@ -132039,7 +132046,7 @@ index d97ef1a0..112f1ce7 100644
          ready.complete();
          return;
        }
-@@ -619,6 +888,18 @@ class VoiceCallController extends ChangeNotifier {
+@@ -619,6 +895,18 @@ class VoiceCallController extends ChangeNotifier {
      _set(CallPhase.listening);
    }
  
@@ -132058,7 +132065,7 @@ index d97ef1a0..112f1ce7 100644
    void hangUp() => _end(CallEnd.hungUp);
  
    /// The app went to the background: Android gives a backgrounded app no
-@@ -628,13 +909,25 @@ class VoiceCallController extends ChangeNotifier {
+@@ -628,13 +916,25 @@ class VoiceCallController extends ChangeNotifier {
    }
  
    void _end(CallEnd why) {
@@ -132084,7 +132091,7 @@ index d97ef1a0..112f1ce7 100644
      unawaited(audio.stopCall());
      unawaited(_replySub?.cancel());
      unawaited(_audioSub?.cancel());
-@@ -644,11 +937,42 @@ class VoiceCallController extends ChangeNotifier {
+@@ -644,11 +944,42 @@ class VoiceCallController extends ChangeNotifier {
      ready?.complete();
    }
  
@@ -132240,10 +132247,10 @@ index b8918b40..5757683a 100644
      if (_ended) return;
      if (last is SpeechOutFailed) unawaited(const DiagnosticsChannel().recordVoiceStage('failed'));
 diff --git a/app/lib/speech/speech_settings.dart b/app/lib/speech/speech_settings.dart
-index 7dfbb157..60f5d609 100644
+index 7dfbb157..68077b55 100644
 --- a/app/lib/speech/speech_settings.dart
 +++ b/app/lib/speech/speech_settings.dart
-@@ -31,6 +31,88 @@ class SpeechVoiceSettingsController extends VoiceOutputSettingsController {
+@@ -31,6 +31,90 @@ class SpeechVoiceSettingsController extends VoiceOutputSettingsController {
    CompanionVoiceSettings get defaults => const CompanionVoiceSettings(source: CompanionVoiceSource.deepseek);
  }
  
@@ -132261,6 +132268,7 @@ index 7dfbb157..60f5d609 100644
 +    unawaited(_restore());
 +    _sync = Timer.periodic(const Duration(seconds: 2), (_) async {
 +      final prefs = await SharedPreferences.getInstance();
++      await prefs.reload();
 +      final on = prefs.getBool(streamReplyKey) ?? false;
 +      if (ref.mounted && on != state) state = on;
 +    });
@@ -132297,6 +132305,7 @@ index 7dfbb157..60f5d609 100644
 +    // 定时对一下，改完两秒内生效。
 +    _sync = Timer.periodic(const Duration(seconds: 2), (_) async {
 +      final prefs = await SharedPreferences.getInstance();
++      await prefs.reload(); // 原生（read_aloud 工具）写的是文件，缓存里看不到
 +      final on = _effective(prefs);
 +      if (ref.mounted && on != state) state = on;
 +    });
@@ -132332,7 +132341,7 @@ index 7dfbb157..60f5d609 100644
  final speechVoiceSettingsProvider = NotifierProvider<SpeechVoiceSettingsController, CompanionVoiceSettings?>(
    SpeechVoiceSettingsController.new,
  );
-@@ -143,6 +225,7 @@ class CallSettings {
+@@ -143,6 +227,7 @@ class CallSettings {
      this.cue = true,
      this.visual = CallVisual.glass,
      this.pause = CallPause.normal,
@@ -132340,7 +132349,7 @@ index 7dfbb157..60f5d609 100644
    });
  
    /// Speaking over her stops her (else what is said while she talks is ignored).
-@@ -167,6 +250,10 @@ class CallSettings {
+@@ -167,6 +252,10 @@ class CallSettings {
    /// How long a pause ends what the person says.
    final CallPause pause;
  
@@ -132351,7 +132360,7 @@ index 7dfbb157..60f5d609 100644
    CallSettings copyWith({
      bool? bargeIn,
      bool? spoken,
-@@ -176,6 +263,7 @@ class CallSettings {
+@@ -176,6 +265,7 @@ class CallSettings {
      bool? cue,
      CallVisual? visual,
      CallPause? pause,
@@ -132359,7 +132368,7 @@ index 7dfbb157..60f5d609 100644
    }) => CallSettings(
      bargeIn: bargeIn ?? this.bargeIn,
      spoken: spoken ?? this.spoken,
-@@ -185,6 +273,7 @@ class CallSettings {
+@@ -185,6 +275,7 @@ class CallSettings {
      cue: cue ?? this.cue,
      visual: visual ?? this.visual,
      pause: pause ?? this.pause,
@@ -132367,7 +132376,7 @@ index 7dfbb157..60f5d609 100644
    );
  }
  
-@@ -213,6 +302,7 @@ class CallSettingsController extends Notifier<CallSettings> {
+@@ -213,6 +304,7 @@ class CallSettingsController extends Notifier<CallSettings> {
          cue: json['cue'] != false,
          visual: CallVisual.values.asNameMap()[json['visual']] ?? CallVisual.glass,
          pause: CallPause.values.asNameMap()[json['pause']] ?? CallPause.normal,
@@ -132375,7 +132384,7 @@ index 7dfbb157..60f5d609 100644
        );
      } on Object {
        // Defaults for this run.
-@@ -253,6 +343,7 @@ class CallSettingsController extends Notifier<CallSettings> {
+@@ -253,6 +345,7 @@ class CallSettingsController extends Notifier<CallSettings> {
          'cue': next.cue,
          'visual': next.visual.name,
          'pause': next.pause.name,
