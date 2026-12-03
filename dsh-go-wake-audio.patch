@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Thu, 03 Dec 2026 18:00:04 +0800
+Date: Thu, 03 Dec 2026 18:31:40 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 526 files changed, 41464 insertions(+), 2845 deletions(-)
+ 526 files changed, 41582 insertions(+), 2845 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -765,10 +765,10 @@ index 00000000..90a77cf0
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/CallOverlay.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/CallOverlay.kt
 new file mode 100644
-index 00000000..a0d4ec08
+index 00000000..bfc361b9
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/CallOverlay.kt
-@@ -0,0 +1,447 @@
+@@ -0,0 +1,454 @@
 +package io.github.ccch1mneyyy.dsh_app.call
 +
 +import android.annotation.SuppressLint
@@ -812,6 +812,13 @@ index 00000000..a0d4ec08
 +object CallOverlay {
 +    /** What the window asks for: bring the conversation back. */
 +    var onAction: ((String) -> Unit)? = null
++
++    /**
++     * wait_spoken 工具：等当前这一段的朗读收尾，回调一次结果
++     * （said=念完了 / interrupted=被打断 / turn_done=整轮结束且念完 / no_call=没通话）。
++     * 必须在主线程调用（MethodChannel 的限制），[PhoneCore] 负责 post。
++     */
++    var spoken: ((done: (String) -> Unit) -> Unit)? = null
 +
 +    private const val PREFS = "call_overlay"
 +    private const val KEY_SIDE = "side"
@@ -1218,10 +1225,10 @@ index 00000000..a0d4ec08
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/CallOverlayPlugin.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/CallOverlayPlugin.kt
 new file mode 100644
-index 00000000..ce123ba0
+index 00000000..45e2c166
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/CallOverlayPlugin.kt
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,83 @@
 +package io.github.ccch1mneyyy.dsh_app.call
 +
 +import android.content.Context
@@ -1246,10 +1253,22 @@ index 00000000..ce123ba0
 +        ch.setMethodCallHandler(this)
 +        channel = ch
 +        CallOverlay.onAction = { action -> ch.invokeMethod("action", action) }
++        // wait_spoken：Dart 那边等朗读收尾，结果回一个 outcome；通道不在就按 no_call 结束，别让工具干等。
++        CallOverlay.spoken = { done ->
++            ch.invokeMethod("waitSpoken", null, object : MethodChannel.Result {
++                override fun success(result: Any?) {
++                    done((result as? Map<*, *>)?.get("outcome") as? String ?: "no_call")
++                }
++
++                override fun error(code: String, message: String?, details: Any?) = done("no_call")
++                override fun notImplemented() = done("no_call")
++            })
++        }
 +    }
 +
 +    override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
 +        CallOverlay.onAction = null
++        CallOverlay.spoken = null
 +        CallOverlay.hide()
 +        channel?.setMethodCallHandler(null)
 +        channel = null
@@ -5329,7 +5348,7 @@ index 2fc7cd59..9633275b 100644
  
      override fun notifyFix(kind: String) = notifyFixFor(tasks, kind)
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt
-index 6c701851..f0ac38b9 100644
+index 6c701851..db954fa6 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt
 @@ -1,9 +1,12 @@
@@ -5565,7 +5584,7 @@ index 6c701851..f0ac38b9 100644
 -        if (!env.enabled()) {
 +        // 挂断电话是 App 自己的功能，不该被「手机操控」开关挡住（用户 19:25：这必须是
 +        // 指令层的技能，不是识屏点界面）。其余工具仍然受开关约束。
-+        if (!env.enabled() && name != PhoneToolCatalog.HANG_UP) {
++        if (!env.enabled() && name != PhoneToolCatalog.HANG_UP && name != PhoneToolCatalog.WAIT_SPOKEN) {
              // l10n:keep agent tool result
              return ToolOutput("手机操控已在 DSH 设置里关闭。请用户在 设置 → 手机操控 里打开后重启引擎。", isError = true)
          }
@@ -5578,7 +5597,7 @@ index 6c701851..f0ac38b9 100644
              val call = if (prepared != null && !refreshMain) prepared else when (
                  val result = prepare(name, a, owner, prepared?.requestedApp)
              ) {
-@@ -383,6 +511,38 @@ class PhoneCore(
+@@ -383,6 +511,39 @@ class PhoneCore(
                  PhoneToolCatalog.TAP, PhoneToolCatalog.TYPE, PhoneToolCatalog.SCROLL, PhoneToolCatalog.TAP_XY -> act(name, a, scope, owner)
                  PhoneToolCatalog.KEY -> key(a, owner)
                  PhoneToolCatalog.HANDOFF -> handoff(a, scope, owner)
@@ -5598,6 +5617,7 @@ index 6c701851..f0ac38b9 100644
 +                PhoneToolCatalog.LOCATION -> locationCall(a, owner)
 +                PhoneToolCatalog.CAMERA_SNAPSHOT -> cameraSnapshotCall(a, owner)
 +                PhoneToolCatalog.CAMERA_ON -> cameraOnCall(a)
++                PhoneToolCatalog.WAIT_SPOKEN -> waitSpokenCall()
 +                PhoneToolCatalog.READ_ALOUD -> {
 +                    val on = a.bool("on")
 +                    if (on == null) Out("参数不对：read_aloud 需要 on=true/false。", error = true)
@@ -5617,7 +5637,7 @@ index 6c701851..f0ac38b9 100644
                  // l10n:keep agent tool result
                  else -> Out("没有这个手机工具：$name", error = true)
              }
-@@ -391,6 +551,680 @@ class PhoneCore(
+@@ -391,6 +552,710 @@ class PhoneCore(
          }
      }
  
@@ -6284,6 +6304,36 @@ index 6c701851..f0ac38b9 100644
 +        return senseCall(limit = limit, which = "calls")
 +    }
 +
++    /**
++     * wait_spoken：等当前这一段念完再返回，返回值就是给模型的信号。
++     *
++     * 阻塞是设计：模型写完一段就调它，拿到"念完了"才出下一段；被打断就先听机主。
++     * 不走假用户消息——那种做法会被模型当成机主说话，掐断朗读、破坏插话。
++     */
++    private fun waitSpokenCall(): Out {
++        val spoken = io.github.ccch1mneyyy.dsh_app.call.CallOverlay.spoken
++            // l10n:keep agent tool result
++            ?: return Out("wait_spoken 现在不可用：App 的通话界面没连上。", error = true)
++        val done = java.util.concurrent.CountDownLatch(1)
++        val outcome = java.util.concurrent.atomic.AtomicReference("")
++        android.os.Handler(android.os.Looper.getMainLooper()).post {
++            spoken { result -> outcome.set(result); done.countDown() }
++        }
++        if (!done.await(budgetMs(PhoneToolCatalog.WAIT_SPOKEN), java.util.concurrent.TimeUnit.MILLISECONDS)) {
++            // l10n:keep agent tool result
++            return Out("等太久了还没等到朗读收尾。先别继续出下一段，用 screen 或直接问机主。", error = true)
++        }
++        return when (outcome.get()) {
++            "said" -> Out("念完了，可以出下一段。", summary = PhoneToolCatalog.WAIT_SPOKEN, decision = "ok")
++            // l10n:keep agent tool result
++            "turn_done" -> Out("这一轮已经结束，最后一段也念完了。", summary = "turn_done", decision = "ok")
++            // l10n:keep agent tool result
++            "interrupted" -> Out("机主插话打断了朗读，先停下听机主。", summary = "interrupted", decision = "ok")
++            // l10n:keep agent tool result
++            else -> Out("现在没有正在进行的语音通话，等不到朗读信号。", error = true)
++        }
++    }
++
 +    private fun hangUpCall(a: Args): Out {
 +        val reason = a.str("reason").orEmpty().trim()
 +        val action = io.github.ccch1mneyyy.dsh_app.call.CallOverlay.onAction
@@ -6298,7 +6348,7 @@ index 6c701851..f0ac38b9 100644
      private fun current(owner: PhoneTasks.Owner): Boolean =
          tasks.isCurrent(owner) && !Thread.currentThread().isInterrupted
  
-@@ -400,7 +1234,7 @@ class PhoneCore(
+@@ -400,7 +1265,7 @@ class PhoneCore(
          // Arbitrary system effects cannot become an implicitly verified UI replay route.
          skillTrace.markIncomplete(owner, PhoneTaskTrace.Gap.UNCERTAIN_RESULT)
          val result = PhoneAndroidShell.run(request, owner, tasks, scope, env.androidShell(),
@@ -6307,7 +6357,7 @@ index 6c701851..f0ac38b9 100644
          val successfulExit = when (val code = result["exitCode"]) {
              is Int -> code == 0
              is Long -> code == 0L
-@@ -457,18 +1291,15 @@ class PhoneCore(
+@@ -457,18 +1322,15 @@ class PhoneCore(
              PhoneToolCatalog.ANDROID_SHELL -> {
                  if (PhoneAndroidShell.parse(a) == null) return Either.Left(Out(
                      Json.write(PhoneAndroidShell.failure("invalidArguments")), error = true))
@@ -6327,7 +6377,7 @@ index 6c701851..f0ac38b9 100644
                      UrlPolicy.check(url)?.let {
                          return Either.Left(Out(it, error = true, summary = ui.get("phone_log_open_url", "打开链接"), decision = "refused:url")) // l10n:keep test default
                      }
-@@ -482,6 +1313,16 @@ class PhoneCore(
+@@ -482,6 +1344,16 @@ class PhoneCore(
                          is Either.Right -> result.value
                      }
                      requestedApp = selected
@@ -6344,7 +6394,7 @@ index 6c701851..f0ac38b9 100644
                      launch = when (val result = env.system().prepareLaunch(selected)) {
                          is Either.Left -> return Either.Left(Out(result.value, error = true))
                          is Either.Right -> result.value
-@@ -496,7 +1337,6 @@ class PhoneCore(
+@@ -496,7 +1368,6 @@ class PhoneCore(
                      is Either.Right -> parsed.value
                  }
                  val kind = a.str("kind") ?: ""
@@ -6352,7 +6402,7 @@ index 6c701851..f0ac38b9 100644
                  val appQuery = when (spec) {
                      is IntentSpec.Share -> spec.app
                      is IntentSpec.Settings -> spec.app
-@@ -516,15 +1356,23 @@ class PhoneCore(
+@@ -516,15 +1387,23 @@ class PhoneCore(
              }
          }
          if (!current(owner)) return Either.Left(stoppedOut(name))
@@ -6379,7 +6429,7 @@ index 6c701851..f0ac38b9 100644
          val plan = checkNotNull(call.launch)
          if (url != null) {
              val summary = ui.get("phone_log_open_url_scheme", "打开链接 %1\$s:", url.substringBefore(':')) // l10n:keep test default
-@@ -543,63 +1391,342 @@ class PhoneCore(
+@@ -543,63 +1422,342 @@ class PhoneCore(
          // An explicit package is still subject to app rules even when its handler UID is unknown.
          val app = (plan.target as? SystemTarget.Known)?.app
              ?: checkNotNull(call.requestedApp)
@@ -6735,7 +6785,7 @@ index 6c701851..f0ac38b9 100644
      }
  
      /** The handler is a dispatch fact. Only the following read describes the actual foreground UI. */
-@@ -690,7 +1817,6 @@ class PhoneCore(
+@@ -690,7 +1848,6 @@ class PhoneCore(
      private fun intent(call: PreparedCall, scope: SerialWorker.Scope, owner: PhoneTasks.Owner): Out {
          if (!current(owner)) return stoppedOut("intent")
          val kind = call.args.str("kind") ?: ""
@@ -6743,7 +6793,7 @@ index 6c701851..f0ac38b9 100644
          val subject = call.requestedApp.takeIf { kind == "share" }
          subject?.let { subject ->
              safety.checkOpen(subject.packageName, subject.label)?.let {
-@@ -728,7 +1854,7 @@ class PhoneCore(
+@@ -728,7 +1885,7 @@ class PhoneCore(
              is SafetyGate.Result.Go -> Unit
          }
          if (!current(owner)) return stoppedOut(summary)
@@ -6752,7 +6802,7 @@ index 6c701851..f0ac38b9 100644
      }
  
      /** Consent may wait; recheck the fixed request's app rules at start admission. */
-@@ -803,6 +1929,23 @@ class PhoneCore(
+@@ -803,6 +1960,23 @@ class PhoneCore(
  
      /** The driver for [screen], or the sentence explaining why there is none. */
      private fun driverFor(screen: PhoneScreen, owner: PhoneTasks.Owner): Either<String, PhoneDriver> {
@@ -6776,7 +6826,7 @@ index 6c701851..f0ac38b9 100644
          val d = env.driver(screen, owner) ?: return Either.Left(unavailable(screen))
          val av = try {
              d.availability()
-@@ -816,8 +1959,210 @@ class PhoneCore(
+@@ -816,8 +1990,210 @@ class PhoneCore(
          return Either.Right(d)
      }
  
@@ -6987,7 +7037,7 @@ index 6c701851..f0ac38b9 100644
      /** Admission uses the same argument coercion and routing as the actual tool body. */
      fun requiredScreens(name: String, args: Map<String, Any?>): Either<String, List<PhoneScreen>> {
          return requiredScreens(name, Args(args))
-@@ -825,10 +2170,11 @@ class PhoneCore(
+@@ -825,10 +2201,11 @@ class PhoneCore(
  
      private fun requiredScreens(name: String, a: Args): Either<String, List<PhoneScreen>> {
          return when (name) {
@@ -7002,7 +7052,7 @@ index 6c701851..f0ac38b9 100644
              // Arbitrary system commands take the main/global unknown-app lease, without reading a screen.
              PhoneToolCatalog.INTENT, PhoneToolCatalog.ANDROID_SHELL -> Either.Right(listOf(PhoneScreen.MAIN))
              PhoneToolCatalog.HANDOFF -> Either.Right(if (lastScreen == PhoneScreen.BACKGROUND)
-@@ -852,13 +2198,9 @@ class PhoneCore(
+@@ -852,13 +2229,9 @@ class PhoneCore(
          if (id == null) return Either.Left("缺少 $parameterName（屏幕号，如 s7）。先调用 screen 拿到屏幕号。")
          return PhoneScreen.ofScreenId(id)?.let { Either.Right(it) }
              // l10n:keep agent tool result
@@ -7017,7 +7067,7 @@ index 6c701851..f0ac38b9 100644
      /** Every returned observation passes the final read policy before a driver candidate is
       * committed. This also covers post-action and stale-refresh frames, not just screen(). */
      private fun returnedScreen(driver: PhoneDriver, snapshot: ScreenSnapshot, owner: PhoneTasks.Owner,
-@@ -871,21 +2213,60 @@ class PhoneCore(
+@@ -871,21 +2244,60 @@ class PhoneCore(
  
      private fun screen(a: Args, owner: PhoneTasks.Owner): Out {
          if (!current(owner)) return stoppedOut("screen")
@@ -7087,7 +7137,7 @@ index 6c701851..f0ac38b9 100644
          return Out(
              // l10n:keep agent tool result
              if (refused) "没有读取这个屏幕的内容。" else "",
-@@ -897,6 +2278,40 @@ class PhoneCore(
+@@ -897,6 +2309,40 @@ class PhoneCore(
          )
      }
  
@@ -7128,7 +7178,7 @@ index 6c701851..f0ac38b9 100644
      private fun collect(a: Args, owner: PhoneTasks.Owner): Out {
          if (!current(owner)) return stoppedOut("collect")
          val sid = a.str("screen")
-@@ -912,7 +2327,6 @@ class PhoneCore(
+@@ -912,7 +2358,6 @@ class PhoneCore(
              is Either.Left -> return Out(d.value, error = true, summary = summary, decision = "unavailable")
              is Either.Right -> d.value
          }
@@ -7136,7 +7186,7 @@ index 6c701851..f0ac38b9 100644
          lastScreen = which
          val pkg = driver.foregroundPackage()
          safety.checkRead(pkg, null)?.let { return Out(it.message, error = true, app = pkg, summary = summary, decision = "refused:${it.rule}") }
-@@ -993,7 +2407,6 @@ class PhoneCore(
+@@ -993,7 +2438,6 @@ class PhoneCore(
              is Either.Right -> route.value
          }
          if (!current(owner)) return stoppedOut(summary)
@@ -7144,7 +7194,7 @@ index 6c701851..f0ac38b9 100644
          val driver = when (val d = driverFor(which, owner)) {
              is Either.Left -> return Out(d.value, error = true, summary = summary, decision = "unavailable")
              is Either.Right -> d.value
-@@ -1027,7 +2440,7 @@ class PhoneCore(
+@@ -1027,7 +2471,7 @@ class PhoneCore(
              }
              val failure = AtomicReference<SafetyGate.Verdict.Refuse?>(null)
              fun allowed(): Boolean {
@@ -7153,7 +7203,7 @@ index 6c701851..f0ac38b9 100644
                  if (failure.get() != null) return false
                  (verdict() as? SafetyGate.Verdict.Refuse)?.let { failure.compareAndSet(null, it) }
                  return failure.get() == null
-@@ -1129,7 +2542,6 @@ class PhoneCore(
+@@ -1129,7 +2573,6 @@ class PhoneCore(
              is Either.Left -> return Out(d.value, error = true, summary = summary, decision = "unavailable")
              is Either.Right -> d.value
          }
@@ -7161,7 +7211,7 @@ index 6c701851..f0ac38b9 100644
          lastScreen = which
          val visual = (action as? PhoneAction.TapXY)?.let { driver.coordinateTarget(it) }
          val target: TargetInfo? = if (id != null && kind != WriteKind.TAP_XY) {
-@@ -1235,14 +2647,14 @@ class PhoneCore(
+@@ -1235,14 +2678,14 @@ class PhoneCore(
      /** The element no longer matches its snapshot: refuse and show the screen as it is now. */
      private fun stale(driver: PhoneDriver, sid: String, summary: String, owner: PhoneTasks.Owner, refusal: String? = null): Out {
          val now = try {
@@ -7179,7 +7229,7 @@ index 6c701851..f0ac38b9 100644
                      else returnedScreen(driver, observed, owner)
                  }
              }
-@@ -1270,8 +2682,13 @@ class PhoneCore(
+@@ -1270,8 +2713,13 @@ class PhoneCore(
              "home" -> PhoneAction.GlobalKey.HOME
              "recents" -> PhoneAction.GlobalKey.RECENTS
              "notifications" -> PhoneAction.GlobalKey.NOTIFICATIONS
@@ -7194,7 +7244,7 @@ index 6c701851..f0ac38b9 100644
          }
          val sid = a.str("screen")
          val which = if (sid == null) {
-@@ -1287,13 +2704,22 @@ class PhoneCore(
+@@ -1287,13 +2735,22 @@ class PhoneCore(
              is Either.Left -> return Out(d.value, error = true, summary = summary, decision = "unavailable")
              is Either.Right -> d.value
          }
@@ -7218,7 +7268,7 @@ index 6c701851..f0ac38b9 100644
          }))
          if (!current(owner)) return stoppedOut(summary)
          val action = PhoneAction.Key(sid ?: "${which.prefix}0", key)
-@@ -1314,6 +2740,22 @@ class PhoneCore(
+@@ -1314,6 +2771,22 @@ class PhoneCore(
          } catch (e: Throwable) { skillTrace.fail(ticket); throw e }
      }
  
@@ -7241,7 +7291,7 @@ index 6c701851..f0ac38b9 100644
      private fun handoff(a: Args, scope: SerialWorker.Scope, owner: PhoneTasks.Owner): Out {
          if (!current(owner)) return stoppedOut("handoff")
          // l10n:keep agent tool result
-@@ -1362,6 +2804,7 @@ class PhoneCore(
+@@ -1362,6 +2835,7 @@ class PhoneCore(
          summary = summary, decision = "stopped")
  
      companion object {
@@ -7249,7 +7299,7 @@ index 6c701851..f0ac38b9 100644
          internal const val REPLAY = "replay"
          internal const val FOCUS_TEXT = "focus_text"
  
-@@ -1370,6 +2813,9 @@ class PhoneCore(
+@@ -1370,6 +2844,9 @@ class PhoneCore(
          const val PAUSE_WAIT_MS = 600_000L
          const val HANDOFF_MS = 600_000L
  
@@ -7259,6 +7309,14 @@ index 6c701851..f0ac38b9 100644
          /** Tools whose success means the agent got past whatever refused it before. */
          private val WRITES = setOf(FOCUS_TEXT, PhoneToolCatalog.TAP, PhoneToolCatalog.TYPE, PhoneToolCatalog.TAP_XY, PhoneToolCatalog.OPEN)
          /** An uncertain effect call tightens draft eligibility; it does not prove input was dispatched. */
+@@ -1389,6 +2866,7 @@ class PhoneCore(
+             PhoneToolCatalog.SCREEN -> 12_000L
+             PhoneToolCatalog.COLLECT -> 120_000L
+             PhoneToolCatalog.HANDOFF -> 30_000L
++            PhoneToolCatalog.WAIT_SPOKEN -> 240_000L
+             else -> 30_000L
+         }
+     }
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 index 4a76535f..0c252db9 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
@@ -8877,10 +8935,10 @@ index a09015e7..f099f843 100644
          /** No confirmation surface is reachable, so this one action did not run. */
          // l10n:keep agent no-gate protocol
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
-index cbfb0de3..a99d1345 100644
+index cbfb0de3..9e9191c8 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
-@@ -22,8 +22,31 @@ object PhoneToolCatalog {
+@@ -22,8 +22,32 @@ object PhoneToolCatalog {
      const val KEY = "key"
      const val TAP_XY = "tap_xy"
      const val HANDOFF = "handoff"
@@ -8888,6 +8946,7 @@ index cbfb0de3..a99d1345 100644
      const val ANDROID_SHELL = "android_shell"
      const val DIAGNOSTICS = DiagnosticsTool.NAME
 +    const val HANG_UP = "hang_up_call"
++    const val WAIT_SPOKEN = "wait_spoken"
 +    const val MEMORY = "memory"
 +    const val SKILL = "skill"
 +    const val SKILL_TRACE = "skill_trace"
@@ -8912,7 +8971,7 @@ index cbfb0de3..a99d1345 100644
  
      class Tool(val name: String, val description: String, val properties: Map<String, Any?>, val required: List<String>) {
          fun toJson(): Map<String, Any?> = linkedMapOf(
-@@ -41,7 +64,7 @@ object PhoneToolCatalog {
+@@ -41,7 +65,7 @@ object PhoneToolCatalog {
          "home", "wifi", "bluetooth", "mobile_network", "airplane", "display", "sound", "battery",
          "location", "date", "language", "storage", "nfc", "app_notifications",
      )
@@ -8921,7 +8980,7 @@ index cbfb0de3..a99d1345 100644
      val DIRECTIONS = listOf("up", "down", "left", "right")
      val NAV_MODES = listOf("drive", "transit", "walk", "ride")
  
-@@ -53,13 +76,31 @@ object PhoneToolCatalog {
+@@ -53,13 +77,31 @@ object PhoneToolCatalog {
          linkedMapOf<String, Any?>("type" to "string", "enum" to values, "description" to description)
  
      // l10n:keep agent tool catalog
@@ -8955,7 +9014,7 @@ index cbfb0de3..a99d1345 100644
              linkedMapOf(
                  // l10n:keep agent tool catalog
                  "command" to str("完整 Android sh 命令，UTF-8 最多 2048 字节；不带 adb shell 前缀，不继承 Ubuntu 路径、环境或工作目录"),
-@@ -79,14 +120,31 @@ object PhoneToolCatalog {
+@@ -79,14 +121,31 @@ object PhoneToolCatalog {
          Tool(
              OPEN,
              // l10n:keep agent tool catalog
@@ -8989,7 +9048,7 @@ index cbfb0de3..a99d1345 100644
              ),
              emptyList(),
          ),
-@@ -159,7 +217,7 @@ object PhoneToolCatalog {
+@@ -159,7 +218,7 @@ object PhoneToolCatalog {
          Tool(
              CLIPBOARD,
              // l10n:keep agent tool catalog
@@ -8998,7 +9057,7 @@ index cbfb0de3..a99d1345 100644
              // l10n:keep agent tool catalog
              linkedMapOf("set" to str("要写入的文字"), "get" to bool("读取剪贴板")),
              emptyList(),
-@@ -167,14 +225,17 @@ object PhoneToolCatalog {
+@@ -167,14 +226,17 @@ object PhoneToolCatalog {
          Tool(
              SCREEN,
              // l10n:keep agent tool catalog
@@ -9018,7 +9077,7 @@ index cbfb0de3..a99d1345 100644
              ),
              emptyList(),
          ),
-@@ -204,7 +265,10 @@ object PhoneToolCatalog {
+@@ -204,7 +266,10 @@ object PhoneToolCatalog {
          Tool(
              TYPE,
              // l10n:keep agent tool catalog
@@ -9030,7 +9089,7 @@ index cbfb0de3..a99d1345 100644
              linkedMapOf(
                  "screen" to SCREEN_ID,
                  // l10n:keep agent tool catalog
-@@ -232,7 +296,7 @@ object PhoneToolCatalog {
+@@ -232,7 +297,7 @@ object PhoneToolCatalog {
          Tool(
              KEY,
              // l10n:keep agent tool catalog
@@ -9039,7 +9098,7 @@ index cbfb0de3..a99d1345 100644
              // l10n:keep agent tool catalog
              linkedMapOf("key" to enum(KEYS, "按键"), "screen" to str("屏幕号；省略时作用于主屏")),
              listOf("key"),
-@@ -240,10 +304,10 @@ object PhoneToolCatalog {
+@@ -240,10 +305,10 @@ object PhoneToolCatalog {
          Tool(
              TAP_XY,
              // l10n:keep agent tool catalog
@@ -9052,7 +9111,7 @@ index cbfb0de3..a99d1345 100644
                  // l10n:keep agent tool catalog
                  "x" to int("横坐标（像素，从 0 开始）"),
                  // l10n:keep agent tool catalog
-@@ -262,11 +326,238 @@ object PhoneToolCatalog {
+@@ -262,11 +327,245 @@ object PhoneToolCatalog {
          Tool(
              HANDOFF,
              // l10n:keep agent tool catalog
@@ -9289,10 +9348,17 @@ index cbfb0de3..a99d1345 100644
 +            ),
 +            emptyList(),
 +        ),
++        Tool(
++            WAIT_SPOKEN,
++            // l10n:keep agent tool catalog
++            "**只在语音通话里用**：等你刚写完的这一段被念完（或被打断、或整轮已经结束）才返回，返回值就是你收到的那条信号。每写完一段要接着往下说、又不想抢在朗读前面时，调用它等一等；不要在没事的时候空调用。返回\"念完了\"就可以出下一段；返回\"被打断\"就先停下听机主；返回\"这一轮已经结束\"说明最后一段也念完了，不用再出下一段。",
++            emptyMap(),
++            emptyList(),
++        ),
          Tool(
              DIAGNOSTICS,
              // l10n:keep agent tool catalog
-@@ -283,7 +574,7 @@ object PhoneToolCatalog {
+@@ -283,7 +582,7 @@ object PhoneToolCatalog {
  
      val names: List<String> = tools.map { it.name }
  
@@ -131600,7 +131666,7 @@ index a361bf55..a7f48c05 100644
    await audio.end(id);
  }
 diff --git a/app/lib/speech/call/voice_call.dart b/app/lib/speech/call/voice_call.dart
-index d97ef1a0..68626ff5 100644
+index d97ef1a0..bb4b405a 100644
 --- a/app/lib/speech/call/voice_call.dart
 +++ b/app/lib/speech/call/voice_call.dart
 @@ -18,9 +18,15 @@
@@ -131722,7 +131788,7 @@ index d97ef1a0..68626ff5 100644
    /// The recognizer for this call; null when none can be had (the call ends).
    final Future<VoiceCloud?> Function() recognizer;
  
-@@ -181,6 +232,12 @@ class VoiceCallController extends ChangeNotifier {
+@@ -181,6 +232,15 @@ class VoiceCallController extends ChangeNotifier {
    StreamSubscription<CallReply>? _replySub;
    SpeechOut? _out;
    StreamSubscription<SpeechOutEvent>? _outSub;
@@ -131732,10 +131798,13 @@ index d97ef1a0..68626ff5 100644
 +
 +  /// 残句兜底：文字停了一下就把它念出来，不能等整轮结束。
 +  Timer? _flushTimer;
++
++  /// wait_spoken 工具正在等的那个回调：这段念完/被打断/整轮结束才 complete。
++  Completer<String>? _waitSpoken;
    int _spoken = 0;
    bool _replyDone = true;
    int _turn = 0;
-@@ -188,6 +245,8 @@ class VoiceCallController extends ChangeNotifier {
+@@ -188,6 +248,8 @@ class VoiceCallController extends ChangeNotifier {
  
    /// The recognition under way when she was skipped before speaking.
    int _hushed = 0;
@@ -131744,7 +131813,7 @@ index d97ef1a0..68626ff5 100644
    bool _disposed = false;
  
    final _turns = <CallTurn>[];
-@@ -290,6 +349,8 @@ class VoiceCallController extends ChangeNotifier {
+@@ -290,6 +352,8 @@ class VoiceCallController extends ChangeNotifier {
      switch (started) {
        case CallStart.ok:
          unawaited(const DiagnosticsChannel().recordVoiceStage('capture_started'));
@@ -131753,7 +131822,7 @@ index d97ef1a0..68626ff5 100644
          if (audio.requiresSpeakerAck) {
            // A newer control can supersede this request while the call starts.
            // start() still waits for the current acknowledgement or call end.
-@@ -301,6 +362,11 @@ class VoiceCallController extends ChangeNotifier {
+@@ -301,6 +365,11 @@ class VoiceCallController extends ChangeNotifier {
            _speaker = await audio.speaker(_speaker);
          }
          _set(CallPhase.listening);
@@ -131765,7 +131834,7 @@ index d97ef1a0..68626ff5 100644
        case CallStart.permission:
          _end(CallEnd.permission);
        case CallStart.microphone || CallStart.unavailable:
-@@ -338,6 +404,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -338,6 +407,7 @@ class VoiceCallController extends ChangeNotifier {
          }
          _set(CallPhase.hearing);
        case Utterance(:final wav, :final duration):
@@ -131773,7 +131842,7 @@ index d97ef1a0..68626ff5 100644
          unawaited(const DiagnosticsChannel().recordVoiceStage('utterance_ready'));
          // Finished before [confirmAfter]: the words decide.
          _overTimer?.cancel();
-@@ -377,14 +444,21 @@ class VoiceCallController extends ChangeNotifier {
+@@ -377,14 +447,21 @@ class VoiceCallController extends ChangeNotifier {
      } catch (error) {
        unawaited(const DiagnosticsChannel().recordVoiceStage('failed', backend: 'cloud'));
        if (_phase == CallPhase.ended || mine != _recognizing) return;
@@ -131801,7 +131870,7 @@ index d97ef1a0..68626ff5 100644
      }
      if (_phase == CallPhase.ended || mine != _recognizing) return;
      final taken = over ? overWords(text) : OverWords.speech;
-@@ -400,11 +474,21 @@ class VoiceCallController extends ChangeNotifier {
+@@ -400,11 +477,21 @@ class VoiceCallController extends ChangeNotifier {
        return;
      }
      _heard = text.trim();
@@ -131823,7 +131892,7 @@ index d97ef1a0..68626ff5 100644
      _turn++;
      // Skipped while this was being made out: it still goes, its reply is not read.
      final hushed = mine == _hushed;
-@@ -423,7 +507,12 @@ class VoiceCallController extends ChangeNotifier {
+@@ -423,7 +510,12 @@ class VoiceCallController extends ChangeNotifier {
        _cueTimer = Timer(cueAfter, _cue);
        _set(CallPhase.thinking);
      }
@@ -131837,7 +131906,7 @@ index d97ef1a0..68626ff5 100644
      if (_phase == CallPhase.ended) return;
      if (!sent) {
        _replyDone = true;
-@@ -432,15 +521,194 @@ class VoiceCallController extends ChangeNotifier {
+@@ -432,15 +524,194 @@ class VoiceCallController extends ChangeNotifier {
      }
    }
  
@@ -132038,7 +132107,7 @@ index d97ef1a0..68626ff5 100644
        if (_turns.isNotEmpty) _turns.last = CallTurn(_turns.last.you, her: text);
        notifyListeners();
      }
-@@ -452,10 +720,26 @@ class VoiceCallController extends ChangeNotifier {
+@@ -452,10 +723,52 @@ class VoiceCallController extends ChangeNotifier {
          if (_phase == CallPhase.thinking) _set(CallPhase.listening);
        } else {
          out.finish();
@@ -132047,6 +132116,32 @@ index d97ef1a0..68626ff5 100644
      }
    }
  
++  /// 【wait_spoken 工具】等当前这一段念完再返回：返回值就是给模型的信号。
++  ///
++  /// - `said`：这一段的字念完了，可以出下一段；
++  /// - `turn_done`：这一轮已经结束，最后一段也念完了；
++  /// - `interrupted`：机主插话打断，先听机主；
++  /// - `no_call`：没有正在进行的通话。
++  Future<String> waitSpoken() {
++    if (_phase == CallPhase.ended) return Future.value('no_call');
++    final out = _out;
++    if (out == null || _outFinished || out.ended) {
++      // 没有声音可等：这一轮已经收尾就是 turn_done，否则没有可等的段。
++      return Future.value(_replyDone ? 'turn_done' : 'said');
++    }
++    final pending = _waitSpoken;
++    if (pending != null && !pending.isCompleted) return pending.future;
++    final done = Completer<String>();
++    _waitSpoken = done;
++    return done.future;
++  }
++
++  void _completeWaitSpoken(String outcome) {
++    final pending = _waitSpoken;
++    _waitSpoken = null;
++    if (pending != null && !pending.isCompleted) pending.complete(outcome);
++  }
++
 +  /// 往当前播放器里接一段字。播放器已经收尾（上一轮 finish 过、还没走完）或者换了
 +  /// 新的（[SpeechOut.ended]）就新建一个——以前这种"已收尾的播放器"会把新字吞掉，
 +  /// 表现为摄像头提示引出的回话只有文字没有声音（用户 17:5x 实测）。
@@ -132065,7 +132160,7 @@ index d97ef1a0..68626ff5 100644
    /// The person takes the turn over her: she stops where they cut in, and so
    /// does the turn behind her.
    void _cutIn() {
-@@ -496,15 +780,26 @@ class VoiceCallController extends ChangeNotifier {
+@@ -496,15 +809,26 @@ class VoiceCallController extends ChangeNotifier {
      unawaited(thinkingCue?.call());
    }
  
@@ -132092,7 +132187,13 @@ index d97ef1a0..68626ff5 100644
            if (_phase == CallPhase.thinking || _phase == CallPhase.listening) _set(CallPhase.speaking);
          case SpeechOutLevel(:final value):
            _voiceLevel = value;
-@@ -517,6 +812,9 @@ class VoiceCallController extends ChangeNotifier {
+@@ -512,11 +836,15 @@ class VoiceCallController extends ChangeNotifier {
+           notifyListeners();
+         case SpeechOutDone():
+           _said = out.heard;
++          _completeWaitSpoken(_replyDone ? 'turn_done' : 'said');
+           _clearVoice(out);
+           if (_phase == CallPhase.speaking || (_phase == CallPhase.thinking && turn == _turn && _replyDone)) {
              _set(CallPhase.listening);
            }
          case SpeechOutFailed(:final error):
@@ -132102,19 +132203,20 @@ index d97ef1a0..68626ff5 100644
            _clearVoice(out);
            _voiced = false;
            _error = error;
-@@ -535,8 +833,11 @@ class VoiceCallController extends ChangeNotifier {
+@@ -535,8 +863,12 @@ class VoiceCallController extends ChangeNotifier {
    }
  
    void _stopVoice() {
 +    _flushTimer?.cancel();
 +    _flushTimer = null;
++    _completeWaitSpoken(_ended == null ? 'interrupted' : 'no_call');
      final out = _out;
      if (out == null) return;
 +    _outFinished = false;
      _clearVoice(out);
      out.stop();
    }
-@@ -587,6 +888,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -587,6 +919,7 @@ class VoiceCallController extends ChangeNotifier {
        if (ready != null) {
          _initialSpeaker = null;
          _set(CallPhase.listening);
@@ -132122,7 +132224,7 @@ index d97ef1a0..68626ff5 100644
          ready.complete();
          return;
        }
-@@ -619,6 +921,18 @@ class VoiceCallController extends ChangeNotifier {
+@@ -619,6 +952,18 @@ class VoiceCallController extends ChangeNotifier {
      _set(CallPhase.listening);
    }
  
@@ -132141,7 +132243,7 @@ index d97ef1a0..68626ff5 100644
    void hangUp() => _end(CallEnd.hungUp);
  
    /// The app went to the background: Android gives a backgrounded app no
-@@ -628,13 +942,25 @@ class VoiceCallController extends ChangeNotifier {
+@@ -628,13 +973,25 @@ class VoiceCallController extends ChangeNotifier {
    }
  
    void _end(CallEnd why) {
@@ -132167,7 +132269,7 @@ index d97ef1a0..68626ff5 100644
      unawaited(audio.stopCall());
      unawaited(_replySub?.cancel());
      unawaited(_audioSub?.cancel());
-@@ -644,11 +970,42 @@ class VoiceCallController extends ChangeNotifier {
+@@ -644,11 +1001,42 @@ class VoiceCallController extends ChangeNotifier {
      ready?.complete();
    }
  
@@ -140436,10 +140538,10 @@ index c782196c..0b00be16 100644
  ///
 diff --git a/app/lib/ui/shell/call_overlay_host.dart b/app/lib/ui/shell/call_overlay_host.dart
 new file mode 100644
-index 00000000..f027ed18
+index 00000000..9dcd8df4
 --- /dev/null
 +++ b/app/lib/ui/shell/call_overlay_host.dart
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,115 @@
 +import 'dart:async';
 +
 +import 'package:flutter/services.dart';
@@ -140525,8 +140627,14 @@ index 00000000..f027ed18
 +    active.call!.hangUp();
 +  }
 +
-+  Future<void> _onCall(MethodCall call) async {
-+    if (call.method != 'action') return;
++  Future<Object?> _onCall(MethodCall call) async {
++    // wait_spoken 工具：等这一段念完/被打断/整轮结束，再回话给原生。
++    if (call.method == 'waitSpoken') {
++      final controller = ActiveCall.instance.call;
++      if (controller == null) return <String, Object?>{'outcome': 'no_call'};
++      return <String, Object?>{'outcome': await controller.waitSpoken()};
++    }
++    if (call.method != 'action') return null;
 +    final active = ActiveCall.instance;
 +    diagWake('overlay: action=' + (call.arguments?.toString() ?? '') +
 +        ' live=' + active.live.toString() +
@@ -140535,11 +140643,11 @@ index 00000000..f027ed18
 +    if (!active.live) {
 +      // 通话已经结束：把残留的球/条收掉，别给用户一个点了没反应的死球。
 +      unawaited(const MethodChannel('dsh/call-overlay').invokeMethod<void>('hide'));
-+      return;
++      return null;
 +    }
 +    if (call.arguments == 'hangUp') {
 +      active.call?.hangUp();
-+      return;
++      return null;
 +    }
 +    if (call.arguments == 'open') {
 +      active.toggleView();
@@ -143588,7 +143696,7 @@ index 973caa65..b3162fa6 100644
    Stream<CallReply> get replies => _replies.stream;
  
 diff --git a/app/test/speech/voice_call_test.dart b/app/test/speech/voice_call_test.dart
-index b56e125d..d7e3bfd2 100644
+index b56e125d..29d67ff6 100644
 --- a/app/test/speech/voice_call_test.dart
 +++ b/app/test/speech/voice_call_test.dart
 @@ -60,6 +60,13 @@ class _Rig {
@@ -143605,7 +143713,7 @@ index b56e125d..d7e3bfd2 100644
  void main() {
    TestWidgetsFlutterBinding.ensureInitialized();
  
-@@ -495,4 +502,49 @@ void main() {
+@@ -495,4 +502,71 @@ void main() {
      expect(rig.outs, hasLength(1));
      rig.call.hangUp();
    });
@@ -143652,6 +143760,28 @@ index b56e125d..d7e3bfd2 100644
 +    expect(out.flushes, isEmpty);
 +    await Future<void>.delayed(const Duration(milliseconds: 900));
 +    expect(out.flushes, isNotEmpty);
++    rig.call.hangUp();
++  });
++  test('wait_spoken：这一段念完才返回 said', () async {
++    _stubPhoneChannel();
++    final rig = _Rig();
++    await rig.call.start();
++    await rig.say();
++    rig.conversation.reply('第一段。', fresh: true);
++    final out = rig.outs.single;
++    final signal = rig.call.waitSpoken();
++    out.emit(const SpeechOutDone());
++    expect(await signal, 'said');
++    rig.call.hangUp();
++  });
++
++  test('wait_spoken：这一轮已经收尾时直接给 turn_done', () async {
++    _stubPhoneChannel();
++    final rig = _Rig();
++    await rig.call.start();
++    await rig.say();
++    rig.conversation.reply('最后一段。', done: true);
++    expect(await rig.call.waitSpoken(), 'turn_done');
 +    rig.call.hangUp();
 +  });
  }
