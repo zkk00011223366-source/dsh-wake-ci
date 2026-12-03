@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Thu, 03 Dec 2026 10:16:11 +0800
+Date: Thu, 03 Dec 2026 10:31:03 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 525 files changed, 41320 insertions(+), 2844 deletions(-)
+ 525 files changed, 41334 insertions(+), 2844 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -131597,7 +131597,7 @@ index a361bf55..a7f48c05 100644
    await audio.end(id);
  }
 diff --git a/app/lib/speech/call/voice_call.dart b/app/lib/speech/call/voice_call.dart
-index d97ef1a0..330bcb57 100644
+index d97ef1a0..b0374c2f 100644
 --- a/app/lib/speech/call/voice_call.dart
 +++ b/app/lib/speech/call/voice_call.dart
 @@ -18,9 +18,15 @@
@@ -131808,7 +131808,7 @@ index d97ef1a0..330bcb57 100644
      if (_phase == CallPhase.ended) return;
      if (!sent) {
        _replyDone = true;
-@@ -432,14 +511,169 @@ class VoiceCallController extends ChangeNotifier {
+@@ -432,14 +511,172 @@ class VoiceCallController extends ChangeNotifier {
      }
    }
  
@@ -131897,6 +131897,7 @@ index d97ef1a0..330bcb57 100644
 +
 +  void expectReply() {
 +    if (_phase == CallPhase.ended) return;
++    _textDone = false;
 +    _reply = '';
 +    _said = '';
 +    _voiced = false;
@@ -131918,6 +131919,8 @@ index d97ef1a0..330bcb57 100644
 +  bool _sawCamera = false;
 +  bool _proactive = false;
 +  Timer? _silenceTimer;
++  /// 这一轮的文字已经写完（收到 done），但语音可能还在念。
++  bool _textDone = false;
 +  /// 上一段的朗读器已经关闭：下一段要新建一个，往里加会被吞。
 +  /// 待朗读的段落队列：一段一段念，念完再取下一段。
 +  /// 正在念的那一段原文：合成失败时只重投这一段，不重投整轮。
@@ -131983,7 +131986,7 @@ index d97ef1a0..330bcb57 100644
        _reply = text;
        if (_turns.isNotEmpty) _turns.last = CallTurn(_turns.last.you, her: text);
        notifyListeners();
-@@ -448,10 +682,10 @@ class VoiceCallController extends ChangeNotifier {
+@@ -448,10 +685,10 @@ class VoiceCallController extends ChangeNotifier {
        _replyDone = true;
        final out = _out;
        if (out == null) {
@@ -131995,7 +131998,7 @@ index d97ef1a0..330bcb57 100644
        }
      }
    }
-@@ -496,15 +730,26 @@ class VoiceCallController extends ChangeNotifier {
+@@ -496,15 +733,26 @@ class VoiceCallController extends ChangeNotifier {
      unawaited(thinkingCue?.call());
    }
  
@@ -132022,7 +132025,22 @@ index d97ef1a0..330bcb57 100644
            if (_phase == CallPhase.thinking || _phase == CallPhase.listening) _set(CallPhase.speaking);
          case SpeechOutLevel(:final value):
            _voiceLevel = value;
-@@ -517,6 +762,9 @@ class VoiceCallController extends ChangeNotifier {
+@@ -513,10 +761,24 @@ class VoiceCallController extends ChangeNotifier {
+         case SpeechOutDone():
+           _said = out.heard;
+           _clearVoice(out);
++          if (_phase != CallPhase.ended) {
++            if (_textDone) {
++              // 文字结束 + 最后一段念完 = 本轮真正结束。
++              _textDone = false;
++              _set(CallPhase.listening);
++            } else {
++              // 还有下一段：发接力信号，让模型接着写。
++              expectReply();
++              unawaited(conversation.send('$callCueMark（这一段念完了，继续下一段。）'));
++            }
++          }
+           if (_phase == CallPhase.speaking || (_phase == CallPhase.thinking && turn == _turn && _replyDone)) {
              _set(CallPhase.listening);
            }
          case SpeechOutFailed(:final error):
@@ -132032,7 +132050,7 @@ index d97ef1a0..330bcb57 100644
            _clearVoice(out);
            _voiced = false;
            _error = error;
-@@ -587,6 +835,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -587,6 +849,7 @@ class VoiceCallController extends ChangeNotifier {
        if (ready != null) {
          _initialSpeaker = null;
          _set(CallPhase.listening);
@@ -132040,7 +132058,7 @@ index d97ef1a0..330bcb57 100644
          ready.complete();
          return;
        }
-@@ -619,6 +868,18 @@ class VoiceCallController extends ChangeNotifier {
+@@ -619,6 +882,18 @@ class VoiceCallController extends ChangeNotifier {
      _set(CallPhase.listening);
    }
  
@@ -132059,7 +132077,7 @@ index d97ef1a0..330bcb57 100644
    void hangUp() => _end(CallEnd.hungUp);
  
    /// The app went to the background: Android gives a backgrounded app no
-@@ -628,13 +889,25 @@ class VoiceCallController extends ChangeNotifier {
+@@ -628,13 +903,25 @@ class VoiceCallController extends ChangeNotifier {
    }
  
    void _end(CallEnd why) {
@@ -132085,7 +132103,7 @@ index d97ef1a0..330bcb57 100644
      unawaited(audio.stopCall());
      unawaited(_replySub?.cancel());
      unawaited(_audioSub?.cancel());
-@@ -644,11 +917,42 @@ class VoiceCallController extends ChangeNotifier {
+@@ -644,11 +931,42 @@ class VoiceCallController extends ChangeNotifier {
      ready?.complete();
    }
  
