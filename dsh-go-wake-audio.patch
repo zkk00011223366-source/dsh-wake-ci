@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Fri, 04 Dec 2026 01:04:08 +0800
+Date: Fri, 04 Dec 2026 01:35:01 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 529 files changed, 42152 insertions(+), 2808 deletions(-)
+ 530 files changed, 42255 insertions(+), 2808 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -9061,7 +9061,7 @@ index a09015e7..f099f843 100644
          /** No confirmation surface is reachable, so this one action did not run. */
          // l10n:keep agent no-gate protocol
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
-index cbfb0de3..08b6a984 100644
+index cbfb0de3..317cd01d 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
 @@ -22,8 +22,33 @@ object PhoneToolCatalog {
@@ -9484,7 +9484,7 @@ index cbfb0de3..08b6a984 100644
 +        Tool(
 +            WAIT_SPOKEN,
 +            // l10n:keep agent tool catalog
-+            "**只在语音通话里用**：等你刚写完的这一段被念完（或被打断、或整轮已经结束）才返回，返回值就是你收到的那条信号。每写完一段要接着往下说、又不想抢在朗读前面时，调用它等一等；不要在没事的时候空调用。返回\"念完了\"就可以出下一段；返回\"被打断\"就先停下听机主；返回\"这一轮已经结束\"说明最后一段也念完了，不用再出下一段。返回值是状态词：spoken=这段念完了，interrupted=被打断，turn_end=整轮已收尾，别为它写说明。之后只允许两种输出：①正常人话，接着说你要说的；②不想说话就用省略号之类的符号代替，写法不限。不许写「已念完」「等机主开口」「听机主说」这类状态说明。",
++            "**语音通话和文字对话都能用**：等你刚写完的这一段被念完（或被打断、或整轮已经结束）才返回；文字对话里等的是自动朗读念完这一段，返回值就是你收到的那条信号。每写完一段要接着往下说、又不想抢在朗读前面时，调用它等一等；不要在没事的时候空调用。返回\"念完了\"就可以出下一段；返回\"被打断\"就先停下听机主；返回\"这一轮已经结束\"说明最后一段也念完了，不用再出下一段。返回值是状态词：spoken=这段念完了，interrupted=被打断，turn_end=整轮已收尾，别为它写说明。之后只允许两种输出：①正常人话，接着说你要说的；②不想说话就用省略号之类的符号代替，写法不限。不许写「已念完」「等机主开口」「听机主说」这类状态说明。",
 +            emptyMap(),
 +            emptyList(),
 +        ),
@@ -132584,6 +132584,23 @@ index d97ef1a0..77e83393 100644
      if (!_disposed) notifyListeners();
    }
  
+diff --git a/app/lib/speech/chat_speech_gate.dart b/app/lib/speech/chat_speech_gate.dart
+new file mode 100644
+index 00000000..51742fef
+--- /dev/null
++++ b/app/lib/speech/chat_speech_gate.dart
+@@ -0,0 +1,11 @@
++// 文字对话里的「念完这段再往下」：wait_spoken 在没通话时走这里。
++// 聊天页把等待实现挂上来；页面不在就没人接，工具会直接回 spoken，不阻塞。
++
++typedef SpokenWait = Future<String> Function();
++
++class ChatSpeechGate {
++  ChatSpeechGate._();
++
++  /// 等当前这段自动朗读念完；返回 spoken / interrupted / no_read。
++  static SpokenWait? wait;
++}
 diff --git a/app/lib/speech/ohos_speech_out.dart b/app/lib/speech/ohos_speech_out.dart
 index b1949271..d1ef01f2 100644
 --- a/app/lib/speech/ohos_speech_out.dart
@@ -134349,10 +134366,18 @@ index 0702d0ae..bde4c2c3 100644
    }
    return rows;
 diff --git a/app/lib/ui/chat/chat_screen.dart b/app/lib/ui/chat/chat_screen.dart
-index 46d2fd32..18bb1f47 100644
+index 46d2fd32..c4040785 100644
 --- a/app/lib/ui/chat/chat_screen.dart
 +++ b/app/lib/ui/chat/chat_screen.dart
-@@ -28,11 +28,15 @@ import '../../state/streaming_pcm_state.dart';
+@@ -19,6 +19,7 @@ import '../../runtime/local_footprint.dart' show RuntimeMissing;
+ import '../../runtime/runtime_bridge.dart' show RuntimePhase;
+ import '../../runtime/runtime_state.dart' show localRuntimeProvider;
+ import '../../speech/read_aloud.dart';
++import '../../speech/chat_speech_gate.dart';
+ import '../../speech/voice_cloud.dart';
+ import '../../state/android_features.dart';
+ import '../../state/account_state.dart';
+@@ -28,11 +29,15 @@ import '../../state/streaming_pcm_state.dart';
  import '../../voice/live_words.dart';
  import '../../voice/live_words_model.dart';
  import '../../voice/streaming_pcm.dart';
@@ -134368,7 +134393,7 @@ index 46d2fd32..18bb1f47 100644
  import '../../state/commands_state.dart';
  import '../../state/compose_inbox.dart';
  import '../../state/composer_insert.dart';
-@@ -117,6 +121,7 @@ import 'widgets/plus_panel.dart';
+@@ -117,6 +122,7 @@ import 'widgets/plus_panel.dart';
  import 'widgets/quote_chip.dart';
  import 'widgets/read_only_bar.dart';
  import 'widgets/unknown_results_banner.dart';
@@ -134376,7 +134401,7 @@ index 46d2fd32..18bb1f47 100644
  
  /// 聊天页:玻璃顶栏 + 消息列表 + 玻璃输入条。
  ///
-@@ -178,6 +183,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -178,6 +184,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
  
    @override
    void didChangeAppLifecycleState(AppLifecycleState state) {
@@ -134391,7 +134416,7 @@ index 46d2fd32..18bb1f47 100644
      if (state == AppLifecycleState.resumed) _scheduleInteraction();
    }
  
-@@ -366,6 +379,32 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -366,6 +380,32 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      WidgetsBinding.instance.addObserver(this);
      _scheduleInteraction();
      ref.listenManual(currentSessionProvider, (_, _) => _scheduleInteraction());
@@ -134424,11 +134449,12 @@ index 46d2fd32..18bb1f47 100644
      _voice = VoiceInputController(
        input: _input,
        bridge: ref.read(voiceBridgeProvider),
-@@ -418,9 +457,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -418,9 +458,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      _showDraft(ref.read(draftStoreProvider).drafts[_draftKey]);
      _input.addListener(_resetSlashDismissal);
      _input.addListener(_saveDraft);
 +    _watchAutoRead(ref.read(currentSessionProvider));
++    ChatSpeechGate.wait = _forceSpokenWait;
      ref.listenManual(currentSessionProvider, (_, next) {
        // Another conversation: nothing of this one is read aloud any more.
        ref.read(readAloudProvider.notifier).stop();
@@ -134436,55 +134462,136 @@ index 46d2fd32..18bb1f47 100644
        _switchDraft(next);
      });
      ref.listenManual(activeConnectionProvider.select((c) => c.value?.client), (_, _) {
-@@ -531,7 +572,47 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -531,7 +574,128 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
    }
  
    @override
-+  /// 自动朗读：当前会话的回复一跑完就念（设置里打开才生效）。
++  /// 自动朗读：当前会话每出现一段就排队念，一段念完接下一段（设置里打开才生效）。
 +  ProviderSubscription<ChatState>? _autoReadSub;
++  ProviderSubscription<ReadAloudState>? _autoReadStateSub;
++
++  /// 待念的段落（key + 文本），先进先出。
++  final _autoReadPending = <({String key, String text})>[];
++
++  /// 已经排过队的消息，避免同一段反复念。
++  final _autoReadSeen = <String>{};
++
++  /// 正在念的那一段（null = 空闲）。
++  String? _autoReading;
++
++  /// 会话里机主自己发过几条：变多就说明他插话了，旧段落不再念。
++  int _autoReadUserCount = 0;
++
++  /// wait_spoken 在文字对话里等的那个回调：这段念完才 complete。
++  Completer<String>? _spokenWait;
 +
 +  void _watchAutoRead(String? sid) {
 +    _autoReadSub?.close();
 +    _autoReadSub = null;
++    _autoReadStateSub?.close();
++    _autoReadStateSub = null;
++    _autoReadPending.clear();
++    _autoReading = null;
 +    if (sid == null) return;
-+    _autoReadSub = ref.listenManual(chatProvider(sid), (prev, next) {
-+      final finished = prev?.running == true && next.running == false;
-+      final auto = ref.read(autoReadRepliesProvider);
-+      final inCall = ActiveCall.hasLiveCall;
-+      if (finished) {
-+        // 诊断：这一轮刚跑完时，把三个门槛的实际取值记下来（熄屏时对日志用）。
-+        diagWake('auto-read: turn finished auto=$auto inCall=$inCall');
++    // 打开会话时已有的内容不念：只念这之后新来的。
++    final open = ref.read(chatProvider(sid));
++    for (final item in open.items) {
++      if (item is AssistantChatItem) _autoReadSeen.add(item.key);
++      if (item is UserChatItem) _autoReadUserCount++;
++    }
++    _autoReadSub = ref.listenManual(chatProvider(sid), (prev, next) => _collectAutoRead(next));
++    _autoReadStateSub = ref.listenManual(readAloudProvider, (prev, next) {
++      if (prev?.id != null && next.id == null) {
++        // 上一段念完了（或被停掉）：先交回 wait_spoken，再接着念下一段。
++        _completeSpokenWait('spoken');
++        _autoReading = null;
++        _pumpAutoRead();
 +      }
-+      if (!auto) return;
-+      // 通话进行中一律不自动朗读：那边自己会念，否则同一段可能念两遍。
-+      if (inCall) return;
-+      if (!finished) return;
-+      AssistantChatItem? last;
-+      for (final item in next.items) {
-+        if (item is AssistantChatItem) last = item;
-+      }
-+      final text = last?.text.trim() ?? '';
-+      if (last == null || text.isEmpty) {
-+        diagWake('auto-read: skipped (empty reply)');
-+        return;
-+      }
-+      // 只有符号（比如模型用「…」表示不想说话）：不念，别把省略号念出声。
-+      if (!RegExp(r'[\p{L}\p{N}]', unicode: true).hasMatch(text)) {
-+        diagWake('auto-read: skipped (no words)');
-+        return;
-+      }
-+      diagWake('auto-read: fire chars=${text.length}');
-+      ref.read(readAloudProvider.notifier).toggle(last.key, maskSecrets(text, mark: ''));
 +    });
 +  }
 +
++  void _collectAutoRead(ChatState state) {
++    // 机主自己说话了：停下正在念的，丢掉还没念的（新回合的回复会重新排队）。
++    final users = state.items.whereType<UserChatItem>().length;
++    if (users > _autoReadUserCount) {
++      _autoReadUserCount = users;
++      _autoReadPending.clear();
++      _autoReading = null;
++      _completeSpokenWait('interrupted');
++      ref.read(readAloudProvider.notifier).stop();
++    }
++    final auto = ref.read(autoReadRepliesProvider);
++    final inCall = ActiveCall.hasLiveCall;
++    final items = state.items;
++    final lastAssistant = items.lastIndexWhere((i) => i is AssistantChatItem);
++    for (var i = 0; i < items.length; i++) {
++      final item = items[i];
++      if (item is! AssistantChatItem) continue;
++      // 最后一段还在写：等它写稳（下一个段落出现或整轮结束）再念。
++      final complete = i != lastAssistant || !state.running;
++      if (!complete) continue;
++      if (!_autoReadSeen.add(item.key)) continue;
++      final text = item.text.trim();
++      if (text.isEmpty) continue;
++      // 只有符号（比如「…」表示不想说话）：不念。
++      if (!RegExp(r'[\p{L}\p{N}]', unicode: true).hasMatch(text)) {
++        diagWake('auto-read: skipped (no words)');
++        continue;
++      }
++      if (!auto || inCall) continue;
++      diagWake('auto-read: queue chars=${text.length}');
++      _autoReadPending.add((key: item.key, text: text));
++    }
++    _pumpAutoRead();
++  }
++
++  /// wait_spoken 在文字对话里的实现：把当前最后一段排到队首，等它念完。
++  Future<String> _forceSpokenWait() async {
++    if (!ref.read(autoReadRepliesProvider)) return 'no_read';
++    if (ActiveCall.hasLiveCall) return 'no_read';
++    final sid = ref.read(currentSessionProvider);
++    if (sid == null) return 'no_read';
++    final state = ref.read(chatProvider(sid));
++    final idx = state.items.lastIndexWhere((i) => i is AssistantChatItem);
++    if (idx < 0) return 'spoken';
++    final item = state.items[idx] as AssistantChatItem;
++    final text = item.text.trim();
++    if (text.isEmpty) return 'spoken';
++    if (!RegExp(r'[\p{L}\p{N}]', unicode: true).hasMatch(text)) return 'spoken';
++    final wait = Completer<String>();
++    _spokenWait = wait;
++    if (_autoReading != item.key) {
++      _autoReadPending.removeWhere((e) => e.key == item.key);
++      _autoReadPending.insert(0, (key: item.key, text: text));
++      _autoReadSeen.add(item.key);
++      _pumpAutoRead();
++    }
++    return wait.future;
++  }
++
++  void _completeSpokenWait(String outcome) {
++    final wait = _spokenWait;
++    _spokenWait = null;
++    if (wait != null && !wait.isCompleted) wait.complete(outcome);
++  }
++
++  void _pumpAutoRead() {
++    if (_autoReading != null) return;
++    if (_autoReadPending.isEmpty) return;
++    if (!ref.read(autoReadRepliesProvider) || ActiveCall.hasLiveCall) return;
++    final next = _autoReadPending.removeAt(0);
++    _autoReading = next.key;
++    ref.read(readAloudProvider.notifier).toggle(next.key, maskSecrets(next.text, mark: ''));
++  }
++
    void dispose() {
++    ChatSpeechGate.wait = null;
 +    _autoReadSub?.close();
 +    _autoReadSub = null;
      _toTop?.dispose();
      _dropPreparedPhoneSkill();
      WidgetsBinding.instance.removeObserver(this);
-@@ -1072,6 +1153,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1072,6 +1236,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
          if (ownsDraft() && mounted) await _startCall(ownsDraft);
          return;
        }
@@ -134495,7 +134602,7 @@ index 46d2fd32..18bb1f47 100644
        if (choice is GenerateChoice) {
          if (ownsDraft()) _enterGenerate();
          return;
-@@ -1474,33 +1559,94 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1474,33 +1642,94 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      showUsageSheet(context, sessionId: sessionId, model: model);
    }
  
@@ -134598,7 +134705,7 @@ index 46d2fd32..18bb1f47 100644
      );
    }
  
-@@ -2176,6 +2322,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -2176,6 +2405,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                                        strip: false,
                                      ),
                                    ),
@@ -141039,10 +141146,10 @@ index c782196c..0b00be16 100644
  ///
 diff --git a/app/lib/ui/shell/call_overlay_host.dart b/app/lib/ui/shell/call_overlay_host.dart
 new file mode 100644
-index 00000000..9dcd8df4
+index 00000000..723a14e5
 --- /dev/null
 +++ b/app/lib/ui/shell/call_overlay_host.dart
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,124 @@
 +import 'dart:async';
 +
 +import 'package:flutter/services.dart';
@@ -141050,6 +141157,7 @@ index 00000000..9dcd8df4
 +import 'package:flutter_riverpod/flutter_riverpod.dart';
 +
 +import '../../speech/call/active_call.dart';
++import '../../speech/chat_speech_gate.dart';
 +import '../../speech/wake_reply.dart';
 +import '../../voice/wake_settings.dart';
 +import '../../phone/ai_call_channel.dart';
@@ -141132,8 +141240,16 @@ index 00000000..9dcd8df4
 +    // wait_spoken 工具：等这一段念完/被打断/整轮结束，再回话给原生。
 +    if (call.method == 'waitSpoken') {
 +      final controller = ActiveCall.instance.call;
-+      if (controller == null) return <String, Object?>{'outcome': 'no_call'};
-+      return <String, Object?>{'outcome': await controller.waitSpoken()};
++      if (controller != null) {
++        return <String, Object?>{'outcome': await controller.waitSpoken()};
++      }
++      // 没有通话：等文字对话里这一段的自动朗读念完（聊天页不在就直接放行）。
++      final chat = ChatSpeechGate.wait;
++      if (chat != null) {
++        final outcome = await chat();
++        return <String, Object?>{'outcome': outcome == 'no_read' ? 'said' : outcome};
++      }
++      return <String, Object?>{'outcome': 'no_call'};
 +    }
 +    if (call.method != 'action') return null;
 +    final active = ActiveCall.instance;
