@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Thu, 03 Dec 2026 09:15:28 +0800
+Date: Thu, 03 Dec 2026 09:20:26 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 525 files changed, 41376 insertions(+), 2840 deletions(-)
+ 525 files changed, 41316 insertions(+), 2843 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -131597,7 +131597,7 @@ index a361bf55..a7f48c05 100644
    await audio.end(id);
  }
 diff --git a/app/lib/speech/call/voice_call.dart b/app/lib/speech/call/voice_call.dart
-index d97ef1a0..fdd71158 100644
+index d97ef1a0..de92dd1b 100644
 --- a/app/lib/speech/call/voice_call.dart
 +++ b/app/lib/speech/call/voice_call.dart
 @@ -18,9 +18,15 @@
@@ -131808,7 +131808,7 @@ index d97ef1a0..fdd71158 100644
      if (_phase == CallPhase.ended) return;
      if (!sent) {
        _replyDone = true;
-@@ -432,12 +511,184 @@ class VoiceCallController extends ChangeNotifier {
+@@ -432,14 +511,167 @@ class VoiceCallController extends ChangeNotifier {
      }
    }
  
@@ -131919,15 +131919,8 @@ index d97ef1a0..fdd71158 100644
 +  bool _proactive = false;
 +  Timer? _silenceTimer;
 +  /// 上一段的朗读器已经关闭：下一段要新建一个，往里加会被吞。
-+  bool _outClosed = false;
 +  /// 待朗读的段落队列：一段一段念，念完再取下一段。
-+  final List<String> _speechQueue = <String>[];
 +  /// 正在念的那一段原文：合成失败时只重投这一段，不重投整轮。
-+  String _lastSegment = '';
-+  /// 当前这一段累积中的全文：流式增量都并到这里，段落结束才入队。
-+  String _para = '';
-+  Completer<void>? _speechDone;
-+  bool _pumping = false;
 +  /// 通话字幕跟着朗读进度长：念到哪、显示到哪。
 +  Timer? _followTick;
 +
@@ -131974,27 +131967,20 @@ index d97ef1a0..fdd71158 100644
    void _onReply(CallReply reply) {
      if (_phase == CallPhase.ended || _replyDone) return;
      final text = reply.text;
-+    // 新的一步：从头发声。否则这一步比上一步短时，text.length <= _spoken
-+    // 会整步被跳过——表现就是“挑着说话”。
-+    if (reply.fresh) {
-+      _spoken = 0;
-+      _reply = '';
-+      // 上一步已收尾的播放器不能再追加（追加会被吞）：新的一步重新开一个。
-+      if (_outClosed) {
-+        _out = null;
-+        _outClosed = false;
-+      }
-+    }
-+    // 跟官方一致：一个播放器，增量一直追加，整轮结束才收尾。
-+    // 模型边写边产生文本，它就读成连续的；不掐断、不排队。
-     if (text.length > _spoken) {
+-    if (text.length > _spoken) {
 -      if (_spoken == 0) unawaited(const DiagnosticsChannel().recordVoiceStage('reply_received'));
++    // 关键：**步骤边界不影响朗读**。整轮只用一条音频流，
++    // 每一步只把“这一步新长出来的字”追加进去；不重开、不重置、不跳过。
++    if (reply.fresh) _reply = '';
++    if (text.length > _reply.length) {
        final out = _out ??= _newVoice();
-+      _lastSegment = text;
-       out.add(text.substring(_spoken));
-       _spoken = text.length;
+-      out.add(text.substring(_spoken));
+-      _spoken = text.length;
++      out.add(text.substring(_reply.length));
        _reply = text;
-@@ -448,10 +699,10 @@ class VoiceCallController extends ChangeNotifier {
+       if (_turns.isNotEmpty) _turns.last = CallTurn(_turns.last.you, her: text);
+       notifyListeners();
+@@ -448,7 +680,6 @@ class VoiceCallController extends ChangeNotifier {
        _replyDone = true;
        final out = _out;
        if (out == null) {
@@ -132002,30 +131988,7 @@ index d97ef1a0..fdd71158 100644
          if (_phase == CallPhase.thinking) _set(CallPhase.listening);
        } else {
          out.finish();
-+        _outClosed = true;
-       }
-     }
-   }
-@@ -459,6 +710,7 @@ class VoiceCallController extends ChangeNotifier {
-   /// The person takes the turn over her: she stops where they cut in, and so
-   /// does the turn behind her.
-   void _cutIn() {
-+    _speechQueue.clear();
-     _overTimer?.cancel();
-     if (!_over) return;
-     unawaited(const DiagnosticsChannel().recordVoiceStage('interrupted'));
-@@ -482,6 +734,10 @@ class VoiceCallController extends ChangeNotifier {
-     _over = false;
-     final out = _out;
-     if (out == null) {
-+      if (_speechQueue.isNotEmpty) {
-+        _pumpQueue();
-+        return;
-+      }
-       if (_phase != CallPhase.thinking) _set(CallPhase.listening);
-       return;
-     }
-@@ -496,27 +752,46 @@ class VoiceCallController extends ChangeNotifier {
+@@ -496,15 +727,26 @@ class VoiceCallController extends ChangeNotifier {
      unawaited(thinkingCue?.call());
    }
  
@@ -132052,74 +132015,17 @@ index d97ef1a0..fdd71158 100644
            if (_phase == CallPhase.thinking || _phase == CallPhase.listening) _set(CallPhase.speaking);
          case SpeechOutLevel(:final value):
            _voiceLevel = value;
-           _said = out.heard;
-           notifyListeners();
-         case SpeechOutDone():
-+          diagWake('call#$id: seg done; q=${_speechQueue.length}');
-           _said = out.heard;
-           _clearVoice(out);
-+          _speechDone?.complete();
-+          _speechDone = null;
-           if (_phase == CallPhase.speaking || (_phase == CallPhase.thinking && turn == _turn && _replyDone)) {
+@@ -517,6 +759,9 @@ class VoiceCallController extends ChangeNotifier {
              _set(CallPhase.listening);
            }
          case SpeechOutFailed(:final error):
-+          _speechDone?.complete();
-+          _speechDone = null;
 +          // 偶发失败（合成限流、网络抖动、音频流被别的应用占住）只哑这一句，
 +          // 以前连原因都不记，机主看到字却没声音也不知道为什么。
 +          diagWake('call#$id: voice failed: $error');
            _clearVoice(out);
            _voiced = false;
            _error = error;
-@@ -526,6 +801,35 @@ class VoiceCallController extends ChangeNotifier {
-     return out;
-   }
- 
-+  /// 串行朗读：一次只存在一个朗读器，念完再取下一段。
-+  /// 结构上不存在“关闭后追加”“两段并行”“重投整轮”这些路径。
-+  Future<void> _pumpQueue() async {
-+    if (_pumping || _phase == CallPhase.ended) return;
-+    _pumping = true;
-+    try {
-+      while (_speechQueue.isNotEmpty && _phase != CallPhase.ended) {
-+        final next = _speechQueue.removeAt(0);
-+        final o = _newVoice();
-+        _out = o;
-+        _lastSegment = next;
-+        _voiceRetries = 0; // 每段独立计数：上一段重试过不影响这一段
-+        final done = Completer<void>();
-+        _speechDone = done;
-+        diagWake('call#$id: seg start len=${next.length} q=${_speechQueue.length}');
-+        o
-+          ..add(next)
-+          ..finish();
-+        if (_phase != CallPhase.speaking) _set(CallPhase.speaking);
-+        // 等这一段真的念完（或失败/被打断）再取下一段。
-+        await done.future;
-+        diagWake('call#$id: seg done; q=${_speechQueue.length}');
-+      }
-+    } finally {
-+      _pumping = false;
-+      if (_phase == CallPhase.speaking && _speechQueue.isEmpty) _set(CallPhase.listening);
-+    }
-+  }
-+
-   void _clearVoice(SpeechOut out) {
-     if (!identical(_out, out)) return;
-     _out = null;
-@@ -535,6 +839,10 @@ class VoiceCallController extends ChangeNotifier {
-   }
- 
-   void _stopVoice() {
-+    _speechQueue.clear();
-+    _speechDone?.complete();
-+    _speechDone = null;
-+    _lastSegment = '';
-     final out = _out;
-     if (out == null) return;
-     _clearVoice(out);
-@@ -587,6 +895,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -587,6 +832,7 @@ class VoiceCallController extends ChangeNotifier {
        if (ready != null) {
          _initialSpeaker = null;
          _set(CallPhase.listening);
@@ -132127,7 +132033,7 @@ index d97ef1a0..fdd71158 100644
          ready.complete();
          return;
        }
-@@ -619,6 +928,18 @@ class VoiceCallController extends ChangeNotifier {
+@@ -619,6 +865,18 @@ class VoiceCallController extends ChangeNotifier {
      _set(CallPhase.listening);
    }
  
@@ -132146,7 +132052,7 @@ index d97ef1a0..fdd71158 100644
    void hangUp() => _end(CallEnd.hungUp);
  
    /// The app went to the background: Android gives a backgrounded app no
-@@ -628,13 +949,25 @@ class VoiceCallController extends ChangeNotifier {
+@@ -628,13 +886,25 @@ class VoiceCallController extends ChangeNotifier {
    }
  
    void _end(CallEnd why) {
@@ -132172,7 +132078,7 @@ index d97ef1a0..fdd71158 100644
      unawaited(audio.stopCall());
      unawaited(_replySub?.cancel());
      unawaited(_audioSub?.cancel());
-@@ -644,11 +977,42 @@ class VoiceCallController extends ChangeNotifier {
+@@ -644,11 +914,42 @@ class VoiceCallController extends ChangeNotifier {
      ready?.complete();
    }
  
