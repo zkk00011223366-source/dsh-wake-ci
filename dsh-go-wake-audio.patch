@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Thu, 03 Dec 2026 17:33:30 +0800
+Date: Thu, 03 Dec 2026 18:00:04 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 525 files changed, 41341 insertions(+), 2844 deletions(-)
+ 526 files changed, 41464 insertions(+), 2845 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -131600,7 +131600,7 @@ index a361bf55..a7f48c05 100644
    await audio.end(id);
  }
 diff --git a/app/lib/speech/call/voice_call.dart b/app/lib/speech/call/voice_call.dart
-index d97ef1a0..9673af5e 100644
+index d97ef1a0..68626ff5 100644
 --- a/app/lib/speech/call/voice_call.dart
 +++ b/app/lib/speech/call/voice_call.dart
 @@ -18,9 +18,15 @@
@@ -131646,7 +131646,7 @@ index d97ef1a0..9673af5e 100644
  
    /// The reply to the last [send], as it grows.
    Stream<CallReply> get replies;
-@@ -89,16 +100,46 @@ class CallTurn {
+@@ -89,18 +100,49 @@ class CallTurn {
    final bool cut;
  }
  
@@ -131692,8 +131692,21 @@ index d97ef1a0..9673af5e 100644
 +    this.captureFrame,
      this.confirmAfter = const Duration(milliseconds: 1600),
      this.cueAfter = const Duration(milliseconds: 1200),
++    this.flushAfter = const Duration(milliseconds: 700),
    });
-@@ -116,9 +157,15 @@ class VoiceCallController extends ChangeNotifier {
+ 
+   /// Talking on over her this long is taking the turn, whatever the words.
+@@ -109,6 +151,9 @@ class VoiceCallController extends ChangeNotifier {
+   /// No reply yet this long after the person finished: the thinking cue, once a turn.
+   final Duration cueAfter;
+ 
++  /// 文字停手这么久还没成句，就把残句送出去念（别等整轮结束）。
++  final Duration flushAfter;
++
+   /// The line telling the model where the person cut its reply off ([heard]:
+   /// the end of what they heard, '' when they cut in before a word).
+   final String Function(String heard)? cutNote;
+@@ -116,9 +161,15 @@ class VoiceCallController extends ChangeNotifier {
    /// Plays the soft "still thinking" sound.
    final Future<void> Function()? thinkingCue;
  
@@ -131709,7 +131722,20 @@ index d97ef1a0..9673af5e 100644
    /// The recognizer for this call; null when none can be had (the call ends).
    final Future<VoiceCloud?> Function() recognizer;
  
-@@ -188,6 +235,8 @@ class VoiceCallController extends ChangeNotifier {
+@@ -181,6 +232,12 @@ class VoiceCallController extends ChangeNotifier {
+   StreamSubscription<CallReply>? _replySub;
+   SpeechOut? _out;
+   StreamSubscription<SpeechOutEvent>? _outSub;
++
++  /// 当前播放器已经 [SpeechOut.finish] 过：后续文字要开新的，不能往里面塞。
++  bool _outFinished = false;
++
++  /// 残句兜底：文字停了一下就把它念出来，不能等整轮结束。
++  Timer? _flushTimer;
+   int _spoken = 0;
+   bool _replyDone = true;
+   int _turn = 0;
+@@ -188,6 +245,8 @@ class VoiceCallController extends ChangeNotifier {
  
    /// The recognition under way when she was skipped before speaking.
    int _hushed = 0;
@@ -131718,7 +131744,7 @@ index d97ef1a0..9673af5e 100644
    bool _disposed = false;
  
    final _turns = <CallTurn>[];
-@@ -290,6 +339,8 @@ class VoiceCallController extends ChangeNotifier {
+@@ -290,6 +349,8 @@ class VoiceCallController extends ChangeNotifier {
      switch (started) {
        case CallStart.ok:
          unawaited(const DiagnosticsChannel().recordVoiceStage('capture_started'));
@@ -131727,7 +131753,7 @@ index d97ef1a0..9673af5e 100644
          if (audio.requiresSpeakerAck) {
            // A newer control can supersede this request while the call starts.
            // start() still waits for the current acknowledgement or call end.
-@@ -301,6 +352,11 @@ class VoiceCallController extends ChangeNotifier {
+@@ -301,6 +362,11 @@ class VoiceCallController extends ChangeNotifier {
            _speaker = await audio.speaker(_speaker);
          }
          _set(CallPhase.listening);
@@ -131739,7 +131765,7 @@ index d97ef1a0..9673af5e 100644
        case CallStart.permission:
          _end(CallEnd.permission);
        case CallStart.microphone || CallStart.unavailable:
-@@ -338,6 +394,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -338,6 +404,7 @@ class VoiceCallController extends ChangeNotifier {
          }
          _set(CallPhase.hearing);
        case Utterance(:final wav, :final duration):
@@ -131747,7 +131773,7 @@ index d97ef1a0..9673af5e 100644
          unawaited(const DiagnosticsChannel().recordVoiceStage('utterance_ready'));
          // Finished before [confirmAfter]: the words decide.
          _overTimer?.cancel();
-@@ -377,14 +434,21 @@ class VoiceCallController extends ChangeNotifier {
+@@ -377,14 +444,21 @@ class VoiceCallController extends ChangeNotifier {
      } catch (error) {
        unawaited(const DiagnosticsChannel().recordVoiceStage('failed', backend: 'cloud'));
        if (_phase == CallPhase.ended || mine != _recognizing) return;
@@ -131775,7 +131801,7 @@ index d97ef1a0..9673af5e 100644
      }
      if (_phase == CallPhase.ended || mine != _recognizing) return;
      final taken = over ? overWords(text) : OverWords.speech;
-@@ -400,11 +464,21 @@ class VoiceCallController extends ChangeNotifier {
+@@ -400,11 +474,21 @@ class VoiceCallController extends ChangeNotifier {
        return;
      }
      _heard = text.trim();
@@ -131797,7 +131823,7 @@ index d97ef1a0..9673af5e 100644
      _turn++;
      // Skipped while this was being made out: it still goes, its reply is not read.
      final hushed = mine == _hushed;
-@@ -423,7 +497,12 @@ class VoiceCallController extends ChangeNotifier {
+@@ -423,7 +507,12 @@ class VoiceCallController extends ChangeNotifier {
        _cueTimer = Timer(cueAfter, _cue);
        _set(CallPhase.thinking);
      }
@@ -131811,7 +131837,7 @@ index d97ef1a0..9673af5e 100644
      if (_phase == CallPhase.ended) return;
      if (!sent) {
        _replyDone = true;
-@@ -432,15 +511,188 @@ class VoiceCallController extends ChangeNotifier {
+@@ -432,15 +521,194 @@ class VoiceCallController extends ChangeNotifier {
      }
    }
  
@@ -131976,28 +132002,34 @@ index d97ef1a0..9673af5e 100644
 -      out.add(text.substring(_spoken));
 -      _spoken = text.length;
 +    var text = reply.text;
-+    // 新的一步/新回复：丢掉没开口的旧队列，下面按前缀判断从头念。
 +    if (reply.fresh) {
-+      // 新的一步：**正在念的也掐掉**，不念完旧的那句。
-+      // 以前只丢排队内容（"正在说的这一句说完"），进度已经到下一步、嘴里还在念上一步。
-+      _stopVoice();
-+      _said = '';
-+      _voiced = false;
++      // 新的一步：**不掐上一句**。上一段还念着就把这一段的文字接在它后面排队，
++      // 让它按顺序念完。以前这里 _stopVoice()：段段来得快时互相掐，只活最后一段，
++      // 头一句还没念完就哑了，一直哑到整轮结束（用户 17:4x 实测）。
 +      _reply = '';
 +    }
-+    // 官方 1.5.0 的修法：按前缀判断"是续写还是换了一段"。
-+    // 以前只按字数差追加，新回复会被当成旧长段的尾巴，只能等它念完才出声。
++    // 按前缀判断"是续写还是换了一段"（官方 1.5.0 的修法）。
 +    if (text != _reply) {
 +      final extendsReply = text.startsWith(_reply);
 +      if (!extendsReply) {
++        // 同一段里内容被改写（不是续写）：以新的为准，旧的作废。
 +        _stopVoice();
 +        _said = '';
 +        _voiced = false;
++        _reply = '';
 +      }
 +      if (text.isNotEmpty) {
-+        if (_reply.isEmpty) unawaited(const DiagnosticsChannel().recordVoiceStage('reply_received'));
-+        final out = _out ??= _newVoice();
-+        out.add(extendsReply ? text.substring(_reply.length) : text);
++        if (_out == null || _outFinished) {
++          unawaited(const DiagnosticsChannel().recordVoiceStage('reply_received'));
++        }
++        _appendToVoice(extendsReply ? text.substring(_reply.length) : text);
++        // 每一步常常只有几个字、没有句号：分句器会把它扣在缓冲里，只等整轮 finish
++        // 才吐。停手 [flushAfter] 还不再加字就立刻开口（用户 17:55 实测：整轮结束后才念）。
++        _flushTimer?.cancel();
++        _flushTimer = Timer(flushAfter, () {
++          _flushTimer = null;
++          _out?.flush();
++        });
 +      } else if (_phase == CallPhase.speaking) {
 +        _set(CallPhase.thinking);
 +      }
@@ -132006,7 +132038,34 @@ index d97ef1a0..9673af5e 100644
        if (_turns.isNotEmpty) _turns.last = CallTurn(_turns.last.you, her: text);
        notifyListeners();
      }
-@@ -496,15 +748,26 @@ class VoiceCallController extends ChangeNotifier {
+@@ -452,10 +720,26 @@ class VoiceCallController extends ChangeNotifier {
+         if (_phase == CallPhase.thinking) _set(CallPhase.listening);
+       } else {
+         out.finish();
++        _outFinished = true;
+       }
+     }
+   }
+ 
++  /// 往当前播放器里接一段字。播放器已经收尾（上一轮 finish 过、还没走完）或者换了
++  /// 新的（[SpeechOut.ended]）就新建一个——以前这种"已收尾的播放器"会把新字吞掉，
++  /// 表现为摄像头提示引出的回话只有文字没有声音（用户 17:5x 实测）。
++  void _appendToVoice(String text) {
++    if (text.isEmpty) return;
++    var out = _out;
++    if (out == null || _outFinished || out.ended) {
++      out = _out = _newVoice();
++      _outFinished = false;
++      _said = '';
++      _voiced = false;
++    }
++    out.add(text);
++  }
++
+   /// The person takes the turn over her: she stops where they cut in, and so
+   /// does the turn behind her.
+   void _cutIn() {
+@@ -496,15 +780,26 @@ class VoiceCallController extends ChangeNotifier {
      unawaited(thinkingCue?.call());
    }
  
@@ -132033,7 +132092,7 @@ index d97ef1a0..9673af5e 100644
            if (_phase == CallPhase.thinking || _phase == CallPhase.listening) _set(CallPhase.speaking);
          case SpeechOutLevel(:final value):
            _voiceLevel = value;
-@@ -517,6 +780,9 @@ class VoiceCallController extends ChangeNotifier {
+@@ -517,6 +812,9 @@ class VoiceCallController extends ChangeNotifier {
              _set(CallPhase.listening);
            }
          case SpeechOutFailed(:final error):
@@ -132043,7 +132102,19 @@ index d97ef1a0..9673af5e 100644
            _clearVoice(out);
            _voiced = false;
            _error = error;
-@@ -587,6 +853,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -535,8 +833,11 @@ class VoiceCallController extends ChangeNotifier {
+   }
+ 
+   void _stopVoice() {
++    _flushTimer?.cancel();
++    _flushTimer = null;
+     final out = _out;
+     if (out == null) return;
++    _outFinished = false;
+     _clearVoice(out);
+     out.stop();
+   }
+@@ -587,6 +888,7 @@ class VoiceCallController extends ChangeNotifier {
        if (ready != null) {
          _initialSpeaker = null;
          _set(CallPhase.listening);
@@ -132051,7 +132122,7 @@ index d97ef1a0..9673af5e 100644
          ready.complete();
          return;
        }
-@@ -619,6 +886,18 @@ class VoiceCallController extends ChangeNotifier {
+@@ -619,6 +921,18 @@ class VoiceCallController extends ChangeNotifier {
      _set(CallPhase.listening);
    }
  
@@ -132070,7 +132141,7 @@ index d97ef1a0..9673af5e 100644
    void hangUp() => _end(CallEnd.hungUp);
  
    /// The app went to the background: Android gives a backgrounded app no
-@@ -628,13 +907,25 @@ class VoiceCallController extends ChangeNotifier {
+@@ -628,13 +942,25 @@ class VoiceCallController extends ChangeNotifier {
    }
  
    void _end(CallEnd why) {
@@ -132096,7 +132167,7 @@ index d97ef1a0..9673af5e 100644
      unawaited(audio.stopCall());
      unawaited(_replySub?.cancel());
      unawaited(_audioSub?.cancel());
-@@ -644,11 +935,42 @@ class VoiceCallController extends ChangeNotifier {
+@@ -644,11 +970,42 @@ class VoiceCallController extends ChangeNotifier {
      ready?.complete();
    }
  
@@ -132140,10 +132211,24 @@ index d97ef1a0..9673af5e 100644
    }
  
 diff --git a/app/lib/speech/ohos_speech_out.dart b/app/lib/speech/ohos_speech_out.dart
-index b1949271..e1be447e 100644
+index b1949271..d1ef01f2 100644
 --- a/app/lib/speech/ohos_speech_out.dart
 +++ b/app/lib/speech/ohos_speech_out.dart
-@@ -199,6 +199,16 @@ class _OhosDeepSeekOut implements SpeechOut {
+@@ -85,6 +85,13 @@ class _OhosDeepSeekOut implements SpeechOut {
+     _schedule();
+   }
+ 
++  @override
++  void flush() {
++    if (_finished || _ended) return;
++    _pieces.addAll(_chunker.take(final_: true));
++    _schedule();
++  }
++
+   @override
+   void finish() {
+     if (_finished || _ended) return;
+@@ -199,6 +206,16 @@ class _OhosDeepSeekOut implements SpeechOut {
    @override
    void stop() => _finish(const SpeechOutDone(), stopNative: true);
  
@@ -132161,10 +132246,18 @@ index b1949271..e1be447e 100644
      if (_ended) return;
      _ended = true;
 diff --git a/app/lib/speech/ohos_speech_preview.dart b/app/lib/speech/ohos_speech_preview.dart
-index 2b839a95..9128e831 100644
+index 2b839a95..0737b5d1 100644
 --- a/app/lib/speech/ohos_speech_preview.dart
 +++ b/app/lib/speech/ohos_speech_preview.dart
-@@ -225,6 +225,8 @@ class _OhosUnavailableOut implements SpeechOut {
+@@ -220,11 +220,16 @@ class _OhosUnavailableOut implements SpeechOut {
+   Stream<SpeechOutEvent> get events => _events.stream;
+   @override
+   void add(String text) => finish();
++
++  @override
++  void flush() {}
+   @override
+   void finish() => _close(const SpeechOutFailed(DeepSeekSpeechError(DeepSeekSpeechFailure.protocol, 'unsupported voice format')));
    @override
    void stop() => _close(const SpeechOutDone());
    @override
@@ -132174,10 +132267,10 @@ index 2b839a95..9128e831 100644
    void _close(SpeechOutEvent event) {
      if (_ended) return;
 diff --git a/app/lib/speech/speech_out.dart b/app/lib/speech/speech_out.dart
-index b8918b40..5757683a 100644
+index b8918b40..df34b6cf 100644
 --- a/app/lib/speech/speech_out.dart
 +++ b/app/lib/speech/speech_out.dart
-@@ -58,6 +58,10 @@ abstract class SpeechOut {
+@@ -58,6 +58,14 @@ abstract class SpeechOut {
    /// Silence now; [SpeechOutDone] follows.
    void stop();
  
@@ -132185,10 +132278,14 @@ index b8918b40..5757683a 100644
 +  /// 通话里新的一步出现时用它：既不把上一句掐成半句，也不把旧内容拖在后面念。
 +  void dropPending();
 +
++  /// 把分句缓冲里还没成句的残句立刻送出去念（不等句末标点，也不结束这一轮）。
++  /// 通话里每一步常常只有几个字、没有句号：只靠 [finish] 才吐的话，会一路哑到整轮结束。
++  void flush();
++
    Stream<SpeechOutEvent> get events;
  
    /// Ended: done, stopped or failed.
-@@ -144,6 +148,12 @@ class SpeechChunker {
+@@ -144,6 +152,12 @@ class SpeechChunker {
  
    void add(String text) => _buffer.write(text);
  
@@ -132201,7 +132298,20 @@ index b8918b40..5757683a 100644
    /// The pieces ready now; with [final_], everything left.
    List<String> take({bool final_ = false}) {
      final out = <String>[];
-@@ -381,6 +391,13 @@ class DeepSeekOut implements SpeechOut {
+@@ -305,6 +319,12 @@ class DeepSeekOut implements SpeechOut {
+     if (_pieces.isEmpty && !_writing) _end();
+   }
+ 
++  @override
++  void flush() {
++    if (_finished || _stopped) return;
++    _queue(_chunker.take(final_: true));
++  }
++
+   void _queue(List<String> texts) {
+     for (final text in texts) {
+       _pieces.add(_Piece(text));
+@@ -381,6 +401,13 @@ class DeepSeekOut implements SpeechOut {
                }
              }
              var waiting = await _audio.write(id, chunk);
@@ -132215,7 +132325,7 @@ index b8918b40..5757683a 100644
              while (waiting > _waitingBytes && !_stopped) {
                await Future<void>.delayed(const Duration(milliseconds: 150));
                waiting = await _audio.waiting(id);
-@@ -431,6 +448,20 @@ class DeepSeekOut implements SpeechOut {
+@@ -431,6 +458,20 @@ class DeepSeekOut implements SpeechOut {
      _close(const SpeechOutDone());
    }
  
@@ -132236,7 +132346,20 @@ index b8918b40..5757683a 100644
    @override
    String get heard {
      final out = <String>[];
-@@ -639,6 +670,14 @@ class SpeakerOut implements SpeechOut {
+@@ -547,6 +588,12 @@ class SpeakerOut implements SpeechOut {
+     _say(_chunker.take());
+   }
+ 
++  @override
++  void flush() {
++    if (_finished || _ended) return;
++    _say(_chunker.take(final_: true));
++  }
++
+   @override
+   void finish() {
+     if (_finished || _ended) return;
+@@ -639,6 +686,14 @@ class SpeakerOut implements SpeechOut {
      _close(const SpeechOutDone());
    }
  
@@ -143424,11 +143547,31 @@ index 00000000..bb2746df
 +  });
 +}
 diff --git a/app/test/speech/speech_fakes.dart b/app/test/speech/speech_fakes.dart
-index 973caa65..eb99e930 100644
+index 973caa65..b3162fa6 100644
 --- a/app/test/speech/speech_fakes.dart
 +++ b/app/test/speech/speech_fakes.dart
-@@ -153,11 +153,15 @@ class FakeConversation implements CallConversation {
-   void reply(String text, {bool done = false}) => _replies.add(CallReply(text, done: done));
+@@ -131,6 +131,14 @@ class FakeOut implements SpeechOut {
+   @override
+   void finish() => finished = true;
+ 
++  @override
++  void dropPending() {}
++
++  final flushes = <int>[];
++
++  @override
++  void flush() => flushes.add(added.length);
++
+   @override
+   void stop() {
+     stopped = true;
+@@ -150,14 +158,19 @@ class FakeConversation implements CallConversation {
+   bool accept = true;
+   final _replies = StreamController<CallReply>.broadcast(sync: true);
+ 
+-  void reply(String text, {bool done = false}) => _replies.add(CallReply(text, done: done));
++  void reply(String text, {bool done = false, bool fresh = false}) =>
++      _replies.add(CallReply(text, done: done, fresh: fresh));
  
    @override
 -  Future<bool> send(String text) async {
@@ -143444,6 +143587,74 @@ index 973caa65..eb99e930 100644
    @override
    Stream<CallReply> get replies => _replies.stream;
  
+diff --git a/app/test/speech/voice_call_test.dart b/app/test/speech/voice_call_test.dart
+index b56e125d..d7e3bfd2 100644
+--- a/app/test/speech/voice_call_test.dart
++++ b/app/test/speech/voice_call_test.dart
+@@ -60,6 +60,13 @@ class _Rig {
+   }
+ }
+ 
++/// hangUp 会顺手关摄像头，走的是 dsh/phone 通道；单测里给它一个空桩。
++void _stubPhoneChannel() {
++  final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
++  messenger.setMockMethodCallHandler(const MethodChannel('dsh/phone'), (call) async => null);
++  addTearDown(() => messenger.setMockMethodCallHandler(const MethodChannel('dsh/phone'), null));
++}
++
+ void main() {
+   TestWidgetsFlutterBinding.ensureInitialized();
+ 
+@@ -495,4 +502,49 @@ void main() {
+     expect(rig.outs, hasLength(1));
+     rig.call.hangUp();
+   });
++  test('连发的多段：不掐上一段，全部按顺序念完', () async {
++    _stubPhoneChannel();
++    final rig = _Rig();
++    await rig.call.start();
++    await rig.say();
++    rig.conversation.reply('第一段。', fresh: true);
++    final out = rig.outs.single;
++    // 第一段还在念，第二段就到了（用户说的"速度比较快"）
++    rig.conversation.reply('第二段。', fresh: true);
++    expect(rig.outs, hasLength(1)); // 没有新建播放器，不会抢音频焦点
++    expect(out.stopped, false); // 没有把上一段掐掉
++    expect(out.added, ['第一段。', '第二段。']); // 排队接着念
++    rig.conversation.reply('第二段。', done: true);
++    await pumpEventQueue();
++    expect(out.finished, true);
++    rig.call.hangUp();
++  });
++
++  test('上一轮播放器已收尾时，新的提示回话要开新播放器（只有文字没声音）', () async {
++    _stubPhoneChannel();
++    final rig = _Rig();
++    await rig.call.start();
++    await rig.say();
++    rig.conversation.reply('看好了。', done: true);
++    final first = rig.outs.single;
++    expect(first.finished, true);
++    // 收尾还没走完（真实的收尾有延迟），这时摄像头提示引出一段新回话
++    rig.call.expectReply();
++    rig.conversation.reply('画面里有人。', fresh: true);
++    expect(rig.outs, hasLength(2));
++    expect(rig.outs.last.added, ['画面里有人。']);
++    rig.call.hangUp();
++  });
++  test('短句没有句号：停手后就念，不等整轮结束', () async {
++    _stubPhoneChannel();
++    final rig = _Rig();
++    await rig.call.start();
++    await rig.say();
++    rig.conversation.reply('好的', fresh: true);
++    final out = rig.outs.single;
++    expect(out.flushes, isEmpty);
++    await Future<void>.delayed(const Duration(milliseconds: 900));
++    expect(out.flushes, isNotEmpty);
++    rig.call.hangUp();
++  });
+ }
 diff --git a/app/tool/guide_sync.py b/app/tool/guide_sync.py
 index 5e86021c..2ce10517 100644
 --- a/app/tool/guide_sync.py
