@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Fri, 04 Dec 2026 05:40:39 +0800
+Date: Fri, 04 Dec 2026 05:54:14 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 533 files changed, 42816 insertions(+), 2777 deletions(-)
+ 533 files changed, 42838 insertions(+), 2777 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -22306,7 +22306,7 @@ index 1f74de24..d4babd75 100644
          private const val EXTRA_STOP_GENERATION = "stopGeneration"
  
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/GuestSetup.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/GuestSetup.kt
-index 3e902fed..423d538d 100644
+index 3e902fed..d7bfaab2 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/GuestSetup.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/GuestSetup.kt
 @@ -9,6 +9,7 @@ import android.content.Context
@@ -22362,7 +22362,7 @@ index 3e902fed..423d538d 100644
          |""".trimMargin()
  
      /**
-@@ -108,6 +111,59 @@ object GuestSetup {
+@@ -108,6 +111,72 @@ object GuestSetup {
          |- Do not use views to collect passwords, secret keys, or verification codes.
          |""".trimMargin()
  
@@ -22373,20 +22373,33 @@ index 3e902fed..423d538d 100644
 +
 +    private val STREAMING_SECTION = """
 +        |$STREAMING_MARK_BEGIN
-+        |## 流式回复（设置里打开「流式回复」时生效）
++        |## 流式回复（设置里打开「流式回复」时生效，强制）
 +        |
-+        |- 回答分段给：每段一两句到一小段，说完就停，让朗读先念完，再接着说下一段，不要一口气把后面几段全写出来。
-+        |- 每写完一段，调用 `mcp__phone__wait_spoken` 等这一段念完（或被打断、或本轮已经结束）再往下写；任务该查技能、该动手照常做，只是汇报按段给。
-+        |- 拿到信号后只写新内容；没有新内容就不要写收尾、告别或状态说明（比如「我先不吭声了」「你忙你的」）。
++        |- 多步任务必须边干边说：每跑完一个工具步骤、或换下一件事之前，先冒一句短话报进度（「在查了」「这个好了，接着看下个」），严禁全程闷头干完再一次性汇报。
++        |- 一次只出一段：每段一两句到一小段，说完就停，接着调用 `mcp__phone__wait_spoken` 等这一段念完（或被打断、或本轮已经结束）再写下一段；拿不到信号不许抢着往下写。
++        |- 十几秒内不出声就冒个泡；长任务中途主动说在干嘛，别连续多步工具调用一声不吭。
++        |- 机主中途插话，在下一个步骤边界立刻吭一声（哪怕只是一句「收到，等我这步跑完就弄你说的」），不许憋到整段做完。
++        |- 短句、口语、一次别糊一大段；最终结论也简短收住。
 +        |$STREAMING_MARK_END
 +        |""".trimMargin()
 +
-+    // l10n:keep agent prompt
++    private val STREAMING_SECTION_EN = """
++        |$STREAMING_MARK_BEGIN
++        |## Streaming replies ("Streaming replies" on in Settings, mandatory)
++        |
++        |- Talk while working: after each tool step, or before moving to the next item, say one short line of progress ("checking now", "that's done, next one"). Never do everything silently and report once at the end.
++        |- One segment at a time: one or two sentences to a short paragraph, then stop and call `mcp__phone__wait_spoken`, and wait until that segment is spoken (or interrupted, or the turn ended) before writing the next one. Do not write ahead of the signal.
++        |- If nothing has been said for ~15 seconds, say something; during long tasks keep saying what you are doing.
++        |- When the user speaks mid-task, acknowledge at the next step boundary ("got it, I'll do that when this step finishes").
++        |- Keep it short, spoken, one small block at a time; keep the final answer short too.
++        |$STREAMING_MARK_END
++        |""".trimMargin()
++
 +    private val PLAIN_SECTION = """
 +        |$STREAMING_MARK_BEGIN
 +        |## 回复方式（设置里关闭「流式回复」时生效）
 +        |
-+        |- 一次把话说完：把整件事做完、一次性汇报，不要一步一段地分次说，也不要中途汇报进度。
++        |- 一次把话说完：把整件事做完、一次性汇报，不要一步一段地分次说，也不要中途报进度或冒泡（「在查了」这类都不要）。
 +        |- 需要用户确认或选择时照常问，其余不要为「汇报节点」单独打断。
 +        |$STREAMING_MARK_END
 +        |""".trimMargin()
@@ -22422,7 +22435,7 @@ index 3e902fed..423d538d 100644
      // l10n:keep agent prompt
      private val DIAGNOSTICS_SECTION = """
          |
-@@ -118,7 +174,7 @@ object GuestSetup {
+@@ -118,7 +187,7 @@ object GuestSetup {
          |- 新版本提供 `mcp__phone__diagnostics` 时，报障后先自行刷新并按 summary/evidence/appErrors/voice/engine/failure 段读取，无需先读屏、开启手机操控或授予高权限。核对采集时间、refreshed 和错误码；不支持时读已有快照。工具不采系统输入法证据，不替用户外发报告。
          |- 需要更多细节时，再让用户在 设置 → 诊断 里导出诊断包（zip）；它仍受日志数量和大小限制。数据不足就直说，不要凭猜测下结论。
          |- 报告会尝试脱敏，但不能保证没有遗漏。外发前人工检查凭据、路径和设备信息，不把完整报告或秘密原样贴到聊天或 issue 里。
@@ -22431,7 +22444,7 @@ index 3e902fed..423d538d 100644
          |""".trimMargin()
  
      private val DIAGNOSTICS_SECTION_EN = """
-@@ -130,7 +186,7 @@ object GuestSetup {
+@@ -130,7 +199,7 @@ object GuestSetup {
          |- When a newer version provides `mcp__phone__diagnostics`, refresh the diagnostics yourself after a problem is reported, then read the summary/evidence/appErrors/voice/engine/failure sections, without first reading the screen, enabling phone control, or obtaining elevated permissions. Check the collection time, refreshed, and error codes; if the tool is not supported, read the existing snapshots. The tool does not collect system input-method evidence or send reports externally on the user's behalf.
          |- If more detail is needed, ask the user to export a diagnostic bundle (zip) from Settings → Diagnostics; it is still subject to limits on log count and size. Say explicitly when the data is insufficient; do not draw conclusions from guesses.
          |- Reports attempt to redact sensitive data, but omissions are still possible. Before sharing externally, have a person check credentials, paths, and device information; do not paste complete reports or secrets verbatim into chat or issues.
@@ -22440,7 +22453,7 @@ index 3e902fed..423d538d 100644
          |""".trimMargin()
  
      // l10n:keep guest path
-@@ -160,6 +216,101 @@ object GuestSetup {
+@@ -160,6 +229,101 @@ object GuestSetup {
          return file
      }
  
@@ -22542,7 +22555,7 @@ index 3e902fed..423d538d 100644
      /** Global DSH instructions ($DSH_HOME/AGENTS.md); left alone once the user removes the marker. */
      fun writeAgentsMd(
          rootfs: File,
-@@ -168,7 +319,9 @@ object GuestSetup {
+@@ -168,7 +332,9 @@ object GuestSetup {
          visualReplies: Boolean = true,
          directEngine: Boolean = false,
          nativeLocale: String = "zh-CN",
@@ -22552,7 +22565,7 @@ index 3e902fed..423d538d 100644
          try {
              val file = File(rootfs, "root/.dsh/AGENTS.md")
              val source = file.takeIf { it.isFile } ?: GuestFiles.resolve(
-@@ -209,14 +362,22 @@ object GuestSetup {
+@@ -209,14 +375,22 @@ object GuestSetup {
                  if (english) DSH_UI_SECTION_EN else DSH_UI_SECTION
              } else "") + (if (phoneControl) {
                  if (english) PhoneGuest.AGENTS_SECTION_EN else PhoneGuest.AGENTS_SECTION
@@ -22933,10 +22946,10 @@ index e1d313bf..2684a7f4 100644
      private var phase = Phase.STAGING
      private var outcome: PhoneSkillInstallResult? = null
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
-index 57e1916e..072ae03d 100644
+index 57e1916e..79542ddc 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
-@@ -358,6 +358,73 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+@@ -358,6 +358,80 @@ class RuntimeController private constructor(private val app: Context) : DshProce
          internal val root: File,
      )
  
@@ -22965,11 +22978,18 @@ index 57e1916e..072ae03d 100644
 +        app.getSharedPreferences("FlutterSharedPreferences", android.content.Context.MODE_PRIVATE)
 +            .edit().putBoolean("flutter.streaming_replies", on).apply()
 +        agentsParams = agentsParams?.copy(streaming = on)
-+        val root = settingsRoot() ?: return@runCatching true
++        val root = settingsRoot()
++        if (root == null) {
++            io.github.ccch1mneyyy.dsh_app.wake.WakeTrace.log("streaming: no rootfs, rule not written on=$on")
++            return@runCatching false
++        }
 +        worker.execute {
 +            runCatching {
 +                val file = java.io.File(root, "root/.dsh/AGENTS.md")
-+                if (!file.isFile) return@runCatching
++                if (!file.isFile) {
++                    io.github.ccch1mneyyy.dsh_app.wake.WakeTrace.log("streaming: no AGENTS.md at ${file.path}")
++                    return@runCatching
++                }
 +                val begin = GuestSetup.STREAMING_MARK_BEGIN
 +                val endMark = GuestSetup.STREAMING_MARK_END
 +                var text = file.readText()
@@ -23010,7 +23030,7 @@ index 57e1916e..072ae03d 100644
      @Synchronized internal fun capturePhoneSkillOrigin(): PhoneSkillOrigin? =
          if (phase == Phase.RUNNING && !runSafe && !resetting && stopGen < runGen &&
              phoneSkillStoppedGeneration < runGen) PhoneSkillOrigin(this, runGen, installer.rootfs) else null
-@@ -387,6 +454,221 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+@@ -387,6 +461,221 @@ class RuntimeController private constructor(private val app: Context) : DshProce
          }
      }
  
@@ -23232,7 +23252,7 @@ index 57e1916e..072ae03d 100644
      /** User-selected phone draft only. Lock order: Controller -> write; no IO under either. */
      internal fun savePhoneSkill(write: PhoneSkillWrite, onDone: (PhoneSkillInstallResult) -> Unit) {
          val origin = capturePhoneSkillOrigin()?.let(write::bindSaveOrigin)
-@@ -416,6 +698,19 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+@@ -416,6 +705,19 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                      PhoneSkillBundleInstaller.Result.Refused.CONFLICT -> PhoneSkillInstallResult.Refused.CONFLICT
                      PhoneSkillBundleInstaller.Result.Refused.IO, PhoneSkillBundleInstaller.Result.Refused.INVALID -> PhoneSkillInstallResult.Refused.IO
                  }
@@ -23252,7 +23272,7 @@ index 57e1916e..072ae03d 100644
              } finally {
                  // Physical completion precedes any UI callback. A permit already consumed is
                  // not proof of zero publication when the operation fails without a result.
-@@ -581,10 +876,14 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+@@ -581,10 +883,14 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                  p.start(env, if (storage) PhoneStorage.binds() else emptyList(), safe, phone, direct.requested, direct.failed, searchOverlay, authOverlay, speechOverlay,
                      tawcEngine = tawc.saved == true, tawcFailed = tawc.failed) { actualDirect ->
                      // SafeMode.prepare writes its own briefing; leave the original home untouched.
@@ -133011,19 +133031,20 @@ index b8918b40..df34b6cf 100644
      if (_ended) return;
      if (last is SpeechOutFailed) unawaited(const DiagnosticsChannel().recordVoiceStage('failed'));
 diff --git a/app/lib/speech/speech_settings.dart b/app/lib/speech/speech_settings.dart
-index 7dfbb157..d2fb485b 100644
+index 7dfbb157..e4450485 100644
 --- a/app/lib/speech/speech_settings.dart
 +++ b/app/lib/speech/speech_settings.dart
-@@ -8,6 +8,8 @@ import 'dart:convert';
+@@ -8,6 +8,9 @@ import 'dart:convert';
  import 'package:flutter_riverpod/flutter_riverpod.dart';
  import 'package:shared_preferences/shared_preferences.dart';
  
 +import '../phone/phone_channel.dart';
++import '../voice/wake_word.dart' show diagWake;
 +
  import '../companion/companion_voice_source.dart';
  import '../secrets/secure_storage.dart';
  import '../state/android_features.dart';
-@@ -31,6 +33,88 @@ class SpeechVoiceSettingsController extends VoiceOutputSettingsController {
+@@ -31,6 +34,89 @@ class SpeechVoiceSettingsController extends VoiceOutputSettingsController {
    CompanionVoiceSettings get defaults => const CompanionVoiceSettings(source: CompanionVoiceSource.deepseek);
  }
  
@@ -133105,14 +133126,15 @@ index 7dfbb157..d2fb485b 100644
 +    final prefs = await SharedPreferences.getInstance();
 +    await prefs.setBool(speechStreamingKey, on);
 +    // 让原生重写 AGENTS.md：开关打开时规则由 App 自己写，用户不用手工维护。
-+    await PhoneChannel().streamingRepliesSet(on);
++    final ok = await PhoneChannel().streamingRepliesSet(on);
++    diagWake('streaming: ui set on=$on ok=$ok');
 +  }
 +}
 +
  final speechVoiceSettingsProvider = NotifierProvider<SpeechVoiceSettingsController, CompanionVoiceSettings?>(
    SpeechVoiceSettingsController.new,
  );
-@@ -143,6 +227,7 @@ class CallSettings {
+@@ -143,6 +229,7 @@ class CallSettings {
      this.cue = true,
      this.visual = CallVisual.glass,
      this.pause = CallPause.normal,
@@ -133120,7 +133142,7 @@ index 7dfbb157..d2fb485b 100644
    });
  
    /// Speaking over her stops her (else what is said while she talks is ignored).
-@@ -167,6 +252,10 @@ class CallSettings {
+@@ -167,6 +254,10 @@ class CallSettings {
    /// How long a pause ends what the person says.
    final CallPause pause;
  
@@ -133131,7 +133153,7 @@ index 7dfbb157..d2fb485b 100644
    CallSettings copyWith({
      bool? bargeIn,
      bool? spoken,
-@@ -176,6 +265,7 @@ class CallSettings {
+@@ -176,6 +267,7 @@ class CallSettings {
      bool? cue,
      CallVisual? visual,
      CallPause? pause,
@@ -133139,7 +133161,7 @@ index 7dfbb157..d2fb485b 100644
    }) => CallSettings(
      bargeIn: bargeIn ?? this.bargeIn,
      spoken: spoken ?? this.spoken,
-@@ -185,6 +275,7 @@ class CallSettings {
+@@ -185,6 +277,7 @@ class CallSettings {
      cue: cue ?? this.cue,
      visual: visual ?? this.visual,
      pause: pause ?? this.pause,
@@ -133147,7 +133169,7 @@ index 7dfbb157..d2fb485b 100644
    );
  }
  
-@@ -213,6 +304,7 @@ class CallSettingsController extends Notifier<CallSettings> {
+@@ -213,6 +306,7 @@ class CallSettingsController extends Notifier<CallSettings> {
          cue: json['cue'] != false,
          visual: CallVisual.values.asNameMap()[json['visual']] ?? CallVisual.glass,
          pause: CallPause.values.asNameMap()[json['pause']] ?? CallPause.normal,
@@ -133155,7 +133177,7 @@ index 7dfbb157..d2fb485b 100644
        );
      } on Object {
        // Defaults for this run.
-@@ -253,6 +345,7 @@ class CallSettingsController extends Notifier<CallSettings> {
+@@ -253,6 +347,7 @@ class CallSettingsController extends Notifier<CallSettings> {
          'cue': next.cue,
          'visual': next.visual.name,
          'pause': next.pause.name,
