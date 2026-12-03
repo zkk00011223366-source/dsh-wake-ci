@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Thu, 03 Dec 2026 08:21:12 +0800
+Date: Thu, 03 Dec 2026 08:26:04 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 525 files changed, 41376 insertions(+), 2845 deletions(-)
+ 525 files changed, 41401 insertions(+), 2847 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -131597,7 +131597,7 @@ index a361bf55..a7f48c05 100644
    await audio.end(id);
  }
 diff --git a/app/lib/speech/call/voice_call.dart b/app/lib/speech/call/voice_call.dart
-index d97ef1a0..d02f508b 100644
+index d97ef1a0..ea3f2c26 100644
 --- a/app/lib/speech/call/voice_call.dart
 +++ b/app/lib/speech/call/voice_call.dart
 @@ -18,9 +18,15 @@
@@ -131808,7 +131808,7 @@ index d97ef1a0..d02f508b 100644
      if (_phase == CallPhase.ended) return;
      if (!sent) {
        _replyDone = true;
-@@ -432,26 +511,215 @@ class VoiceCallController extends ChangeNotifier {
+@@ -432,26 +511,224 @@ class VoiceCallController extends ChangeNotifier {
      }
    }
  
@@ -131920,6 +131920,8 @@ index d97ef1a0..d02f508b 100644
 +  bool _outClosed = false;
 +  /// 待朗读的段落队列：一段一段念，念完再取下一段。
 +  final List<String> _speechQueue = <String>[];
++  /// 正在念的那一段原文：合成失败时只重投这一段，不重投整轮。
++  String _lastSegment = '';
 +  /// 通话字幕跟着朗读进度长：念到哪、显示到哪。
 +  Timer? _followTick;
 +
@@ -131994,6 +131996,7 @@ index d97ef1a0..d02f508b 100644
 +        if (out == null) {
 +          final fresh = _newVoice();
 +          _out = fresh;
++          _lastSegment = segment;
 +          fresh
 +            ..add(segment)
 +            ..finish();
@@ -132023,15 +132026,23 @@ index d97ef1a0..d02f508b 100644
 +        _turns.last = CallTurn(_turns.last.you, her: out.heard);
 +      }
        if (out == null) {
-         // Nothing to say (the turn only ran tools, or was stopped).
-         if (_phase == CallPhase.thinking) _set(CallPhase.listening);
+-        // Nothing to say (the turn only ran tools, or was stopped).
+-        if (_phase == CallPhase.thinking) _set(CallPhase.listening);
++        // 这一段念完时队列里可能还有没念的：先泵出来。
++        if (_speechQueue.isNotEmpty) {
++          _pumpQueue();
++        } else if (_phase == CallPhase.thinking) {
++          _set(CallPhase.listening);
++        }
        } else {
          out.finish();
 +        _outClosed = true;
++        // 收尾后如果还有排队段落，接着念。
++        if (_speechQueue.isNotEmpty) _pumpQueue();
        }
      }
    }
-@@ -459,6 +727,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -459,6 +736,7 @@ class VoiceCallController extends ChangeNotifier {
    /// The person takes the turn over her: she stops where they cut in, and so
    /// does the turn behind her.
    void _cutIn() {
@@ -132039,7 +132050,18 @@ index d97ef1a0..d02f508b 100644
      _overTimer?.cancel();
      if (!_over) return;
      unawaited(const DiagnosticsChannel().recordVoiceStage('interrupted'));
-@@ -496,15 +765,26 @@ class VoiceCallController extends ChangeNotifier {
+@@ -482,6 +760,10 @@ class VoiceCallController extends ChangeNotifier {
+     _over = false;
+     final out = _out;
+     if (out == null) {
++      if (_speechQueue.isNotEmpty) {
++        _pumpQueue();
++        return;
++      }
+       if (_phase != CallPhase.thinking) _set(CallPhase.listening);
+       return;
+     }
+@@ -496,15 +778,26 @@ class VoiceCallController extends ChangeNotifier {
      unawaited(thinkingCue?.call());
    }
  
@@ -132066,18 +132088,12 @@ index d97ef1a0..d02f508b 100644
            if (_phase == CallPhase.thinking || _phase == CallPhase.listening) _set(CallPhase.speaking);
          case SpeechOutLevel(:final value):
            _voiceLevel = value;
-@@ -513,13 +793,36 @@ class VoiceCallController extends ChangeNotifier {
+@@ -513,19 +806,50 @@ class VoiceCallController extends ChangeNotifier {
          case SpeechOutDone():
            _said = out.heard;
            _clearVoice(out);
 +          if (_speechQueue.isNotEmpty) {
-+            final next = _speechQueue.removeAt(0);
-+            final o = _newVoice();
-+            _out = o;
-+            o
-+              ..add(next)
-+              ..finish();
-+            if (_phase != CallPhase.speaking) _set(CallPhase.speaking);
++            _pumpQueue();
 +            break;
 +          }
            if (_phase == CallPhase.speaking || (_phase == CallPhase.thinking && turn == _turn && _replyDone)) {
@@ -132090,20 +132106,49 @@ index d97ef1a0..d02f508b 100644
            _clearVoice(out);
            _voiced = false;
            _error = error;
-+          if (_reply.isNotEmpty && _voiceRetries < 1 && _phase != CallPhase.ended) {
++          // 只重投“这一段”，不重投整轮（以前会把整轮再念一遍）。
++          if (_lastSegment.isNotEmpty && _voiceRetries < 2 && _phase != CallPhase.ended) {
 +            _voiceRetries++;
-+            final retryText = _reply;
-+            _spoken = 0;
-+            Future<void>.delayed(const Duration(milliseconds: 300), () {
-+              if (_phase == CallPhase.ended) return;
-+              diagWake('call#$id: voice retry once');
-+              _onReply(CallReply(retryText, done: false, fresh: true));
++            final retryText = _lastSegment;
++            Future<void>.delayed(const Duration(milliseconds: 400), () {
++              if (_phase == CallPhase.ended || _out != null) return;
++              diagWake('call#$id: voice retry segment');
++              _speechQueue.insert(0, retryText);
++              _pumpQueue();
 +            });
 +          }
            if (_phase == CallPhase.speaking || _phase == CallPhase.thinking) _set(CallPhase.listening);
        }
      });
-@@ -587,6 +890,7 @@ class VoiceCallController extends ChangeNotifier {
+     return out;
+   }
+ 
++  /// 取下一段开念（已经有一段在念、或队列空就什么都不做）。
++  void _pumpQueue() {
++    if (_out != null || _speechQueue.isEmpty || _phase == CallPhase.ended) return;
++    final next = _speechQueue.removeAt(0);
++    final o = _newVoice();
++    _out = o;
++    _lastSegment = next;
++    o
++      ..add(next)
++      ..finish();
++    if (_phase != CallPhase.speaking) _set(CallPhase.speaking);
++  }
++
+   void _clearVoice(SpeechOut out) {
+     if (!identical(_out, out)) return;
+     _out = null;
+@@ -535,6 +859,8 @@ class VoiceCallController extends ChangeNotifier {
+   }
+ 
+   void _stopVoice() {
++    _speechQueue.clear();
++    _lastSegment = '';
+     final out = _out;
+     if (out == null) return;
+     _clearVoice(out);
+@@ -587,6 +913,7 @@ class VoiceCallController extends ChangeNotifier {
        if (ready != null) {
          _initialSpeaker = null;
          _set(CallPhase.listening);
@@ -132111,7 +132156,7 @@ index d97ef1a0..d02f508b 100644
          ready.complete();
          return;
        }
-@@ -619,6 +923,18 @@ class VoiceCallController extends ChangeNotifier {
+@@ -619,6 +946,18 @@ class VoiceCallController extends ChangeNotifier {
      _set(CallPhase.listening);
    }
  
@@ -132130,7 +132175,7 @@ index d97ef1a0..d02f508b 100644
    void hangUp() => _end(CallEnd.hungUp);
  
    /// The app went to the background: Android gives a backgrounded app no
-@@ -628,13 +944,25 @@ class VoiceCallController extends ChangeNotifier {
+@@ -628,13 +967,25 @@ class VoiceCallController extends ChangeNotifier {
    }
  
    void _end(CallEnd why) {
@@ -132156,7 +132201,7 @@ index d97ef1a0..d02f508b 100644
      unawaited(audio.stopCall());
      unawaited(_replySub?.cancel());
      unawaited(_audioSub?.cancel());
-@@ -644,11 +972,42 @@ class VoiceCallController extends ChangeNotifier {
+@@ -644,11 +995,42 @@ class VoiceCallController extends ChangeNotifier {
      ready?.complete();
    }
  
