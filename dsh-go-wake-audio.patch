@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Fri, 04 Dec 2026 01:56:19 +0800
+Date: Fri, 04 Dec 2026 01:59:37 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 533 files changed, 42734 insertions(+), 2776 deletions(-)
+ 533 files changed, 42753 insertions(+), 2776 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -134579,7 +134579,7 @@ index 0702d0ae..bde4c2c3 100644
    }
    return rows;
 diff --git a/app/lib/ui/chat/chat_screen.dart b/app/lib/ui/chat/chat_screen.dart
-index 46d2fd32..af577f18 100644
+index 46d2fd32..1e46830c 100644
 --- a/app/lib/ui/chat/chat_screen.dart
 +++ b/app/lib/ui/chat/chat_screen.dart
 @@ -19,6 +19,7 @@ import '../../runtime/local_footprint.dart' show RuntimeMissing;
@@ -134675,7 +134675,7 @@ index 46d2fd32..af577f18 100644
        _switchDraft(next);
      });
      ref.listenManual(activeConnectionProvider.select((c) => c.value?.client), (_, _) {
-@@ -531,7 +574,146 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -531,7 +574,165 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
    }
  
    @override
@@ -134695,6 +134695,10 @@ index 46d2fd32..af577f18 100644
 +  /// 会话里机主自己发过几条：变多就说明他插话了，旧段落不再念。
 +  int _autoReadUserCount = 0;
 +
++  /// 正在订阅自动朗读的会话；通话结束时要按它补收一次。
++  String? _autoReadSid;
++  bool _callWasLive = false;
++
 +  /// wait_spoken 在文字对话里等的那个回调：这段念完才 complete。
 +  Completer<String>? _spokenWait;
 +
@@ -134703,8 +134707,10 @@ index 46d2fd32..af577f18 100644
 +    _autoReadSub = null;
 +    _autoReadStateSub?.close();
 +    _autoReadStateSub = null;
++    ActiveCall.instance.removeListener(_onCallStateChanged);
 +    _autoReadPending.clear();
 +    _autoReading = null;
++    _autoReadSid = sid;
 +    if (sid == null) return;
 +    // 打开会话时已有的内容不念：只念这之后新来的。
 +    final open = ref.read(chatProvider(sid));
@@ -134713,6 +134719,8 @@ index 46d2fd32..af577f18 100644
 +      if (item is UserChatItem) _autoReadUserCount++;
 +    }
 +    _autoReadSub = ref.listenManual(chatProvider(sid), (prev, next) => _collectAutoRead(next));
++    ActiveCall.instance.addListener(_onCallStateChanged);
++    _callWasLive = ActiveCall.instance.live;
 +    _autoReadStateSub = ref.listenManual(readAloudProvider, (prev, next) {
 +      if (prev?.id != null && next.id == null) {
 +        // 上一段念完了（或被停掉）：先交回 wait_spoken，再接着念下一段。
@@ -134815,14 +134823,25 @@ index 46d2fd32..af577f18 100644
 +    ref.read(readAloudProvider.notifier).toggle(next.key, maskSecrets(next.text, mark: ''));
 +  }
 +
++  /// 通话刚挂断：消息可能正好在挂断时到达而被跳过，这里补收一次。
++  void _onCallStateChanged() {
++    final live = ActiveCall.instance.live;
++    if (_callWasLive && !live) {
++      final sid = _autoReadSid;
++      if (sid != null && mounted) _collectAutoRead(ref.read(chatProvider(sid)));
++    }
++    _callWasLive = live;
++  }
++
    void dispose() {
 +    ChatSpeechGate.wait = null;
++    ActiveCall.instance.removeListener(_onCallStateChanged);
 +    _autoReadSub?.close();
 +    _autoReadSub = null;
      _toTop?.dispose();
      _dropPreparedPhoneSkill();
      WidgetsBinding.instance.removeObserver(this);
-@@ -1072,6 +1254,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1072,6 +1273,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
          if (ownsDraft() && mounted) await _startCall(ownsDraft);
          return;
        }
@@ -134833,7 +134852,7 @@ index 46d2fd32..af577f18 100644
        if (choice is GenerateChoice) {
          if (ownsDraft()) _enterGenerate();
          return;
-@@ -1474,33 +1660,94 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1474,33 +1679,94 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      showUsageSheet(context, sessionId: sessionId, model: model);
    }
  
@@ -134936,7 +134955,7 @@ index 46d2fd32..af577f18 100644
      );
    }
  
-@@ -2176,6 +2423,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -2176,6 +2442,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                                        strip: false,
                                      ),
                                    ),
