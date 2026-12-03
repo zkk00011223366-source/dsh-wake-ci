@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Thu, 03 Dec 2026 19:20:04 +0800
+Date: Thu, 03 Dec 2026 19:28:33 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 526 files changed, 41643 insertions(+), 2845 deletions(-)
+ 527 files changed, 41658 insertions(+), 2845 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a..3e877c7e 100644
@@ -132415,6 +132415,39 @@ index 2b839a95..0737b5d1 100644
    void duck(bool on) {}
    void _close(SpeechOutEvent event) {
      if (_ended) return;
+diff --git a/app/lib/speech/read_aloud.dart b/app/lib/speech/read_aloud.dart
+index 580c9dc2..19c4a9b5 100644
+--- a/app/lib/speech/read_aloud.dart
++++ b/app/lib/speech/read_aloud.dart
+@@ -12,6 +12,7 @@ import 'deepseek_speech.dart';
+ import 'speech_audio.dart';
+ import 'speech_out.dart';
+ import 'speech_settings.dart';
++import '../voice/wake_word.dart' show diagWake;
+ 
+ enum ReadAloudPhase { idle, loading, playing }
+ 
+@@ -58,6 +59,7 @@ class ReadAloudController extends Notifier<ReadAloudState> {
+     // The chosen voice, once the settings have been read (never a guess).
+     final settings = await ref.read(speechVoiceSettingsProvider.notifier).ready();
+     if (run != _run || !ref.mounted) return;
++    diagWake('read-aloud: start chars=${text.length} source=${settings.source.name}');
+     final speaker = ref.read(speechSpeakerProvider);
+     if (settings.source != CompanionVoiceSource.deepseek && !await speaker.ready(settings)) {
+       if (run != _run || !ref.mounted) return;
+@@ -78,10 +80,12 @@ class ReadAloudController extends Notifier<ReadAloudState> {
+       if (!identical(_out, out)) return;
+       switch (event) {
+         case SpeechOutStarted():
++          diagWake('read-aloud: playing');
+           state = ReadAloudState(id: messageId, phase: ReadAloudPhase.playing);
+         case SpeechOutDone():
+           _clear(out);
+         case SpeechOutFailed(:final error):
++          diagWake('read-aloud: failed $error');
+           _clear(out);
+           onError?.call(error);
+         case SpeechOutLevel():
 diff --git a/app/lib/speech/speech_out.dart b/app/lib/speech/speech_out.dart
 index b8918b40..df34b6cf 100644
 --- a/app/lib/speech/speech_out.dart
@@ -134091,7 +134124,7 @@ index 0702d0ae..bde4c2c3 100644
    }
    return rows;
 diff --git a/app/lib/ui/chat/chat_screen.dart b/app/lib/ui/chat/chat_screen.dart
-index 46d2fd32..6576b53a 100644
+index 46d2fd32..32ba1584 100644
 --- a/app/lib/ui/chat/chat_screen.dart
 +++ b/app/lib/ui/chat/chat_screen.dart
 @@ -28,11 +28,15 @@ import '../../state/streaming_pcm_state.dart';
@@ -134178,7 +134211,7 @@ index 46d2fd32..6576b53a 100644
        _switchDraft(next);
      });
      ref.listenManual(activeConnectionProvider.select((c) => c.value?.client), (_, _) {
-@@ -531,7 +572,31 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -531,7 +572,42 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
    }
  
    @override
@@ -134190,16 +134223,27 @@ index 46d2fd32..6576b53a 100644
 +    _autoReadSub = null;
 +    if (sid == null) return;
 +    _autoReadSub = ref.listenManual(chatProvider(sid), (prev, next) {
-+      if (!ref.read(autoReadRepliesProvider)) return;
++      final finished = prev?.running == true && next.running == false;
++      final auto = ref.read(autoReadRepliesProvider);
++      final inCall = ActiveCall.hasLiveCall;
++      if (finished) {
++        // 诊断：这一轮刚跑完时，把三个门槛的实际取值记下来（熄屏时对日志用）。
++        diagWake('auto-read: turn finished auto=$auto inCall=$inCall');
++      }
++      if (!auto) return;
 +      // 通话进行中一律不自动朗读：那边自己会念，否则同一段可能念两遍。
-+      if (ActiveCall.hasLiveCall) return;
-+      if (prev?.running != true || next.running) return;
++      if (inCall) return;
++      if (!finished) return;
 +      AssistantChatItem? last;
 +      for (final item in next.items) {
 +        if (item is AssistantChatItem) last = item;
 +      }
 +      final text = last?.text.trim() ?? '';
-+      if (last == null || text.isEmpty) return;
++      if (last == null || text.isEmpty) {
++        diagWake('auto-read: skipped (empty reply)');
++        return;
++      }
++      diagWake('auto-read: fire chars=${text.length}');
 +      ref.read(readAloudProvider.notifier).toggle(last.key, maskSecrets(text, mark: ''));
 +    });
 +  }
@@ -134210,7 +134254,7 @@ index 46d2fd32..6576b53a 100644
      _toTop?.dispose();
      _dropPreparedPhoneSkill();
      WidgetsBinding.instance.removeObserver(this);
-@@ -1072,6 +1137,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1072,6 +1148,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
          if (ownsDraft() && mounted) await _startCall(ownsDraft);
          return;
        }
@@ -134221,7 +134265,7 @@ index 46d2fd32..6576b53a 100644
        if (choice is GenerateChoice) {
          if (ownsDraft()) _enterGenerate();
          return;
-@@ -1474,33 +1543,94 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1474,33 +1554,94 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      showUsageSheet(context, sessionId: sessionId, model: model);
    }
  
@@ -134324,7 +134368,7 @@ index 46d2fd32..6576b53a 100644
      );
    }
  
-@@ -2176,6 +2306,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -2176,6 +2317,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                                        strip: false,
                                      ),
                                    ),
