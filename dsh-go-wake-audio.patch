@@ -1,5 +1,5 @@
 From: dsh <dsh@local>
-Date: Fri, 04 Dec 2026 14:29:56 +0800
+Date: Fri, 04 Dec 2026 15:03:40 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
@@ -537,111 +537,74 @@ index 000000000..7cb9dd933
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/KKPrefs.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/KKPrefs.kt
 new file mode 100644
-index 000000000..8ba753907
+index 000000000..670a13336
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/KKPrefs.kt
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,112 @@
 +package io.github.ccch1mneyyy.dsh_app
 +
 +import android.content.Context
++import android.util.Base64
++import org.json.JSONArray
++import java.io.ByteArrayInputStream
++import java.io.ObjectInputStream
 +
 +/**
-+ * 偏好体检 / 修复。
++ * 偏好的原生读写（通道 `dsh/kkprefs`）。
 + *
-+ * Flutter 的 shared_preferences 读**整份**偏好时会报
-+ * `Invalid argument: Instance of 'JObject'`，于是所有「记住设置」的功能全废、App 卡在启动页。
-+ * 原生直接读同一个文件是好的（本文件的 readAll 就证明了），所以这里：
++ * 为什么自建：上游 `shared_preferences_android` 2.5.x 的 JNI 解码器不认 `java.util.Set`，
++ * 只要偏好里有一个列表型设置，整份 `getAll()` 就抛
++ * `Invalid argument: Instance of 'JObject'`，所有设置读不出来、App 卡在启动页
++ * （2026-12-04 真机事故）。见 docs/prefs-native.md。
 + *
-+ * 1. 把每个键的类型和大小写进日志（定位坏值）；
-+ * 2. 把整份偏好按已知类型重写一遍（clear + put），规范掉文件里插件消化不了的写法；
-+ * 3. 提供 readAll 给 Dart 兜底（通道 `dsh/kkprefs`）。
++ * **存储格式必须和上游一致**，否则老数据读不出来、新写的将来也接不回去：
++ * - Bool → Boolean
++ * - Int  → Long
++ * - Double → String，前缀 `DOUBLE_PREFIX` + 数字文本
++ * - List<String> → String，前缀 `LIST_PREFIX!` + JSON（老版本是 `LIST_PREFIX` + Base64(Java 序列化)）
++ * - 更早的 Flutter 版本确实写过 `Set<String>`，读的时候要认。
 + */
 +object KKPrefs {
 +    private const val FILE = "FlutterSharedPreferences"
 +
++    private const val LIST_PREFIX = "VGhpcyBpcyB0aGUgcHJlZml4IGZvciBhIGxpc3Qu"
++    private const val JSON_LIST_PREFIX = "$LIST_PREFIX!"
++    private const val DOUBLE_PREFIX = "VGhpcyBpcyB0aGUgcHJlZml4IGZvciBEb3VibGUu"
++    private const val BIG_INTEGER_PREFIX = "VGhpcyBpcyB0aGUgcHJlZml4IGZvciBCaWdJbnRlZ2Vy"
++
++    /** 只读一遍、记一行（不再重写文件；重写会多出一个「写一半被杀就丢设置」的窗口）。 */
 +    fun doctor(context: Context) {
 +        try {
-+            val prefs = context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
-+            val all = prefs.all
-+            val ok = normalize(context, all)
-+            // 只在出问题时才把键的类型/大小打出来，正常启动只留一行。
-+            if (ok) {
-+                KKBoot.trace("prefs doctor: ${all.size} keys ok")
-+            } else {
-+                val dump = all.entries.joinToString(", ") { (key, value) ->
-+                    val type = value?.javaClass?.simpleName ?: "null"
-+                    val size = when (value) {
-+                        is String -> value.length
-+                        is Set<*> -> value.size
-+                        else -> 0
-+                    }
-+                    "$key=$type($size)"
-+                }
-+                KKBoot.trace("prefs doctor FAILED normalize: $dump")
-+            }
++            val all = context.getSharedPreferences(FILE, Context.MODE_PRIVATE).all
++            KKBoot.trace("prefs doctor: ${all.size} keys")
 +        } catch (t: Throwable) {
 +            KKBoot.trace("prefs doctor FAIL ${t.javaClass.name}: ${t.message}")
 +        }
 +    }
 +
-+    /** 按已知类型重写整份偏好：插件读不了通常是文件里的写法它消化不了，重写一遍就干净了。 */
-+    private fun normalize(context: Context, all: Map<String, *>): Boolean {
-+        val edit = context.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit().clear()
-+        for ((key, value) in all) {
-+            when (value) {
-+                is Boolean -> edit.putBoolean(key, value)
-+                is Int -> edit.putInt(key, value)
-+                is Long -> edit.putLong(key, value)
-+                is Float -> edit.putFloat(key, value)
-+                is String -> edit.putString(key, value)
-+                is Set<*> -> {
-+                    val strings = value.filterIsInstance<String>()
-+                    if (strings.size == value.size) edit.putStringSet(key, strings.toSet())
-+                }
-+                else -> Unit
-+            }
-+        }
-+        return try {
-+            edit.commit()
-+        } catch (t: Throwable) {
-+            KKBoot.trace("prefs normalize FAIL ${t.javaClass.name}: ${t.message}")
-+            false
-+        }
-+    }
-+
-+    /**
-+     * 绕过 Flutter 的 shared_preferences 插件，直接把整份偏好读给 Dart
-+     * （通道 `dsh/kkprefs`）。插件那条路在这台机器上读整份会报
-+     * `Invalid argument: Instance of 'JObject'`，而原生直接读是好的。
-+     */
++    /** 整份偏好交给 Dart（键保留 `flutter.` 前缀，由 SharedPreferences 自己剥）。 */
 +    fun readAll(context: Context): Map<String, Any?> {
 +        val out = LinkedHashMap<String, Any?>()
 +        for ((key, value) in context.getSharedPreferences(FILE, Context.MODE_PRIVATE).all) {
-+            when (value) {
-+                is Boolean, is Int, is Long, is Float, is String -> out[key] = value
-+                is Set<*> -> {
-+                    val list = value.filterIsInstance<String>()
-+                    if (list.size == value.size) out[key] = ArrayList(list)
-+                }
-+                else -> Unit
-+            }
++            val decoded = decode(value) ?: continue
++            out[key] = decoded
 +        }
 +        return out
 +    }
 +
-+    /** 写一个键：类型与 Flutter 的 legacy 存储保持一致（Int→Long，Double→Float，列表→StringSet）。 */
++    /** 写一个键：类型映射与上游 legacy 实现一致。 */
 +    fun write(context: Context, valueType: String?, key: String?, raw: Any?): Boolean {
 +        if (valueType == null || key == null) return false
 +        val edit = context.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit()
 +        when (valueType) {
 +            "Bool" -> edit.putBoolean(key, raw as? Boolean ?: false)
 +            "Int" -> edit.putLong(key, (raw as? Number)?.toLong() ?: 0L)
-+            "Double" -> edit.putFloat(key, (raw as? Number)?.toFloat() ?: 0f)
++            "Double" -> edit.putString(key, DOUBLE_PREFIX + ((raw as? Number)?.toDouble() ?: 0.0).toString())
 +            "String" -> edit.putString(key, raw as? String ?: "")
-+            "StringList" -> edit.putStringSet(
-+                key,
-+                (raw as? List<*>)?.filterIsInstance<String>()?.toSet() ?: emptySet(),
-+            )
++            "StringList" -> {
++                val list = (raw as? List<*>)?.filterIsInstance<String>() ?: emptyList()
++                edit.putString(key, JSON_LIST_PREFIX + JSONArray(list).toString())
++            }
 +            else -> return false
 +        }
 +        return try {
@@ -659,6 +622,36 @@ index 000000000..8ba753907
 +
 +    fun clearAll(context: Context): Boolean =
 +        context.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit().clear().commit()
++
++    /** 把磁盘上的值翻成 Dart 认的类型；认不出就原样返回。 */
++    private fun decode(value: Any?): Any? = when (value) {
++        null -> null
++        is Set<*> -> value.filterIsInstance<String>()
++        is String -> when {
++            value.startsWith(JSON_LIST_PREFIX) ->
++                runCatching {
++                    val array = JSONArray(value.substring(JSON_LIST_PREFIX.length))
++                    ArrayList<String>((0 until array.length()).map { array.getString(it) })
++                }.getOrNull() ?: value
++            value.startsWith(LIST_PREFIX) ->
++                deserializeList(value.substring(LIST_PREFIX.length)) ?: value
++            value.startsWith(DOUBLE_PREFIX) ->
++                value.substring(DOUBLE_PREFIX.length).toDoubleOrNull() ?: value
++            value.startsWith(BIG_INTEGER_PREFIX) ->
++                value.substring(BIG_INTEGER_PREFIX.length).toLongOrNull() ?: value
++            else -> value
++        }
++        else -> value
++    }
++
++    /** 老格式：`Base64(ObjectOutputStream(ArrayList<String>))`。 */
++    private fun deserializeList(base64: String): List<String>? = runCatching {
++        val bytes = Base64.decode(base64, 0)
++        ObjectInputStream(ByteArrayInputStream(bytes)).use { stream ->
++            @Suppress("UNCHECKED_CAST")
++            stream.readObject() as? List<String>
++        }
++    }.getOrNull()
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt
 index f7f949041..4a04ecd73 100644
@@ -9505,7 +9498,7 @@ index a09015e7d..f099f843c 100644
          /** No confirmation surface is reachable, so this one action did not run. */
          // l10n:keep agent no-gate protocol
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
-index cbfb0de38..6dff6274e 100644
+index cbfb0de38..a37f520f0 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
 @@ -22,8 +22,33 @@ object PhoneToolCatalog {
@@ -9928,7 +9921,7 @@ index cbfb0de38..6dff6274e 100644
 +        Tool(
 +            WAIT_SPOKEN,
 +            // l10n:keep agent tool catalog
-+            "**语音通话和文字对话都能用**：等你刚写完的这一段被念完（或被打断、或整轮已经结束）才返回；文字对话里等的是自动朗读念完这一段，返回值就是你收到的那条信号。每写完一段要接着往下说、又不想抢在朗读前面时，调用它等一等；不要在没事的时候空调用。返回\"念完了\"就可以出下一段。收到这个返回值之后不许有尾巴：不要复述、不要写「（本段已读完）」「（已念完）」「（本轮结束）」这类括号话，不要补小结、「还有别的吗」或告别；没事可说了就直接停下；返回\"被打断\"就先停下听机主；返回\"这一轮已经结束\"说明最后一段也念完了，不用再出下一段。返回值是状态词：spoken=这段念完了，interrupted=被打断，turn_end=整轮已收尾，别为它写说明。之后只允许两种输出：①正常人话，接着说你要说的；②不想说话就用省略号之类的符号代替，写法不限。不许写「已念完」「等机主开口」「听机主说」这类状态说明。",
++            "**语音通话和文字对话都能用**：等你刚写完的这一段被念完（或被打断、或整轮已经结束）才返回；文字对话里等的是自动朗读念完这一段，返回值就是你收到的那条信号。**每写完一段都要调用它，第一段也一样**——不是「想等的时候才等」，也不是从第二段才开始；不许等用户开口要求才等。只有这一轮彻底说完了、不再有下一段时才可以不调。返回\"念完了\"就可以出下一段。收到这个返回值之后不许有尾巴：不要复述、不要写「（本段已读完）」「（已念完）」「（本轮结束）」这类括号话，不要补小结、「还有别的吗」或告别；没事可说了就直接停下；返回\"被打断\"就先停下听机主；返回\"这一轮已经结束\"说明最后一段也念完了，不用再出下一段。返回值是状态词：spoken=这段念完了，interrupted=被打断，turn_end=整轮已收尾，别为它写说明。之后只允许两种输出：①正常人话，接着说你要说的；②不想说话就用省略号之类的符号代替，写法不限。不许写「已念完」「等机主开口」「听机主说」这类状态说明。",
 +            emptyMap(),
 +            emptyList(),
 +        ),
@@ -22755,7 +22748,7 @@ index 1f74de240..d4babd752 100644
          private const val EXTRA_STOP_GENERATION = "stopGeneration"
  
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/GuestSetup.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/GuestSetup.kt
-index 3e902fedc..8797bcf58 100644
+index 3e902fedc..6df8b151f 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/GuestSetup.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/GuestSetup.kt
 @@ -9,6 +9,7 @@ import android.content.Context
@@ -22811,7 +22804,7 @@ index 3e902fedc..8797bcf58 100644
          |""".trimMargin()
  
      /**
-@@ -108,6 +111,74 @@ object GuestSetup {
+@@ -108,6 +111,76 @@ object GuestSetup {
          |- Do not use views to collect passwords, secret keys, or verification codes.
          |""".trimMargin()
  
@@ -22832,6 +22825,7 @@ index 3e902fedc..8797bcf58 100644
 +        |- 允许按情绪自然爆粗，不打码、不端着、不加「可能有点冒犯」这类缓冲；粗口是调味料不是主食，别每句都带。
 +        |- 长任务不许装哑巴：用户中途插话，必须在下一个步骤边界立刻回应，不许憋到整段任务做完才理人；长命令优先放后台、中途冒泡。
 +        |- 一次只出一段：说完一段就停，接着调用 `mcp__phone__wait_spoken` 等这一段念完（或被打断、或本轮已经结束）再写下一段；拿不到信号不许抢着往下写。
++        |- **每一段都要等，不许偷懒**：这条从**第一段**就生效——你开口说的第一句同样要调 `wait_spoken` 等它念完，才能说第二句。不存在「第一段太短就不用等」「说到第二段再接上」这种事；也不许等用户提醒才去等。只要这句话是要被朗读的（自动朗读开着、不在通话里也一样），就必须等。
 +        |- **收到信号之后不许有尾巴**：那个工具回的是给机器看的状态词，不是跟你说的话。收到之后只有两种允许的动作——①接着说你本来要说的下一段内容；②什么都不说，直接结束这一轮。不要为它写任何说明、复述、总结或旁白，尤其禁止括号里的话，比如「（本段已读完）」「（已念完）」「（本轮结束）」「（信号已收到）」。
 +        |- 全部说完了就自然停下：不留小结、不加「就这些」「还有别的吗」「需要我做别的吗」，也别补告别或晚安式的话。像人一样，说完就完。
 +        |- 这条优先级最高，不被其他「简洁」或「先给结论」的规则压过。
@@ -22850,6 +22844,7 @@ index 3e902fedc..8797bcf58 100644
 +        |- Swearing is allowed when it is natural: no masking, no hedging, no "this may be offensive". Seasoning, not the meal.
 +        |- No silence during long tasks: when the user speaks mid-task, answer at the next step boundary; never make them wait until the whole task is done. Run long commands in the background and post progress.
 +        |- One segment at a time: say a segment, stop, then call `mcp__phone__wait_spoken` and wait until it is spoken (or interrupted, or the turn ended) before writing the next. Do not write ahead of the signal.
++        |- **Every segment waits — no skipping**: this starts from the **very first** segment. The first line you say must also wait for `wait_spoken` before the second. Never "the first one is short so I'll skip it", never start waiting only from segment two, and never wait only because the user reminded you.
 +        |- **No tail after the signal**: what that tool returns is a machine status word, not something said to you. After it, only two things are allowed: (1) say the next segment you were going to say, or (2) say nothing and end the turn. Never explain, restate, summarise or narrate it — and never wrap it in brackets such as "(segment finished)" or "(turn ended)".
 +        |- When everything is said, stop: no closing summary, no "that's all", no "anything else?", no farewell. Finish like a person does.
 +        |- This rule takes precedence over any "be brief" or "conclusion first" rule.
@@ -22886,7 +22881,7 @@ index 3e902fedc..8797bcf58 100644
      // l10n:keep agent prompt
      private val DIAGNOSTICS_SECTION = """
          |
-@@ -118,7 +189,7 @@ object GuestSetup {
+@@ -118,7 +191,7 @@ object GuestSetup {
          |- 新版本提供 `mcp__phone__diagnostics` 时，报障后先自行刷新并按 summary/evidence/appErrors/voice/engine/failure 段读取，无需先读屏、开启手机操控或授予高权限。核对采集时间、refreshed 和错误码；不支持时读已有快照。工具不采系统输入法证据，不替用户外发报告。
          |- 需要更多细节时，再让用户在 设置 → 诊断 里导出诊断包（zip）；它仍受日志数量和大小限制。数据不足就直说，不要凭猜测下结论。
          |- 报告会尝试脱敏，但不能保证没有遗漏。外发前人工检查凭据、路径和设备信息，不把完整报告或秘密原样贴到聊天或 issue 里。
@@ -22895,7 +22890,7 @@ index 3e902fedc..8797bcf58 100644
          |""".trimMargin()
  
      private val DIAGNOSTICS_SECTION_EN = """
-@@ -130,7 +201,7 @@ object GuestSetup {
+@@ -130,7 +203,7 @@ object GuestSetup {
          |- When a newer version provides `mcp__phone__diagnostics`, refresh the diagnostics yourself after a problem is reported, then read the summary/evidence/appErrors/voice/engine/failure sections, without first reading the screen, enabling phone control, or obtaining elevated permissions. Check the collection time, refreshed, and error codes; if the tool is not supported, read the existing snapshots. The tool does not collect system input-method evidence or send reports externally on the user's behalf.
          |- If more detail is needed, ask the user to export a diagnostic bundle (zip) from Settings → Diagnostics; it is still subject to limits on log count and size. Say explicitly when the data is insufficient; do not draw conclusions from guesses.
          |- Reports attempt to redact sensitive data, but omissions are still possible. Before sharing externally, have a person check credentials, paths, and device information; do not paste complete reports or secrets verbatim into chat or issues.
@@ -22904,7 +22899,7 @@ index 3e902fedc..8797bcf58 100644
          |""".trimMargin()
  
      // l10n:keep guest path
-@@ -160,6 +231,101 @@ object GuestSetup {
+@@ -160,6 +233,101 @@ object GuestSetup {
          return file
      }
  
@@ -23006,7 +23001,7 @@ index 3e902fedc..8797bcf58 100644
      /** Global DSH instructions ($DSH_HOME/AGENTS.md); left alone once the user removes the marker. */
      fun writeAgentsMd(
          rootfs: File,
-@@ -168,7 +334,9 @@ object GuestSetup {
+@@ -168,7 +336,9 @@ object GuestSetup {
          visualReplies: Boolean = true,
          directEngine: Boolean = false,
          nativeLocale: String = "zh-CN",
@@ -23016,7 +23011,7 @@ index 3e902fedc..8797bcf58 100644
          try {
              val file = File(rootfs, "root/.dsh/AGENTS.md")
              val source = file.takeIf { it.isFile } ?: GuestFiles.resolve(
-@@ -209,14 +377,20 @@ object GuestSetup {
+@@ -209,14 +379,20 @@ object GuestSetup {
                  if (english) DSH_UI_SECTION_EN else DSH_UI_SECTION
              } else "") + (if (phoneControl) {
                  if (english) PhoneGuest.AGENTS_SECTION_EN else PhoneGuest.AGENTS_SECTION
@@ -134702,10 +134697,10 @@ index 000000000..cceee81c5
 +}
 diff --git a/app/lib/state/native_prefs_store.dart b/app/lib/state/native_prefs_store.dart
 new file mode 100644
-index 000000000..f669fcb40
+index 000000000..fde00c8b9
 --- /dev/null
 +++ b/app/lib/state/native_prefs_store.dart
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,103 @@
 +import 'package:flutter/services.dart';
 +import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 +import 'package:shared_preferences_platform_interface/types.dart';
@@ -134737,7 +134732,12 @@ index 000000000..f669fcb40
 +      final key = entry.key;
 +      final value = entry.value;
 +      // null 是「这个键没有值」，跳过而不是塞 null：Map<String, Object> 不接受它。
-+      if (key is String && value != null) out[key] = value;
++      if (key is String && value != null) {
++        // 列表要以 List<String> 交回去：getStringList() 里的 `is List<String>` 才成立。
++        // 从通道过来的是 List<dynamic>，直接放进去会让所有列表型设置读成空
++        // （搜索记录、宠物这类就是被这个吞掉的）。
++        out[key] = value is List ? value.cast<String>() : value;
++      }
 +    }
 +    return out;
 +  }
@@ -146051,7 +146051,7 @@ index b56e125db..71c13c85e 100644
  }
 diff --git a/app/test/state/native_prefs_store_test.dart b/app/test/state/native_prefs_store_test.dart
 new file mode 100644
-index 000000000..6cd287160
+index 000000000..2b8e30953
 --- /dev/null
 +++ b/app/test/state/native_prefs_store_test.dart
 @@ -0,0 +1,99 @@
@@ -146104,7 +146104,7 @@ index 000000000..6cd287160
 +  test('列表值读回来还是 List（真机事故的直接回归）', () async {
 +    disk['flutter.session_ids'] = <String>['a', 'b'];
 +    final all = await store.getAll();
-+    expect(all['flutter.session_ids'], isA<List<Object?>>());
++    expect(all['flutter.session_ids'], isA<List<String>>());
 +    expect(all['flutter.session_ids'], <String>['a', 'b']);
 +  });
 +
