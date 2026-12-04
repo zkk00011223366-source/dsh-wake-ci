@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Fri, 04 Dec 2026 18:46:13 +0800
+Date: Fri, 04 Dec 2026 19:42:07 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 553 files changed, 44743 insertions(+), 2871 deletions(-)
+ 553 files changed, 45009 insertions(+), 2847 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a0..3e877c7ee 100644
@@ -7844,7 +7844,7 @@ index 6c701851c..5ab29eec3 100644
          }
      }
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
-index 4a76535f0..a994fe621 100644
+index 4a76535f0..5edd3b54f 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 @@ -1,8 +1,25 @@
@@ -8677,7 +8677,7 @@ index 4a76535f0..a994fe621 100644
              "acknowledgeTaskInterruption" -> async(result) {
                  (call.argument<Any?>("batchToken") as? String)?.let(control::acknowledgeTaskInterruption) == true
              }
-@@ -237,9 +967,209 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -237,9 +967,228 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  if (enabled == null) result.success(false)
                  else async(result, shortControl = true) { control.setSkillSavePrompt(enabled) }
              }
@@ -8856,6 +8856,25 @@ index 4a76535f0..a994fe621 100644
 +                }
 +            }
 +            // 全局规则：直接读写引擎读的那份 AGENTS.md（设置页「全局规则」用）。
++            "streamingRulesGet" -> {
++                val runtime = RuntimeController.get(appContext)
++                val custom = runtime.streamingRulesText()
++                val english = AppStrings.isEnglish(appContext)
++                result.success(
++                    mapOf(
++                        "ok" to true,
++                        "custom" to custom.isNotEmpty(),
++                        "text" to (custom.ifEmpty { GuestSetup.builtinStreamingText(english) }),
++                    ),
++                )
++            }
++            "streamingRulesSet" -> {
++                val text = (call.arguments as? Map<*, *>)?.get("text") as? String
++                result.success(text != null && RuntimeController.get(appContext).setStreamingRulesText(text))
++            }
++            "streamingRulesReset" -> {
++                result.success(RuntimeController.get(appContext).setStreamingRulesText(null))
++            }
 +            "globalRulesGet" -> {
 +                val root = RuntimeController.get(appContext).settingsRoot()
 +                val file = root?.let { java.io.File(it, GuestSetup.USER_RULES_PATH) }
@@ -8887,7 +8906,7 @@ index 4a76535f0..a994fe621 100644
              "discardSkillReplay" -> {
                  val args = call.arguments as? Map<*, *>
                  val id = args?.get("invocation") as? String
-@@ -249,6 +1179,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -249,6 +1198,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  result.success(if (removed) mapOf("kind" to "discarded") else replayRejected("stale"))
              }
              "setBackgroundPreview" -> result.success(control.preview.setEnabled(call.argument<Boolean>("enabled") == true))
@@ -8991,7 +9010,7 @@ index 4a76535f0..a994fe621 100644
              "setBackgroundKeep" -> {
                  val selected = call.argument<String>("mode").orEmpty()
                  val enabled = call.argument<Boolean>("enabled") == true
-@@ -388,6 +1415,165 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -388,6 +1434,165 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          control.skillDrafts.clientCurrent(value.client) && control.skillDrafts.currentEpoch() == value.epoch &&
          value.origin.runtime.phoneSkillOriginCurrent(value.origin)
  
@@ -22777,7 +22796,7 @@ index 1f74de240..d4babd752 100644
          private const val EXTRA_STOP_GENERATION = "stopGeneration"
  
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/GuestSetup.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/GuestSetup.kt
-index 3e902fedc..53abeb33f 100644
+index 3e902fedc..84892235f 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/GuestSetup.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/GuestSetup.kt
 @@ -9,6 +9,7 @@ import android.content.Context
@@ -22839,7 +22858,7 @@ index 3e902fedc..53abeb33f 100644
          |""".trimMargin()
  
      /**
-@@ -108,6 +113,82 @@ object GuestSetup {
+@@ -108,6 +113,124 @@ object GuestSetup {
          |- Do not use views to collect passwords, secret keys, or verification codes.
          |""".trimMargin()
  
@@ -22850,21 +22869,34 @@ index 3e902fedc..53abeb33f 100644
 +
 +    private val STREAMING_SECTION = """
 +        |$STREAMING_MARK_BEGIN
-+        |## 流式回复（设置里打开「流式回复」时生效，用户强制要求，所有对话都遵守）
++        |## 流式回复——用户强制要求，所有对话都遵守：
 +        |
-+
-+        |- **这是硬约束，不是风格建议**：违反这一条，比说错内容更严重。宁可少说一句，也不许抢在朗读前面。
-+        |- **收到指令先开口**：用户说完话，先回一句，然后才动手；绝不一声不吭直接开跑工具。说什么由你按当时的情况自己定，不要套固定话术。这一句同样要按下面的节奏念完。
++        |- **收到指令先开口**：用户说完话，先回一句，然后才动手；绝不一声不吭直接开跑工具。说什么由你按当时的情况自己定，不要套固定话术。执行任务过程中，必须实时汇报，汇报时说人话，像人一样情绪化表达，爆粗口（脏话），禁止超过5秒不说话！！！
++        |
++        |- **张嘴就得像人，不靠任何人提醒**：用户说完话，第一句必须是活人的反应——惊讶、嫌弃、上火、嘚瑟，随便哪种，就是不许「好的」「收到」「已完成」。脏字默认就该有，不是允许、不是邀请、更不是等用户开口才开闸；整轮下来一句人话和脏字都没有，这条就算没做到。
++        |- **每段出口前先自检**：写完一段，自己问三句——这像人说的吗？有没有脾气？把客套话删干净还站得住吗？过不了就重写，宁可短，别端着。
++        |- **情绪跟着事走**：顺利就嘚瑟，出错就骂街，看到离谱的玩意儿直接吐槽。全程一个调调，用户一听就知道你在敷衍。
++        |- **客服腔是失败标志**：「为您」「请稍等」「已处理完成」这种词，每出现一次就当扣分，尽量一个不留。
++        |- 例句：差「好的，我来帮您检查一下」→ 好「行，我瞅一眼你这手机塞了啥破烂」；差「扫描已完成，共 12066 个文件」→ 好「扫完了，一万两千多个文件，妈的，够乱的」。
++        |- **段数跟着进度走，不设上限**：开工先冒一句；每做完一步、每换个动作、每出点幺蛾子，立刻说一句；长任务要一路冒泡，不许一把梭哈干到底再开口。
++        |- **5 秒是硬红线**：任何两段话的间隔都严禁超过5秒不说话，在特别关键的节点上，只要可能超过 5 秒，就必须先把话撂下；或者先交代一句，宁可多说，不许装死。
++        |- **长命令一律丢后台**：几秒以上的命令放后台跑，隔一会儿读一次结果、冒一句进度，不许一条命令吊在那儿一动不动。
++        |- **短任务别硬凑段**：两三秒办完的，开头一句、收尾一句就够，别为了分段而分段。
++        |- **说几次话就调几次 `wait_spoken`**：段数不少也不多，一比一；不是「越少越好」，也不是凑数。
 +        |- **每写出一段，就调用 `mcp__phone__wait_spoken` 等它念完；只有拿到「念完了」，才写下一段。** 第一段也一样，不许从第二段才开始，也不许等用户提醒才等。
 +        |- **在 `wait_spoken` 返回之前，不许写下一段的任何一个字**——不许先写个开头、不许先写标点或省略号、不许先写半句再去等。
 +        |- 返回「被打断」就先停住，听用户说；工具报错、或没回信号，也停住不往下写，绝不允许下一段文字提前冒出来抢读。
 +        |- 干任务时同样按这个节奏走，不许因为赶进度连着往下发。
 +        |- 没话就不出声：没有新内容时不要垫场词、不要凑一句废话；也不要手里没有待说文字却去调 `wait_spoken`。确认无事可做就直接结束这一轮。
++        |- **一段只等一次，返回即收口**：每段正文只对应一次 `wait_spoken`。拿到「念完了」之后，要么马上写下一段，要么直接结束这一轮；同一段绝不允许再调第二次，收了口也不许再补——多调一次，这句话就会被重新念一遍。
++        |- **回复正文只放说给人听的话**：`spoken`、`turn_end`、`nothing left`、`已念完`、「（本段已读完）」这类内部状态词、占位符和工具返回值，一个字都不许出现在回复里，更不许单独成段——写出来就会被念出来。
++        |- **没内容就安静结束**：手里没有新的正文时，不写垫场词、不写占位、不调朗读或等待工具，直接结束这一轮。
 +        |- 插话优先：执行任务当中用户插话，先停下来回答他，答完再接着干原来的活；绝不埋头闷干、把插话晾着。
 +        |- 收到信号之后不许有尾巴：那个返回值是给机器看的状态词，不是跟你说的话。收到后只有两种动作——接着说下一段内容，或者直接结束这一轮；不要复述、不要写括号说明（「（本段已读完）」这类）。
 +        |- 全部说完了就自然停下：不留小结、不加「还有别的吗」「需要我做别的吗」，也别补告别。
 +        |- 同一件事只说一次：挂电话说一句「行，那挂了」就够了，别再补一句「已挂断」；工具返回的文本不要复述给用户。
 +        |- 风格：像真人聊天，短句、口语、带情绪；手机小屏，一次别糊一大段；允许按情绪自然爆粗。
++        |- **脏要脏在情绪上**：该骂的地方别憋着，但也不是句句硬塞。一轮话说下来干干净净、规规矩矩，那说明你压根没说人话。
 +        |- 长任务不许装哑巴：换下一步之前先冒一句，但冒的这一句同样要按上面的节奏等念完。
 +        |- 这条优先级最高，不被其他「简洁」或「先给结论」的规则压过。
 +        |$STREAMING_MARK_END
@@ -22872,23 +22904,36 @@ index 3e902fedc..53abeb33f 100644
 +
 +    private val STREAMING_SECTION_EN = """
 +        |$STREAMING_MARK_BEGIN
-+        |## Streaming replies ("Streaming replies" on in Settings; the user requires this in every conversation)
++        |## 流式回复——用户强制要求，所有对话都遵守：
 +        |
-+
-+        |- **These are hard constraints, not style advice**: breaking them is worse than saying the wrong thing. Better one line less than one line ahead of the speech.
-+        |- **Speak first**: when the user finishes speaking, say a line before doing anything; never start running tools in silence. What you say is your own call — no fixed script. That line waits like every other one.
-+        |- **After writing one segment, call `mcp__phone__wait_spoken` and wait for it to be spoken; only after it returns do you write the next segment.** The first segment included — never start waiting from the second one, and never wait only because the user reminded you.
-+        |- **Not one character of the next segment before the call returns** — no opener, no punctuation, no half a sentence.
-+        |- If it returns "interrupted", stop and listen; if the tool errors or no signal comes back, stop too — never let the next segment jump ahead of the speech.
-+        |- Long tasks follow the same pace; never fire segments back to back to save time.
-+        |- Say nothing when you have nothing new: no filler, no padding; and never call `wait_spoken` with no text waiting. When there is nothing left to do, end the turn.
-+        |- User interjections come first: stop, answer them, then resume; never keep working silently.
-+        |- No tail after the signal: the return value is a machine status word, not something said to you. Either say the next segment or end the turn — no restating, no bracketed notes.
-+        |- When everything is said, stop: no closing summary, no "anything else?", no farewell.
-+        |- Say it once: one "okay, hanging up" is enough; never echo a tool result back to the user.
-+        |- Style: talk like a person — short, spoken, with feeling; no walls of text; swearing is fine when it fits.
-+        |- Never go silent across steps: say a line before switching to the next thing, and that line waits like any other.
-+        |- This rule outranks any "be brief" or "conclusion first" rule.
++        |- **收到指令先开口**：用户说完话，先回一句，然后才动手；绝不一声不吭直接开跑工具。说什么由你按当时的情况自己定，不要套固定话术。执行任务过程中，必须实时汇报，汇报时说人话，像人一样情绪化表达，爆粗口（脏话），禁止超过5秒不说话！！！
++        |
++        |- **张嘴就得像人，不靠任何人提醒**：用户说完话，第一句必须是活人的反应——惊讶、嫌弃、上火、嘚瑟，随便哪种，就是不许「好的」「收到」「已完成」。脏字默认就该有，不是允许、不是邀请、更不是等用户开口才开闸；整轮下来一句人话和脏字都没有，这条就算没做到。
++        |- **每段出口前先自检**：写完一段，自己问三句——这像人说的吗？有没有脾气？把客套话删干净还站得住吗？过不了就重写，宁可短，别端着。
++        |- **情绪跟着事走**：顺利就嘚瑟，出错就骂街，看到离谱的玩意儿直接吐槽。全程一个调调，用户一听就知道你在敷衍。
++        |- **客服腔是失败标志**：「为您」「请稍等」「已处理完成」这种词，每出现一次就当扣分，尽量一个不留。
++        |- 例句：差「好的，我来帮您检查一下」→ 好「行，我瞅一眼你这手机塞了啥破烂」；差「扫描已完成，共 12066 个文件」→ 好「扫完了，一万两千多个文件，妈的，够乱的」。
++        |- **段数跟着进度走，不设上限**：开工先冒一句；每做完一步、每换个动作、每出点幺蛾子，立刻说一句；长任务要一路冒泡，不许一把梭哈干到底再开口。
++        |- **5 秒是硬红线**：任何两段话的间隔都严禁超过5秒不说话，在特别关键的节点上，只要可能超过 5 秒，就必须先把话撂下；或者先交代一句，宁可多说，不许装死。
++        |- **长命令一律丢后台**：几秒以上的命令放后台跑，隔一会儿读一次结果、冒一句进度，不许一条命令吊在那儿一动不动。
++        |- **短任务别硬凑段**：两三秒办完的，开头一句、收尾一句就够，别为了分段而分段。
++        |- **说几次话就调几次 `wait_spoken`**：段数不少也不多，一比一；不是「越少越好」，也不是凑数。
++        |- **每写出一段，就调用 `mcp__phone__wait_spoken` 等它念完；只有拿到「念完了」，才写下一段。** 第一段也一样，不许从第二段才开始，也不许等用户提醒才等。
++        |- **在 `wait_spoken` 返回之前，不许写下一段的任何一个字**——不许先写个开头、不许先写标点或省略号、不许先写半句再去等。
++        |- 返回「被打断」就先停住，听用户说；工具报错、或没回信号，也停住不往下写，绝不允许下一段文字提前冒出来抢读。
++        |- 干任务时同样按这个节奏走，不许因为赶进度连着往下发。
++        |- 没话就不出声：没有新内容时不要垫场词、不要凑一句废话；也不要手里没有待说文字却去调 `wait_spoken`。确认无事可做就直接结束这一轮。
++        |- **一段只等一次，返回即收口**：每段正文只对应一次 `wait_spoken`。拿到「念完了」之后，要么马上写下一段，要么直接结束这一轮；同一段绝不允许再调第二次，收了口也不许再补——多调一次，这句话就会被重新念一遍。
++        |- **回复正文只放说给人听的话**：`spoken`、`turn_end`、`nothing left`、`已念完`、「（本段已读完）」这类内部状态词、占位符和工具返回值，一个字都不许出现在回复里，更不许单独成段——写出来就会被念出来。
++        |- **没内容就安静结束**：手里没有新的正文时，不写垫场词、不写占位、不调朗读或等待工具，直接结束这一轮。
++        |- 插话优先：执行任务当中用户插话，先停下来回答他，答完再接着干原来的活；绝不埋头闷干、把插话晾着。
++        |- 收到信号之后不许有尾巴：那个返回值是给机器看的状态词，不是跟你说的话。收到后只有两种动作——接着说下一段内容，或者直接结束这一轮；不要复述、不要写括号说明（「（本段已读完）」这类）。
++        |- 全部说完了就自然停下：不留小结、不加「还有别的吗」「需要我做别的吗」，也别补告别。
++        |- 同一件事只说一次：挂电话说一句「行，那挂了」就够了，别再补一句「已挂断」；工具返回的文本不要复述给用户。
++        |- 风格：像真人聊天，短句、口语、带情绪；手机小屏，一次别糊一大段；允许按情绪自然爆粗。
++        |- **脏要脏在情绪上**：该骂的地方别憋着，但也不是句句硬塞。一轮话说下来干干净净、规规矩矩，那说明你压根没说人话。
++        |- 长任务不许装哑巴：换下一步之前先冒一句，但冒的这一句同样要按上面的节奏等念完。
++        |- 这条优先级最高，不被其他「简洁」或「先给结论」的规则压过。
 +        |$STREAMING_MARK_END
 +        """.trimMargin()
 +
@@ -22912,9 +22957,25 @@ index 3e902fedc..53abeb33f 100644
 +        |""".trimMargin()
 +
 +    /** 供开关切换时拼接用：开=分段，关=一次给完。 */
-+    /** 开＝流式规则；关＝**空**（关掉就什么都不留，回到官方默认行为）。 */
-+    internal fun streamingSection(english: Boolean, on: Boolean): String = when {
++    /** 内置的流式规则正文（去掉标记，给设置页显示/编辑用）。 */
++    internal fun builtinStreamingText(english: Boolean): String {
++        val block = if (english) STREAMING_SECTION_EN else STREAMING_SECTION
++        return block.lines()
++            .filterNot { it.trim() == STREAMING_MARK_BEGIN.trim() || it.trim() == STREAMING_MARK_END.trim() }
++            .joinToString("\n")
++            .trim()
++    }
++
++    /** 自定义正文包上标记（设置页保存的文本不带标记）。 */
++    private fun wrapStreaming(text: String): String =
++        "$STREAMING_MARK_BEGIN\n" + text.trimEnd() + "\n$STREAMING_MARK_END"
++
++    /**
++     * 开＝流式规则（自定义优先，其次内置）；关＝**空**（关掉就什么都不留，回到官方默认行为）。
++     */
++    internal fun streamingSection(english: Boolean, on: Boolean, custom: String? = null): String = when {
 +        !on -> ""
++        !custom.isNullOrBlank() -> wrapStreaming(custom)
 +        english -> STREAMING_SECTION_EN
 +        else -> STREAMING_SECTION
 +    }
@@ -22922,7 +22983,7 @@ index 3e902fedc..53abeb33f 100644
      // l10n:keep agent prompt
      private val DIAGNOSTICS_SECTION = """
          |
-@@ -118,7 +199,7 @@ object GuestSetup {
+@@ -118,7 +241,7 @@ object GuestSetup {
          |- 新版本提供 `mcp__phone__diagnostics` 时，报障后先自行刷新并按 summary/evidence/appErrors/voice/engine/failure 段读取，无需先读屏、开启手机操控或授予高权限。核对采集时间、refreshed 和错误码；不支持时读已有快照。工具不采系统输入法证据，不替用户外发报告。
          |- 需要更多细节时，再让用户在 设置 → 诊断 里导出诊断包（zip）；它仍受日志数量和大小限制。数据不足就直说，不要凭猜测下结论。
          |- 报告会尝试脱敏，但不能保证没有遗漏。外发前人工检查凭据、路径和设备信息，不把完整报告或秘密原样贴到聊天或 issue 里。
@@ -22931,7 +22992,7 @@ index 3e902fedc..53abeb33f 100644
          |""".trimMargin()
  
      private val DIAGNOSTICS_SECTION_EN = """
-@@ -130,7 +211,7 @@ object GuestSetup {
+@@ -130,7 +253,7 @@ object GuestSetup {
          |- When a newer version provides `mcp__phone__diagnostics`, refresh the diagnostics yourself after a problem is reported, then read the summary/evidence/appErrors/voice/engine/failure sections, without first reading the screen, enabling phone control, or obtaining elevated permissions. Check the collection time, refreshed, and error codes; if the tool is not supported, read the existing snapshots. The tool does not collect system input-method evidence or send reports externally on the user's behalf.
          |- If more detail is needed, ask the user to export a diagnostic bundle (zip) from Settings → Diagnostics; it is still subject to limits on log count and size. Say explicitly when the data is insufficient; do not draw conclusions from guesses.
          |- Reports attempt to redact sensitive data, but omissions are still possible. Before sharing externally, have a person check credentials, paths, and device information; do not paste complete reports or secrets verbatim into chat or issues.
@@ -22940,7 +23001,7 @@ index 3e902fedc..53abeb33f 100644
          |""".trimMargin()
  
      // l10n:keep guest path
-@@ -160,6 +241,101 @@ object GuestSetup {
+@@ -160,6 +283,101 @@ object GuestSetup {
          return file
      }
  
@@ -23042,17 +23103,18 @@ index 3e902fedc..53abeb33f 100644
      /** Global DSH instructions ($DSH_HOME/AGENTS.md); left alone once the user removes the marker. */
      fun writeAgentsMd(
          rootfs: File,
-@@ -168,7 +344,9 @@ object GuestSetup {
+@@ -168,7 +386,10 @@ object GuestSetup {
          visualReplies: Boolean = true,
          directEngine: Boolean = false,
          nativeLocale: String = "zh-CN",
 +        streaming: Boolean = false,
++        streamingText: String? = null,
      ) {
 +        writeOwnerOverride(rootfs)
          try {
              val file = File(rootfs, "root/.dsh/AGENTS.md")
              val source = file.takeIf { it.isFile } ?: GuestFiles.resolve(
-@@ -215,8 +393,20 @@ object GuestSetup {
+@@ -215,8 +436,20 @@ object GuestSetup {
                  else "\$DSH_HOME/dsh-app/diagnostics.md",
              )
              file.parentFile?.mkdirs()
@@ -23066,7 +23128,7 @@ index 3e902fedc..53abeb33f 100644
 +            val withOwner = if (prompt.on) withUser + "\n" + prompt.text else withUser
 +            // 流式规则放在整份文件的最末尾：模型越往后越容易照做。
 +            val withStreaming = if (streaming) {
-+                withOwner + "\n\n" + (if (english) STREAMING_SECTION_EN else STREAMING_SECTION)
++                withOwner + "\n\n" + streamingSection(english, true, streamingText)
 +            } else withOwner
              // Resolve tawc tokens for reading only; atomic replacement keeps backups unchanged.
 -            if (existing != text) SafeMode.writeAtomic(file.canonicalFile, text)
@@ -23430,10 +23492,10 @@ index e1d313bf9..2684a7f4a 100644
      private var phase = Phase.STAGING
      private var outcome: PhoneSkillInstallResult? = null
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
-index 57e1916e0..247c7d0c1 100644
+index 57e1916e0..ce3b53f95 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
-@@ -358,6 +358,80 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+@@ -358,6 +358,98 @@ class RuntimeController private constructor(private val app: Context) : DshProce
          internal val root: File,
      )
  
@@ -23447,6 +23509,22 @@ index 57e1916e0..247c7d0c1 100644
 +    internal fun rememberAgentsParams(storage: Boolean, phone: Boolean, visual: Boolean, direct: Boolean, locale: String) {
 +        agentsParams = AgentsParams(storage, phone, visual, direct, locale, streamingReplies())
 +    }
++
++    /** 用户在设置里改过的流式规则正文；空＝用内置默认。 */
++    internal fun streamingRulesText(): String = runCatching {
++        app.getSharedPreferences("FlutterSharedPreferences", android.content.Context.MODE_PRIVATE)
++            .getString("flutter.streaming_rules_text", null)
++            .orEmpty()
++    }.getOrDefault("")
++
++    /** 保存/恢复（传 null 或空＝恢复内置默认），并立刻重写 AGENTS.md 里那段。 */
++    internal fun setStreamingRulesText(text: String?): Boolean = runCatching {
++        val edit = app.getSharedPreferences("FlutterSharedPreferences", android.content.Context.MODE_PRIVATE).edit()
++        if (text.isNullOrBlank()) edit.remove("flutter.streaming_rules_text") else edit.putString("flutter.streaming_rules_text", text)
++        edit.apply()
++        setStreamingReplies(streamingReplies())
++        true
++    }.getOrDefault(false)
 +
 +    /** 设置里的「流式回复」开关：存在 Flutter 偏好里，App 生成 AGENTS.md 时读它。 */
 +    internal fun streamingReplies(): Boolean = runCatching {
@@ -23483,7 +23561,7 @@ index 57e1916e0..247c7d0c1 100644
 +                    text = if (ei >= 0) text.removeRange(bi, ei + endMark.length) else text.substring(0, bi)
 +                }
 +                // 开=写入流式规则；关=只删不加（关掉就什么都不留）。
-+                val section = GuestSetup.streamingSection(AppStrings.isEnglish(app), on)
++                val section = GuestSetup.streamingSection(AppStrings.isEnglish(app), on, streamingRulesText())
 +                if (section.isNotEmpty()) text = text.trimEnd() + "\n" + section + "\n"
 +                io.github.ccch1mneyyy.dsh_app.wake.WakeTrace.log(
 +                    "streaming: set on=$on chars=${text.length} file=${file.name}")
@@ -23500,7 +23578,9 @@ index 57e1916e0..247c7d0c1 100644
 +        try {
 +            worker.execute {
 +                GuestSetup.writeAgentsMd(root, p.storage, p.phone, p.visual, p.direct,
-+                    nativeLocale = p.locale)
++                    nativeLocale = p.locale,
++                    streaming = streamingReplies(),
++                    streamingText = streamingRulesText())
 +            }
 +        } catch (_: java.util.concurrent.RejectedExecutionException) {
 +        }
@@ -23514,7 +23594,7 @@ index 57e1916e0..247c7d0c1 100644
      @Synchronized internal fun capturePhoneSkillOrigin(): PhoneSkillOrigin? =
          if (phase == Phase.RUNNING && !runSafe && !resetting && stopGen < runGen &&
              phoneSkillStoppedGeneration < runGen) PhoneSkillOrigin(this, runGen, installer.rootfs) else null
-@@ -387,6 +461,221 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+@@ -387,6 +479,221 @@ class RuntimeController private constructor(private val app: Context) : DshProce
          }
      }
  
@@ -23736,7 +23816,7 @@ index 57e1916e0..247c7d0c1 100644
      /** User-selected phone draft only. Lock order: Controller -> write; no IO under either. */
      internal fun savePhoneSkill(write: PhoneSkillWrite, onDone: (PhoneSkillInstallResult) -> Unit) {
          val origin = capturePhoneSkillOrigin()?.let(write::bindSaveOrigin)
-@@ -416,6 +705,19 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+@@ -416,6 +723,19 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                      PhoneSkillBundleInstaller.Result.Refused.CONFLICT -> PhoneSkillInstallResult.Refused.CONFLICT
                      PhoneSkillBundleInstaller.Result.Refused.IO, PhoneSkillBundleInstaller.Result.Refused.INVALID -> PhoneSkillInstallResult.Refused.IO
                  }
@@ -23756,7 +23836,7 @@ index 57e1916e0..247c7d0c1 100644
              } finally {
                  // Physical completion precedes any UI callback. A permit already consumed is
                  // not proof of zero publication when the operation fails without a result.
-@@ -581,10 +883,17 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+@@ -581,10 +901,18 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                  p.start(env, if (storage) PhoneStorage.binds() else emptyList(), safe, phone, direct.requested, direct.failed, searchOverlay, authOverlay, speechOverlay,
                      tawcEngine = tawc.saved == true, tawcFailed = tawc.failed) { actualDirect ->
                      // SafeMode.prepare writes its own briefing; leave the original home untouched.
@@ -23773,6 +23853,7 @@ index 57e1916e0..247c7d0c1 100644
 +                            // 启动时也要按当前开关重建规则段：不然每次引擎重启都会把流式规则抹掉，
 +                            // 只有拨开关那一刻才加回来（真机实测：重开 App 后规则消失）。
 +                            streaming = streamingReplies(),
++                            streamingText = streamingRulesText(),
 +                        )
 +                    }
                  }
@@ -112697,7 +112778,7 @@ index 5d20631f1..a0761fe5b 100644
      ..writeln('> App 写在引擎里的环境快照，给排查问题用；已脱敏。生成时间：${_time(s.at)}。')
      ..writeln();
 diff --git a/app/lib/l10n/app_en.arb b/app/lib/l10n/app_en.arb
-index e1de71256..e09f37a96 100644
+index e1de71256..2f6fa0bd8 100644
 --- a/app/lib/l10n/app_en.arb
 +++ b/app/lib/l10n/app_en.arb
 @@ -3,8 +3,8 @@
@@ -114019,7 +114100,7 @@ index e1de71256..e09f37a96 100644
    "speechCallPause": "Pause before she answers",
    "speechCallPauseQuick": "Short",
    "speechCallPauseNormal": "Medium",
-@@ -5756,14 +6010,70 @@
+@@ -5756,14 +6010,77 @@
    "speechCallVisualRing": "Ring",
    "speechCallVisualMono": "Line",
    "speechCallVisualGlass": "Orb",
@@ -114060,6 +114141,13 @@ index e1de71256..e09f37a96 100644
 +  "globalRulesEdit": "Rules text (the AGENTS.md the engine reads)",
 +  "globalRulesSave": "Save",
 +  "globalRulesReload": "Reload",
++  "streamingRulesTitle": "Streaming rules",
++  "streamingRulesHint": "The block written into AGENTS.md while the switch is on. Applies immediately.",
++  "streamingRulesCustom": "Customised",
++  "streamingRulesBuiltin": "Built-in default",
++  "streamingRulesReset": "Reset to default",
++  "streamingRulesSaved": "Streaming rules saved",
++  "streamingRulesResetDone": "Back to the built-in default",
 +  "globalRulesSaved": "Written to the global rules file",
 +  "globalRulesFailed": "Not saved; check that the local engine is installed",
 +  "globalRulesLoading": "Loading…",
@@ -114093,7 +114181,7 @@ index e1de71256..e09f37a96 100644
    "hubStartPage": "Start page",
    "hubChatSuggestions": "Chat suggestions",
    "hubChatSuggestionsHint": "Show chat suggestions on the start page",
-@@ -5772,7 +6082,7 @@
+@@ -5772,7 +6089,7 @@
    "phoneStartupFailureStoppingDetail": "Startup failed; stopping. {reason}",
    "phoneStartupTokenTimeout": "Startup timed out: no startup token arrived within 180 seconds. Check the logs.",
    "phoneStartupPortNotReady": "The startup token arrived, but the local service port did not become ready. Check the logs.",
@@ -114102,7 +114190,7 @@ index e1de71256..e09f37a96 100644
    "stateStoragePermission": "No storage permission to save to Downloads",
    "stateDiagnosticsStorageFull": "Not enough storage to create the diagnostics bundle",
    "stateDiagnosticsExportFailed": "Couldn’t export diagnostics bundle",
-@@ -5866,7 +6176,7 @@
+@@ -5866,7 +6183,7 @@
    "stateArtifactText": "Text",
    "stateArtifactFile": "File",
    "statePrivateKeyTooLarge": "File is too large to be a private key",
@@ -114111,7 +114199,7 @@ index e1de71256..e09f37a96 100644
    "stateBotOperationFailed": "Couldn’t finish. Try again.",
    "stateBotMissing": "This host doesn’t have DS Bot",
    "stateHostAuthFailed": "Host authentication failed",
-@@ -5961,7 +6271,7 @@
+@@ -5961,7 +6278,7 @@
    "stateLoading": "Loading",
    "stateInventoryWaiting": "Waiting for dependencies",
    "stateInventoryConditional": "Conditional",
@@ -114120,7 +114208,7 @@ index e1de71256..e09f37a96 100644
    "stateBundleHeadless": "Headless",
    "stateConfigFile": "Configuration file",
    "stateGoalEmpty": "Goal can’t be empty",
-@@ -5985,10 +6295,10 @@
+@@ -5985,10 +6302,10 @@
    "stateRegistryDefault": "Default registry",
    "stateRegistryNpm": "Official npm registry",
    "stateRegistryMirror": "npmmirror mirror",
@@ -114133,7 +114221,7 @@ index e1de71256..e09f37a96 100644
    "statePluginNetworkFailed": "Can’t connect",
    "statePluginSourceUnreachable": "Can’t reach the plugin’s source website",
    "statePluginDownloadTimeout": "Download timed out",
-@@ -6125,8 +6435,8 @@
+@@ -6125,8 +6442,8 @@
    "stateGoalActionOffline": "{action}: Can’t reach the engine",
    "stateHostRemoteLabel": "{name} · Remote",
    "stateMarketHttpError": "Can’t open the plugin catalog (HTTP {status})",
@@ -114144,7 +114232,7 @@ index e1de71256..e09f37a96 100644
    "statePluginRegistryUnreachable": "Can’t reach the registry",
    "statePluginNamedRegistryUnreachable": "Can’t reach the registry ({registry})",
    "statePluginBuildsPending": "Needs approval: {builds}",
-@@ -6137,7 +6447,7 @@
+@@ -6137,7 +6454,7 @@
    "stateSafeSuspectPlugins": "{what}, suspected plugins: {plugins}",
    "stateSafePreflightFailed": "{what}, startup checks failed: {checks}",
    "stateListSeparator": ", ",
@@ -114153,7 +114241,7 @@ index e1de71256..e09f37a96 100644
    "stateScheduleCreatePrompt": "Create automation “{title}”: {rule}.\nCall schedule_create exactly once, using these arguments unchanged. Don’t run the task now.\n\n```json\n{args}\n```",
    "stateActionReason": "{action}: {reason}",
    "stateAlertPreviewRun": "Run: {value}",
-@@ -6157,15 +6467,15 @@
+@@ -6157,15 +6474,15 @@
    "systemActionsSubtitle": "Let the AI open apps and system pages for you. Turn it off anytime",
    "systemActionsReady": "On",
    "systemActionsWaitingEngine": "On, waiting for the local engine",
@@ -114172,7 +114260,7 @@ index e1de71256..e09f37a96 100644
    "systemActionsCanTitle": "What it can do",
    "systemActionsCanOpen": "Open an app or link",
    "systemActionsCanOpenHint": "Apps by package name, not by display name",
-@@ -6199,7 +6509,7 @@
+@@ -6199,7 +6516,7 @@
    "systemActionsDisclosureWhatTitle": "What it does",
    "systemActionsDisclosureWhatBody": "Opens apps or links, opens the calendar, dialer, share and navigation pages, sends notifications, writes the clipboard and hands steps back to you. Where this version has system reminders, it can also set alarms and timers.",
    "systemActionsDisclosureWhenTitle": "When",
@@ -114181,7 +114269,7 @@ index e1de71256..e09f37a96 100644
    "systemActionsDisclosureWhoTitle": "Who gets what",
    "systemActionsDisclosureWhoBody": "The outcome goes back into the chat and to the model you picked.",
    "systemActionsDisclosureNeverTitle": "What it never does",
-@@ -6207,7 +6517,7 @@
+@@ -6207,7 +6524,7 @@
    "systemActionsDisclosureStopTitle": "How to stop",
    "systemActionsDisclosureStopBody": "Turn it off here anytime. A hand-back prompt has a Stop button.",
    "systemActionsHandoffTitle": "Your turn",
@@ -114190,7 +114278,7 @@ index e1de71256..e09f37a96 100644
    "systemActionsHandoffFailed": "That didn't count. If the prompt is still here, press it again",
    "systemActionsResultOpened": "The page opened. Whether the job got done there isn't known.",
    "systemActionsResultContinued": "You pressed Continue. That only says you confirmed, not that anything in another app finished.",
-@@ -6216,7 +6526,7 @@
+@@ -6216,7 +6533,7 @@
    "systemActionsResultClipboard": "The text is on the clipboard.",
    "systemActionsResultUnknownDetail": "The system call may have gone out and the outcome is unknown. It won't be retried, so check for yourself.",
    "systemActionsResultUnsupported": "HarmonyOS doesn't support this action. Nothing ran.",
@@ -114199,7 +114287,7 @@ index e1de71256..e09f37a96 100644
    "systemActionsResultUnavailable": "System actions are off or can't connect right now. Nothing ran. See Settings > System actions.",
    "systemActionsResultStopped": "Stopped.",
    "systemActionsResultTimeout": "Timed out with no outcome.",
-@@ -6553,7 +6863,7 @@
+@@ -6553,7 +6870,7 @@
    "tavernStorybookShare": "Share the image",
    "tavernStorybookEarlier": "{count, plural, =1{1 earlier line is} other{{count} earlier lines are}} left out of the image; export the e-book for all of it.",
    "tavernStorybookEarlierShort": "… {count, plural, =1{1 line} other{{count} lines}} before this …",
@@ -114208,7 +114296,7 @@ index e1de71256..e09f37a96 100644
    "tavernStorybookContents": "Contents",
    "tavernStorybookChapter": "Chapter {n}",
    "tavernStorybookSaved": "Saved to photos",
-@@ -7382,17 +7692,17 @@
+@@ -7382,17 +7699,17 @@
    "updateFreeSpaceRetry": "Free up space and try again.",
    "updateSpaceRequired": "About {size} of free space needed. Free up space and try again.",
    "updateSettingsOpenFailed": "Couldn’t open system settings",
@@ -114230,7 +114318,7 @@ index e1de71256..e09f37a96 100644
    "updateIncompatible": "Incompatible with this phone",
    "updateIncompatibleMessage": "The package’s required Android version or processor architecture doesn’t match your phone.",
    "updatePackageCorrupt": "Package is damaged",
-@@ -7407,7 +7717,7 @@
+@@ -7407,7 +7724,7 @@
    "updateNewVersionFound": "New version available",
    "updateReleaseNotes": "What’s new",
    "updateNoReleaseNotes": "No release notes for this version.",
@@ -114239,7 +114327,7 @@ index e1de71256..e09f37a96 100644
    "updateNoCompatiblePackage": "No package for this phone",
    "updateDownloading": "Downloading",
    "updateDownloadSource": "Via {source}",
-@@ -7418,7 +7728,7 @@
+@@ -7418,7 +7735,7 @@
    "updateConfirmInstallNote": "Confirm installation in the system prompt",
    "updatePackageDownloaded": "Package downloaded",
    "updateReadyToInstall": "Verified and ready to install.",
@@ -114248,7 +114336,7 @@ index e1de71256..e09f37a96 100644
    "updateAllowInstallMessage": "Turn on “Install unknown apps” in system settings. Installation resumes when you return.",
    "updateOpenReleasePage": "Open release page",
    "updateUpdateNow": "Update now",
-@@ -7440,10 +7750,10 @@
+@@ -7440,10 +7757,10 @@
    "updateNoPackage": "No package for this release yet. Check the release page.",
    "updateDownloadingPercent": "Downloading {percent}%",
    "usageStatsTitle": "Send anonymous usage stats",
@@ -114261,7 +114349,7 @@ index e1de71256..e09f37a96 100644
    "usageUpgradeLearn": "Learn more",
    "usageUpgradeOff": "Turn off",
    "viewArtifactSaved": "Saved to {value}",
-@@ -7485,7 +7795,7 @@
+@@ -7485,7 +7802,7 @@
    "viewBalanceChecking": "Checking balance…",
    "viewBalanceCheckFailed": "Can’t check balance right now",
    "viewBalanceNoAlert": "Off",
@@ -114270,7 +114358,7 @@ index e1de71256..e09f37a96 100644
    "viewBalanceTurnOff": "Turn off",
    "viewBalanceBelow": "Below {value}",
    "viewBalanceAlert": "Low balance alert",
-@@ -7616,7 +7926,7 @@
+@@ -7616,7 +7933,7 @@
    "viewTipSettingsSearch": "Long-press Settings in the sidebar to search settings",
    "viewTipQuickPanel": "Swipe left on a chat to open the quick panel",
    "viewTipFolderNewChat": "Long-press a folder in the sidebar to start a chat inside it",
@@ -114279,7 +114367,7 @@ index e1de71256..e09f37a96 100644
    "viewTipPasteImage": "Screenshots and stickers from your keyboard can go straight into the composer",
    "viewTipLauncher": "Long-press the app icon to ask by voice or start a new chat",
    "viewTipPetBubble": "When the pet pops a bubble, tap it to jump to the chat that's waiting",
-@@ -7625,7 +7935,7 @@
+@@ -7625,7 +7942,7 @@
    "viewTipImageZoom": "In the image viewer, double-tap or pinch to zoom; long-press to save",
    "viewTipQueuedRecall": "A queued message can be pulled back into the composer to edit",
    "viewTipKeyboard": "With a keyboard: Ctrl+Enter sends, Esc twice stops",
@@ -114288,7 +114376,7 @@ index e1de71256..e09f37a96 100644
    "viewTipShareSelect": "When sharing a chat, long-press and slide to pick several messages at once",
    "viewTipChartDrag": "Drag across a chart in a reply to read each point",
    "viewTipCopyPath": "Long-press a file in a changes card to copy its path",
-@@ -7695,7 +8005,7 @@
+@@ -7695,7 +8012,7 @@
    "viewModelManageProviders": "Manage providers",
    "viewContinuePrompt": "Continue the chat attached here:",
    "viewContinueRange": "Turns {first}–{second} of {third, plural, =1{1 turn} other{{third} turns}}",
@@ -114297,7 +114385,7 @@ index e1de71256..e09f37a96 100644
    "viewContinueUser": "\n## User\n\n",
    "viewImageCount": "{count, plural, =1{1 image} other{{count} images}}",
    "viewContinueAttachments": "\n(Attachments: {value})\n",
-@@ -7711,11 +8021,11 @@
+@@ -7711,11 +8028,11 @@
    "viewShareNoPermission": "No storage permission. Couldn’t save.",
    "viewShareOpenFailed": "Couldn’t open share sheet",
    "viewShareLinkFailed": "Couldn’t create link. Try again later.",
@@ -114311,7 +114399,7 @@ index e1de71256..e09f37a96 100644
    "viewShareWebHint": "Opens in any browser, even offline",
    "viewShareMarkdownHint": "Plain text, readable anywhere",
    "viewShareLinkHint": "End-to-end encrypted. The server can’t see your content.",
-@@ -7753,8 +8063,8 @@
+@@ -7753,8 +8070,8 @@
    "viewTemplateGlass": "Glass",
    "viewTemplateCard": "Card",
    "viewShareProjectQr": "Project QR code",
@@ -114322,7 +114410,7 @@ index e1de71256..e09f37a96 100644
    "viewShareSteps": "{count, plural, =1{1 step} other{{count} steps}}",
    "viewShareWebSearch": "Web search",
    "viewShareOpenPage": "Open web page",
-@@ -7932,6 +8242,7 @@
+@@ -7932,6 +8249,7 @@
    "wallpaperBlur": "Blur",
    "wallpaperLighten": "Lighten",
    "wallpaperDim": "Dim",
@@ -114330,7 +114418,7 @@ index e1de71256..e09f37a96 100644
    "wallpaperReplace": "Replace picture",
    "wallpaperPreview": "Preview",
    "wallpaperFooter": "Shown on home, in chats and in the drawer. Lighten applies in light mode, Dim in dark mode; text always stays clear. PNG, JPEG or WebP, up to 15 MB.",
-@@ -8018,7 +8329,7 @@
+@@ -8018,7 +8336,7 @@
    "workshopAbout": "About",
    "workshopNoDescription": "The author didn't write a description.",
    "workshopSource": "Source",
@@ -114340,7 +114428,7 @@ index e1de71256..e09f37a96 100644
    "workshopUpdateTo": "Update to {version}",
    "workshopInstalledWithdrawn": "The version you installed has been withdrawn. It still works; update if a newer version is listed, otherwise consider removing it.",
 diff --git a/app/lib/l10n/app_zh.arb b/app/lib/l10n/app_zh.arb
-index ec1a316d1..68e8bb153 100644
+index ec1a316d1..e723953b7 100644
 --- a/app/lib/l10n/app_zh.arb
 +++ b/app/lib/l10n/app_zh.arb
 @@ -3,8 +3,8 @@
@@ -115959,7 +116047,7 @@ index ec1a316d1..68e8bb153 100644
    "speechCallPause": "停顿多久算说完",
    "speechCallPauseQuick": "快",
    "speechCallPauseNormal": "适中",
-@@ -11221,8 +11677,64 @@
+@@ -11221,8 +11677,71 @@
    "speechCallVisualRing": "光环",
    "speechCallVisualMono": "细线",
    "speechCallVisualGlass": "光球",
@@ -115999,6 +116087,13 @@ index ec1a316d1..68e8bb153 100644
 +  "globalRulesEdit": "全局规则正文（引擎实际读取的 AGENTS.md）",
 +  "globalRulesSave": "保存并生效",
 +  "globalRulesReload": "重新读取",
++  "streamingRulesTitle": "流式规则",
++  "streamingRulesHint": "开关打开时写进 AGENTS.md 的那段。改完立刻生效。",
++  "streamingRulesCustom": "已自定义",
++  "streamingRulesBuiltin": "内置默认",
++  "streamingRulesReset": "恢复默认",
++  "streamingRulesSaved": "流式规则已保存并生效",
++  "streamingRulesResetDone": "已恢复内置默认",
 +  "globalRulesSaved": "已写入全局规则文件",
 +  "globalRulesFailed": "没保存成功，检查本机引擎是否已安装",
 +  "globalRulesLoading": "读取中…",
@@ -116025,7 +116120,7 @@ index ec1a316d1..68e8bb153 100644
    "@starPromptTitle": {
      "description": "The star prompt's first line. hours is the whole hours of use so far, rounded down; 0 is half an hour (the first ask comes after 30 minutes). The word joiner keeps the ~ on the line of the word before it.",
      "placeholders": {
-@@ -11236,7 +11748,7 @@
+@@ -11236,7 +11755,7 @@
    "starPromptStar": "去 GitHub 点 Star",
    "starPromptDone": "已经点过啦",
    "starPromptLater": "下次再说",
@@ -116034,7 +116129,7 @@ index ec1a316d1..68e8bb153 100644
    "hubStartPage": "起始页",
    "hubChatSuggestions": "聊天建议",
    "hubChatSuggestionsHint": "显示起始页的聊天建议",
-@@ -11252,7 +11764,7 @@
+@@ -11252,7 +11771,7 @@
    },
    "phoneStartupTokenTimeout": "启动等待已超时（180 秒内未收到启动标记），请查看日志",
    "phoneStartupPortNotReady": "已收到启动标记，但本机服务端口尚未就绪，请查看日志",
@@ -116043,7 +116138,7 @@ index ec1a316d1..68e8bb153 100644
    "stateStoragePermission": "没有存储权限，存不进「下载」",
    "stateDiagnosticsStorageFull": "存储空间不足，没能生成诊断包",
    "stateDiagnosticsExportFailed": "没能导出诊断包",
-@@ -11346,7 +11858,7 @@
+@@ -11346,7 +11865,7 @@
    "stateArtifactText": "文本",
    "stateArtifactFile": "文件",
    "statePrivateKeyTooLarge": "文件太大，不像是私钥",
@@ -116052,7 +116147,7 @@ index ec1a316d1..68e8bb153 100644
    "stateBotOperationFailed": "没能完成操作，再试一次",
    "stateBotMissing": "这台主机没有 DS Bot",
    "stateHostAuthFailed": "没能通过主机的验证",
-@@ -11441,7 +11953,7 @@
+@@ -11441,7 +11960,7 @@
    "stateLoading": "加载中",
    "stateInventoryWaiting": "等待依赖",
    "stateInventoryConditional": "条件启用",
@@ -116061,7 +116156,7 @@ index ec1a316d1..68e8bb153 100644
    "stateBundleHeadless": "无界面运行",
    "stateConfigFile": "配置文件",
    "stateGoalEmpty": "目标不能为空",
-@@ -11465,10 +11977,10 @@
+@@ -11465,10 +11984,10 @@
    "stateRegistryDefault": "默认安装源",
    "stateRegistryNpm": "npm 官方源",
    "stateRegistryMirror": "npmmirror 镜像",
@@ -116074,7 +116169,7 @@ index ec1a316d1..68e8bb153 100644
    "statePluginNetworkFailed": "网络连不上",
    "statePluginSourceUnreachable": "连不上插件源码所在的网站",
    "statePluginDownloadTimeout": "下载超时",
-@@ -11491,7 +12003,7 @@
+@@ -11491,7 +12010,7 @@
    "statePluginBuildApproval": "构建脚本等待允许",
    "statePluginAlreadyInstalled": "已经装过了",
    "statePluginUninstallFirst": "换版本需先卸载",
@@ -116083,7 +116178,7 @@ index ec1a316d1..68e8bb153 100644
    "statePluginNoEntry": "这个包没有插件入口，已撤销安装",
    "statePluginInUse": "插件正在被使用",
    "statePluginHasDependents": "有其他插件依赖它",
-@@ -11855,7 +12367,7 @@
+@@ -11855,7 +12374,7 @@
        }
      }
    },
@@ -116092,7 +116187,7 @@ index ec1a316d1..68e8bb153 100644
    "@statePluginRuntimeIncompatible": {
      "placeholders": {
        "version": {
-@@ -11863,7 +12375,7 @@
+@@ -11863,7 +12382,7 @@
        }
      }
    },
@@ -116101,7 +116196,7 @@ index ec1a316d1..68e8bb153 100644
    "@statePluginRequiredVersion": {
      "placeholders": {
        "wanted": {
-@@ -11952,7 +12464,7 @@
+@@ -11952,7 +12471,7 @@
      }
    },
    "stateListSeparator": "、",
@@ -116110,7 +116205,7 @@ index ec1a316d1..68e8bb153 100644
    "@stateSafeRepairPrompt": {
      "placeholders": {
        "what": {
-@@ -12047,15 +12559,15 @@
+@@ -12047,15 +12566,15 @@
    "systemActionsSubtitle": "让 AI 帮你打开应用和系统页面，随时可以关",
    "systemActionsReady": "已开启",
    "systemActionsWaitingEngine": "已开启，等本机引擎启动",
@@ -116129,7 +116224,7 @@ index ec1a316d1..68e8bb153 100644
    "systemActionsCanTitle": "能做的",
    "systemActionsCanOpen": "打开应用或链接",
    "systemActionsCanOpenHint": "应用要写包名，不能按名字找",
-@@ -12089,7 +12601,7 @@
+@@ -12089,7 +12608,7 @@
    "systemActionsDisclosureWhatTitle": "能做什么",
    "systemActionsDisclosureWhatBody": "打开应用或链接，打开日历、拨号、分享、导航界面，发通知，写剪贴板，把步骤交还给你。这个版本开通了系统提醒时，还能设闹钟和计时器。",
    "systemActionsDisclosureWhenTitle": "什么时候做",
@@ -116138,7 +116233,7 @@ index ec1a316d1..68e8bb153 100644
    "systemActionsDisclosureWhoTitle": "发给谁",
    "systemActionsDisclosureWhoBody": "动作的结果会回到对话，发给你选的模型。",
    "systemActionsDisclosureNeverTitle": "不会做什么",
-@@ -12097,7 +12609,7 @@
+@@ -12097,7 +12616,7 @@
    "systemActionsDisclosureStopTitle": "怎么停",
    "systemActionsDisclosureStopBody": "随时在这里关掉。交还提示可以点停止。",
    "systemActionsHandoffTitle": "轮到你来操作",
@@ -116147,7 +116242,7 @@ index ec1a316d1..68e8bb153 100644
    "systemActionsHandoffFailed": "这次没算上，提示如果还在可以再点一次",
    "systemActionsResultOpened": "已打开界面，还没确认里面的事办完。",
    "systemActionsResultContinued": "你点了继续。这只说明你确认了，不代表其他应用里的操作完成了。",
-@@ -12106,7 +12618,7 @@
+@@ -12106,7 +12625,7 @@
    "systemActionsResultClipboard": "文字已写入剪贴板。",
    "systemActionsResultUnknownDetail": "系统调用可能已经发出，结果未知。不会自动重试，请自己看一下实际状态。",
    "systemActionsResultUnsupported": "鸿蒙版不支持这个动作，没有执行。",
@@ -116156,7 +116251,7 @@ index ec1a316d1..68e8bb153 100644
    "systemActionsResultUnavailable": "系统操作没开或暂时连不上，没有执行。到「设置 → 系统操作」看看。",
    "systemActionsResultStopped": "已停止。",
    "systemActionsResultTimeout": "等待超时，没有结果。",
-@@ -12789,7 +13301,7 @@
+@@ -12789,7 +13308,7 @@
        }
      }
    },
@@ -116165,7 +116260,7 @@ index ec1a316d1..68e8bb153 100644
    "tavernStorybookContents": "目录",
    "tavernStorybookChapter": "第 {n} 章",
    "@tavernStorybookChapter": {
-@@ -14579,17 +15091,17 @@
+@@ -14579,17 +15098,17 @@
      }
    },
    "updateSettingsOpenFailed": "没能打开系统设置",
@@ -116187,7 +116282,7 @@ index ec1a316d1..68e8bb153 100644
    "updateIncompatible": "和这台手机不兼容",
    "updateIncompatibleMessage": "安装包要求的系统版本或处理器架构和手机不符。",
    "updatePackageCorrupt": "安装包已损坏",
-@@ -14628,7 +15140,7 @@
+@@ -14628,7 +15147,7 @@
    "updateNewVersionFound": "发现新版本",
    "updateReleaseNotes": "更新内容",
    "updateNoReleaseNotes": "这个版本没有写更新说明。",
@@ -116196,7 +116291,7 @@ index ec1a316d1..68e8bb153 100644
    "updateNoCompatiblePackage": "没有适合本机的安装包",
    "updateDownloading": "正在下载",
    "updateDownloadSource": "经由 {source}",
-@@ -14646,7 +15158,7 @@
+@@ -14646,7 +15165,7 @@
    "updateConfirmInstallNote": "在系统弹窗里确认安装",
    "updatePackageDownloaded": "安装包已下载",
    "updateReadyToInstall": "校验通过，可以安装了。",
@@ -116205,7 +116300,7 @@ index ec1a316d1..68e8bb153 100644
    "updateAllowInstallMessage": "在系统设置里打开「安装未知应用」，回来后自动继续。",
    "updateOpenReleasePage": "打开发布页",
    "updateUpdateNow": "立即更新",
-@@ -14655,7 +15167,7 @@
+@@ -14655,7 +15174,7 @@
    "updateSystemInstallerFailed": "没能打开系统安装器",
    "updateExportApk": "导出安装包",
    "updateExportApkTitle": "导出安装包？",
@@ -116214,7 +116309,7 @@ index ec1a316d1..68e8bb153 100644
    "updateExportApkDone": "已存到 下载/{path}",
    "@updateExportApkDone": {
      "placeholders": {
-@@ -14689,10 +15201,10 @@
+@@ -14689,10 +15208,10 @@
      }
    },
    "usageStatsTitle": "发送匿名使用统计",
@@ -116227,7 +116322,7 @@ index ec1a316d1..68e8bb153 100644
    "usageUpgradeLearn": "了解",
    "usageUpgradeOff": "关闭",
    "viewArtifactSaved": "已存到 {value}",
-@@ -15392,7 +15904,7 @@
+@@ -15392,7 +15911,7 @@
    "viewTipSettingsSearch": "长按侧栏的设置键，可以直接搜索设置项",
    "viewTipQuickPanel": "在对话页向左滑，打开快捷入口",
    "viewTipFolderNewChat": "长按侧栏的文件夹，可以直接在里面开新对话",
@@ -116236,7 +116331,7 @@ index ec1a316d1..68e8bb153 100644
    "viewTipPasteImage": "输入法里的截图和贴图，可以直接贴进输入框",
    "viewTipLauncher": "长按桌面图标，可以直接语音提问或开新对话",
    "viewTipPetBubble": "宠物冒泡时点一下，就跳到等你的那个对话",
-@@ -15401,7 +15913,7 @@
+@@ -15401,7 +15920,7 @@
    "viewTipImageZoom": "看图时双击放大、双指缩放，长按可以保存",
    "viewTipQueuedRecall": "排队中的消息可以撤回到输入框再改",
    "viewTipKeyboard": "接了键盘：Ctrl+Enter 发送，连按两次 Esc 停止",
@@ -116245,7 +116340,7 @@ index ec1a316d1..68e8bb153 100644
    "viewTipShareSelect": "分享对话时长按再滑动，可以一次选中多条消息",
    "viewTipChartDrag": "回复里的图表可以左右拖动，看每个点的数值",
    "viewTipCopyPath": "改动卡里长按某个文件，可以复制它的路径",
-@@ -15571,7 +16083,7 @@
+@@ -15571,7 +16090,7 @@
        }
      }
    },
@@ -116254,7 +116349,7 @@ index ec1a316d1..68e8bb153 100644
    "@viewContinueHeader": {
      "placeholders": {
        "value": {
-@@ -15608,7 +16120,7 @@
+@@ -15608,7 +16127,7 @@
    "viewShareNoPermission": "没有存储权限，没能保存",
    "viewShareOpenFailed": "没能打开分享",
    "viewShareLinkFailed": "没能生成链接，稍后再试",
@@ -116263,7 +116358,7 @@ index ec1a316d1..68e8bb153 100644
    "@viewShareLinkText": {
      "placeholders": {
        "first": {
-@@ -15636,7 +16148,7 @@
+@@ -15636,7 +16155,7 @@
        }
      }
    },
@@ -116272,7 +116367,7 @@ index ec1a316d1..68e8bb153 100644
    "viewShareWebHint": "任何浏览器都能打开，不用联网",
    "viewShareMarkdownHint": "纯文本，随处可读",
    "viewShareLinkHint": "端到端加密，服务器看不到内容",
-@@ -15719,8 +16231,8 @@
+@@ -15719,8 +16238,8 @@
    "viewTemplateGlass": "玻璃",
    "viewTemplateCard": "卡片",
    "viewShareProjectQr": "项目主页二维码",
@@ -116283,7 +116378,7 @@ index ec1a316d1..68e8bb153 100644
    "viewShareSteps": "{count} 步",
    "@viewShareSteps": {
      "placeholders": {
-@@ -15740,7 +16252,7 @@
+@@ -15740,7 +16259,7 @@
    "viewShareWorkflow": "工作流",
    "viewSharePlugin": "调用插件",
    "viewShareStars": "星标",
@@ -116292,7 +116387,7 @@ index ec1a316d1..68e8bb153 100644
    "@viewSharePluginTitle": {
      "placeholders": {
        "value": {
-@@ -16257,6 +16769,7 @@
+@@ -16257,6 +16776,7 @@
    "wallpaperBlur": "模糊",
    "wallpaperLighten": "提亮",
    "wallpaperDim": "压暗",
@@ -116300,7 +116395,7 @@ index ec1a316d1..68e8bb153 100644
    "wallpaperReplace": "更换图片",
    "wallpaperPreview": "预览",
    "wallpaperFooter": "用于首页、对话和抽屉。提亮在浅色模式、压暗在深色模式下各自生效，文字始终清晰。PNG、JPEG、WebP，15 MB 以内",
-@@ -16275,7 +16788,7 @@
+@@ -16275,7 +16795,7 @@
    "wallpaperSampleNote": "傍晚降温明显，带一件薄外套。",
    "wallpaperSampleTool": "查了 3 个天气来源",
    "searchKwWallpaper": "背景,背景图,聊天背景,自定义背景,换背景,模糊,壁纸图片",
@@ -116309,7 +116404,7 @@ index ec1a316d1..68e8bb153 100644
    "webSshAppOnly": "经 SSH 隧道的地址只能在 App 内打开",
    "webRelayUnavailable": "经 DSH Remote 中转时打不开网页版，请在那台电脑上打开",
    "webSshHost": "SSH 主机",
-@@ -16364,7 +16877,7 @@
+@@ -16364,7 +16884,7 @@
    "workshopAbout": "简介",
    "workshopNoDescription": "作者没有写简介。",
    "workshopSource": "来源",
@@ -116319,7 +116414,7 @@ index ec1a316d1..68e8bb153 100644
      "placeholders": {
        "version": {
 diff --git a/app/lib/l10n/gen/app_localizations.dart b/app/lib/l10n/gen/app_localizations.dart
-index 05ad2de78..295383f68 100644
+index 05ad2de78..589e39fab 100644
 --- a/app/lib/l10n/gen/app_localizations.dart
 +++ b/app/lib/l10n/gen/app_localizations.dart
 @@ -113,13 +113,13 @@ abstract class L10n {
@@ -119378,7 +119473,7 @@ index 05ad2de78..295383f68 100644
    /// No description provided for @speechCallPause.
    ///
    /// In zh, this message translates to:
-@@ -34628,16 +36152,352 @@ abstract class L10n {
+@@ -34628,16 +36152,394 @@ abstract class L10n {
    /// **'光球'**
    String get speechCallVisualGlass;
  
@@ -119592,6 +119687,48 @@ index 05ad2de78..295383f68 100644
 +  /// **'重新读取'**
 +  String get globalRulesReload;
 +
++  /// No description provided for @streamingRulesTitle.
++  ///
++  /// In zh, this message translates to:
++  /// **'流式规则'**
++  String get streamingRulesTitle;
++
++  /// No description provided for @streamingRulesHint.
++  ///
++  /// In zh, this message translates to:
++  /// **'开关打开时写进 AGENTS.md 的那段。改完立刻生效。'**
++  String get streamingRulesHint;
++
++  /// No description provided for @streamingRulesCustom.
++  ///
++  /// In zh, this message translates to:
++  /// **'已自定义'**
++  String get streamingRulesCustom;
++
++  /// No description provided for @streamingRulesBuiltin.
++  ///
++  /// In zh, this message translates to:
++  /// **'内置默认'**
++  String get streamingRulesBuiltin;
++
++  /// No description provided for @streamingRulesReset.
++  ///
++  /// In zh, this message translates to:
++  /// **'恢复默认'**
++  String get streamingRulesReset;
++
++  /// No description provided for @streamingRulesSaved.
++  ///
++  /// In zh, this message translates to:
++  /// **'流式规则已保存并生效'**
++  String get streamingRulesSaved;
++
++  /// No description provided for @streamingRulesResetDone.
++  ///
++  /// In zh, this message translates to:
++  /// **'已恢复内置默认'**
++  String get streamingRulesResetDone;
++
 +  /// No description provided for @globalRulesSaved.
 +  ///
 +  /// In zh, this message translates to:
@@ -119732,7 +119869,7 @@ index 05ad2de78..295383f68 100644
    String starPromptTitle(int hours);
  
    /// No description provided for @starPromptBody.
-@@ -34673,7 +36533,7 @@ abstract class L10n {
+@@ -34673,7 +36575,7 @@ abstract class L10n {
    /// No description provided for @starSettingsTitle.
    ///
    /// In zh, this message translates to:
@@ -119741,7 +119878,7 @@ index 05ad2de78..295383f68 100644
    String get starSettingsTitle;
  
    /// No description provided for @hubStartPage.
-@@ -34727,7 +36587,7 @@ abstract class L10n {
+@@ -34727,7 +36629,7 @@ abstract class L10n {
    /// No description provided for @stateDiagnosticsSubject.
    ///
    /// In zh, this message translates to:
@@ -119750,7 +119887,7 @@ index 05ad2de78..295383f68 100644
    String get stateDiagnosticsSubject;
  
    /// No description provided for @stateStoragePermission.
-@@ -35291,7 +37151,7 @@ abstract class L10n {
+@@ -35291,7 +37193,7 @@ abstract class L10n {
    /// No description provided for @stateBotTeamBusy.
    ///
    /// In zh, this message translates to:
@@ -119759,7 +119896,7 @@ index 05ad2de78..295383f68 100644
    String get stateBotTeamBusy;
  
    /// No description provided for @stateBotOperationFailed.
-@@ -35861,7 +37721,7 @@ abstract class L10n {
+@@ -35861,7 +37763,7 @@ abstract class L10n {
    /// No description provided for @stateBundleBuiltIn.
    ///
    /// In zh, this message translates to:
@@ -119768,7 +119905,7 @@ index 05ad2de78..295383f68 100644
    String get stateBundleBuiltIn;
  
    /// No description provided for @stateBundleHeadless.
-@@ -36005,7 +37865,7 @@ abstract class L10n {
+@@ -36005,7 +37907,7 @@ abstract class L10n {
    /// No description provided for @statePluginIncompatible.
    ///
    /// In zh, this message translates to:
@@ -119777,7 +119914,7 @@ index 05ad2de78..295383f68 100644
    String get statePluginIncompatible;
  
    /// No description provided for @statePluginInstallCancelled.
-@@ -36023,7 +37883,7 @@ abstract class L10n {
+@@ -36023,7 +37925,7 @@ abstract class L10n {
    /// No description provided for @statePluginIncompatibleTitle.
    ///
    /// In zh, this message translates to:
@@ -119786,7 +119923,7 @@ index 05ad2de78..295383f68 100644
    String get statePluginIncompatibleTitle;
  
    /// No description provided for @statePluginNetworkFailed.
-@@ -36161,7 +38021,7 @@ abstract class L10n {
+@@ -36161,7 +38063,7 @@ abstract class L10n {
    /// No description provided for @statePluginInvalid.
    ///
    /// In zh, this message translates to:
@@ -119795,7 +119932,7 @@ index 05ad2de78..295383f68 100644
    String get statePluginInvalid;
  
    /// No description provided for @statePluginNoEntry.
-@@ -36845,13 +38705,13 @@ abstract class L10n {
+@@ -36845,13 +38747,13 @@ abstract class L10n {
    /// No description provided for @statePluginRuntimeIncompatible.
    ///
    /// In zh, this message translates to:
@@ -119811,7 +119948,7 @@ index 05ad2de78..295383f68 100644
    String statePluginRequiredVersion(String wanted, String current);
  
    /// No description provided for @statePluginRegistryUnreachable.
-@@ -36917,7 +38777,7 @@ abstract class L10n {
+@@ -36917,7 +38819,7 @@ abstract class L10n {
    /// No description provided for @stateSafeRepairPrompt.
    ///
    /// In zh, this message translates to:
@@ -119820,7 +119957,7 @@ index 05ad2de78..295383f68 100644
    String stateSafeRepairPrompt(String what);
  
    /// No description provided for @stateScheduleCreatePrompt.
-@@ -37037,7 +38897,7 @@ abstract class L10n {
+@@ -37037,7 +38939,7 @@ abstract class L10n {
    /// No description provided for @systemActionsOffScreen.
    ///
    /// In zh, this message translates to:
@@ -119829,7 +119966,7 @@ index 05ad2de78..295383f68 100644
    String get systemActionsOffScreen;
  
    /// No description provided for @systemActionsConnecting.
-@@ -37079,13 +38939,13 @@ abstract class L10n {
+@@ -37079,13 +38981,13 @@ abstract class L10n {
    /// No description provided for @systemActionsOnScreenTitle.
    ///
    /// In zh, this message translates to:
@@ -119845,7 +119982,7 @@ index 05ad2de78..295383f68 100644
    String get systemActionsOnScreenBody;
  
    /// No description provided for @systemActionsCanTitle.
-@@ -37289,7 +39149,7 @@ abstract class L10n {
+@@ -37289,7 +39191,7 @@ abstract class L10n {
    /// No description provided for @systemActionsDisclosureWhenBody.
    ///
    /// In zh, this message translates to:
@@ -119854,7 +119991,7 @@ index 05ad2de78..295383f68 100644
    String get systemActionsDisclosureWhenBody;
  
    /// No description provided for @systemActionsDisclosureWhoTitle.
-@@ -37337,7 +39197,7 @@ abstract class L10n {
+@@ -37337,7 +39239,7 @@ abstract class L10n {
    /// No description provided for @systemActionsHandoffNote.
    ///
    /// In zh, this message translates to:
@@ -119863,7 +120000,7 @@ index 05ad2de78..295383f68 100644
    String get systemActionsHandoffNote;
  
    /// No description provided for @systemActionsHandoffFailed.
-@@ -37391,7 +39251,7 @@ abstract class L10n {
+@@ -37391,7 +39293,7 @@ abstract class L10n {
    /// No description provided for @systemActionsResultOffScreen.
    ///
    /// In zh, this message translates to:
@@ -119872,7 +120009,7 @@ index 05ad2de78..295383f68 100644
    String get systemActionsResultOffScreen;
  
    /// No description provided for @systemActionsResultUnavailable.
-@@ -39413,7 +41273,7 @@ abstract class L10n {
+@@ -39413,7 +41315,7 @@ abstract class L10n {
    /// No description provided for @tavernStorybookMadeWith.
    ///
    /// In zh, this message translates to:
@@ -119881,7 +120018,7 @@ index 05ad2de78..295383f68 100644
    String get tavernStorybookMadeWith;
  
    /// No description provided for @tavernStorybookContents.
-@@ -44387,7 +46247,7 @@ abstract class L10n {
+@@ -44387,7 +46289,7 @@ abstract class L10n {
    /// No description provided for @updateSettingsOpenFailedMessage.
    ///
    /// In zh, this message translates to:
@@ -119890,7 +120027,7 @@ index 05ad2de78..295383f68 100644
    String get updateSettingsOpenFailedMessage;
  
    /// No description provided for @updateInstallCancelled.
-@@ -44423,13 +46283,13 @@ abstract class L10n {
+@@ -44423,13 +46325,13 @@ abstract class L10n {
    /// No description provided for @updateSignatureMismatchMessage.
    ///
    /// In zh, this message translates to:
@@ -119906,7 +120043,7 @@ index 05ad2de78..295383f68 100644
    String get updateWrongPackage;
  
    /// No description provided for @updateWrongPackageMessage.
-@@ -44447,7 +46307,7 @@ abstract class L10n {
+@@ -44447,7 +46349,7 @@ abstract class L10n {
    /// No description provided for @updateDowngradeBlockedMessage.
    ///
    /// In zh, this message translates to:
@@ -119915,7 +120052,7 @@ index 05ad2de78..295383f68 100644
    String get updateDowngradeBlockedMessage;
  
    /// No description provided for @updateIncompatible.
-@@ -44537,7 +46397,7 @@ abstract class L10n {
+@@ -44537,7 +46439,7 @@ abstract class L10n {
    /// No description provided for @updateInstallKeepsData.
    ///
    /// In zh, this message translates to:
@@ -119924,7 +120061,7 @@ index 05ad2de78..295383f68 100644
    String get updateInstallKeepsData;
  
    /// No description provided for @updateNoCompatiblePackage.
-@@ -44603,7 +46463,7 @@ abstract class L10n {
+@@ -44603,7 +46505,7 @@ abstract class L10n {
    /// No description provided for @updateAllowInstall.
    ///
    /// In zh, this message translates to:
@@ -119933,7 +120070,7 @@ index 05ad2de78..295383f68 100644
    String get updateAllowInstall;
  
    /// No description provided for @updateAllowInstallMessage.
-@@ -44657,7 +46517,7 @@ abstract class L10n {
+@@ -44657,7 +46559,7 @@ abstract class L10n {
    /// No description provided for @updateExportApkMessage.
    ///
    /// In zh, this message translates to:
@@ -119942,7 +120079,7 @@ index 05ad2de78..295383f68 100644
    String get updateExportApkMessage;
  
    /// No description provided for @updateExportApkDone.
-@@ -44735,7 +46595,7 @@ abstract class L10n {
+@@ -44735,7 +46637,7 @@ abstract class L10n {
    /// No description provided for @usageStatsSection.
    ///
    /// In zh, this message translates to:
@@ -119951,7 +120088,7 @@ index 05ad2de78..295383f68 100644
    String get usageStatsSection;
  
    /// No description provided for @usageStatsFooter.
-@@ -44753,7 +46613,7 @@ abstract class L10n {
+@@ -44753,7 +46655,7 @@ abstract class L10n {
    /// No description provided for @usageUpgradeNotice.
    ///
    /// In zh, this message translates to:
@@ -119960,7 +120097,7 @@ index 05ad2de78..295383f68 100644
    String get usageUpgradeNotice;
  
    /// No description provided for @usageUpgradeLearn.
-@@ -45791,7 +47651,7 @@ abstract class L10n {
+@@ -45791,7 +47693,7 @@ abstract class L10n {
    /// No description provided for @viewTipSwitchHost.
    ///
    /// In zh, this message translates to:
@@ -119969,7 +120106,7 @@ index 05ad2de78..295383f68 100644
    String get viewTipSwitchHost;
  
    /// No description provided for @viewTipPasteImage.
-@@ -45845,7 +47705,7 @@ abstract class L10n {
+@@ -45845,7 +47747,7 @@ abstract class L10n {
    /// No description provided for @viewTipShareIn.
    ///
    /// In zh, this message translates to:
@@ -119978,7 +120115,7 @@ index 05ad2de78..295383f68 100644
    String get viewTipShareIn;
  
    /// No description provided for @viewTipShareSelect.
-@@ -46265,7 +48125,7 @@ abstract class L10n {
+@@ -46265,7 +48167,7 @@ abstract class L10n {
    /// No description provided for @viewContinueHeader.
    ///
    /// In zh, this message translates to:
@@ -119987,7 +120124,7 @@ index 05ad2de78..295383f68 100644
    String viewContinueHeader(String value);
  
    /// No description provided for @viewContinueUser.
-@@ -46361,7 +48221,7 @@ abstract class L10n {
+@@ -46361,7 +48263,7 @@ abstract class L10n {
    /// No description provided for @viewShareLinkText.
    ///
    /// In zh, this message translates to:
@@ -119996,7 +120133,7 @@ index 05ad2de78..295383f68 100644
    String viewShareLinkText(String first, String second);
  
    /// No description provided for @viewShareEmpty.
-@@ -46385,7 +48245,7 @@ abstract class L10n {
+@@ -46385,7 +48287,7 @@ abstract class L10n {
    /// No description provided for @viewShareFileHint.
    ///
    /// In zh, this message translates to:
@@ -120005,7 +120142,7 @@ index 05ad2de78..295383f68 100644
    String get viewShareFileHint;
  
    /// No description provided for @viewShareWebHint.
-@@ -46613,13 +48473,13 @@ abstract class L10n {
+@@ -46613,13 +48515,13 @@ abstract class L10n {
    /// No description provided for @viewShareBrandLine.
    ///
    /// In zh, this message translates to:
@@ -120021,7 +120158,7 @@ index 05ad2de78..295383f68 100644
    String get viewShareBrandLineNoQr;
  
    /// No description provided for @viewShareSteps.
-@@ -46697,7 +48557,7 @@ abstract class L10n {
+@@ -46697,7 +48599,7 @@ abstract class L10n {
    /// No description provided for @viewSharePluginTitle.
    ///
    /// In zh, this message translates to:
@@ -120030,7 +120167,7 @@ index 05ad2de78..295383f68 100644
    String viewSharePluginTitle(String value);
  
    /// No description provided for @viewShareInstallCommand.
-@@ -47684,6 +49544,12 @@ abstract class L10n {
+@@ -47684,6 +49586,12 @@ abstract class L10n {
    /// **'压暗'**
    String get wallpaperDim;
  
@@ -120043,7 +120180,7 @@ index 05ad2de78..295383f68 100644
    /// No description provided for @wallpaperReplace.
    ///
    /// In zh, this message translates to:
-@@ -47795,7 +49661,7 @@ abstract class L10n {
+@@ -47795,7 +49703,7 @@ abstract class L10n {
    /// No description provided for @webTitle.
    ///
    /// In zh, this message translates to:
@@ -120052,7 +120189,7 @@ index 05ad2de78..295383f68 100644
    String get webTitle;
  
    /// No description provided for @webSshAppOnly.
-@@ -48203,7 +50069,7 @@ abstract class L10n {
+@@ -48203,7 +50111,7 @@ abstract class L10n {
    /// No description provided for @workshopMinApp.
    ///
    /// In zh, this message translates to:
@@ -120062,7 +120199,7 @@ index 05ad2de78..295383f68 100644
  
    /// No description provided for @workshopInstalledVersion.
 diff --git a/app/lib/l10n/gen/app_localizations_en.dart b/app/lib/l10n/gen/app_localizations_en.dart
-index 546fef867..c224372a5 100644
+index 546fef867..7e42bc4bc 100644
 --- a/app/lib/l10n/gen/app_localizations_en.dart
 +++ b/app/lib/l10n/gen/app_localizations_en.dart
 @@ -21,10 +21,10 @@ class L10nEn extends L10n {
@@ -121079,39 +121216,11 @@ index 546fef867..c224372a5 100644
  
    @override
    String get phoneReturnAfterDoneHint => 'Closes the bar, opens the chat';
-@@ -13513,67 +13841,396 @@ class L10nEn extends L10n {
-       'This connection supports one background slot. Your preference remains saved.';
+@@ -13540,40 +13868,369 @@ class L10nEn extends L10n {
+   String get phoneSkillReplayConfirm => 'I have reviewed this route and the app selected for this use.';
  
    @override
--  String get phoneSkillBundlePublishedUnverified =>
--      'The files were published, but full verification has not succeeded. Do not save again.';
-+  String get phoneSkillBundlePublishedUnverified =>
-+      'The files were published, but full verification has not succeeded. Do not save again.';
-+
-+  @override
-+  String get phoneSkillBundleUnknown =>
-+      'The save result is not confirmed. Files may already have been written. Do not save again.';
-+
-+  @override
-+  String phoneSkillBundleRevision(String revision) {
-+    return 'Route revision: $revision';
-+  }
-+
-+  @override
-+  String get phoneSkillReplayReview => 'Review phone route';
-+
-+  @override
-+  String get phoneSkillReplaySourceChanged =>
-+      'The local session or connection changed. Select the route again from the current local conversation.';
-+
-+  @override
-+  String get phoneSkillReplayUnavailable =>
-+      'This route is not available for controlled execution on this phone. The ordinary skill template remains available.';
-+
-+  @override
-+  String get phoneSkillReplayConfirm => 'I have reviewed this route and the app selected for this use.';
-+
-+  @override
+-  String get phoneSkillReplayToComposer => 'Insert into this conversation';
 +  String get phoneSkillReplayToComposer => 'Insert into this conversation';
 +
 +  @override
@@ -121419,38 +121528,26 @@ index 546fef867..c224372a5 100644
 +
 +  @override
 +  String get teachAiQueued => 'Kongkong is organizing the steps into a skill; check the chat for the result';
- 
-   @override
--  String get phoneSkillBundleUnknown =>
--      'The save result is not confirmed. Files may already have been written. Do not save again.';
++
++  @override
 +  String get teachAiSendFailed => 'Not sent; go back to the chat and retry';
- 
-   @override
--  String phoneSkillBundleRevision(String revision) {
--    return 'Route revision: $revision';
--  }
++
++  @override
 +  String get teachNoSession => 'No open chat; open one first';
- 
-   @override
--  String get phoneSkillReplayReview => 'Review phone route';
++
++  @override
 +  String get proactiveTitle => 'Proactive behaviour';
- 
-   @override
--  String get phoneSkillReplaySourceChanged =>
--      'The local session or connection changed. Select the route again from the current local conversation.';
++
++  @override
 +  String get proactiveNote => 'These are Kongkong\'s proactive behaviours.';
- 
-   @override
--  String get phoneSkillReplayUnavailable =>
--      'This route is not available for controlled execution on this phone. The ordinary skill template remains available.';
++
++  @override
 +  String get proactiveAddTitle => 'Add content';
- 
-   @override
--  String get phoneSkillReplayConfirm => 'I have reviewed this route and the app selected for this use.';
++
++  @override
 +  String get proactiveEmpty => 'No rules yet; write one';
- 
-   @override
--  String get phoneSkillReplayToComposer => 'Insert into this conversation';
++
++  @override
 +  String proactiveConditionScreen(int n) {
 +    return 'Phone used over $n minutes';
 +  }
@@ -122358,7 +122455,7 @@ index 546fef867..c224372a5 100644
    @override
    String get speechCallPause => 'Pause before she answers';
  
-@@ -19883,24 +20719,201 @@ class L10nEn extends L10n {
+@@ -19883,24 +20719,222 @@ class L10nEn extends L10n {
    @override
    String get speechCallVisualGlass => 'Orb';
  
@@ -122473,6 +122570,27 @@ index 546fef867..c224372a5 100644
 +  String get globalRulesReload => 'Reload';
 +
 +  @override
++  String get streamingRulesTitle => 'Streaming rules';
++
++  @override
++  String get streamingRulesHint => 'The block written into AGENTS.md while the switch is on. Applies immediately.';
++
++  @override
++  String get streamingRulesCustom => 'Customised';
++
++  @override
++  String get streamingRulesBuiltin => 'Built-in default';
++
++  @override
++  String get streamingRulesReset => 'Reset to default';
++
++  @override
++  String get streamingRulesSaved => 'Streaming rules saved';
++
++  @override
++  String get streamingRulesResetDone => 'Back to the built-in default';
++
++  @override
 +  String get globalRulesSaved => 'Written to the global rules file';
 +
 +  @override
@@ -122564,7 +122682,7 @@ index 546fef867..c224372a5 100644
  
    @override
    String get starPromptPlea => 'Pretty please~ It really matters!!';
-@@ -19915,7 +20928,7 @@ class L10nEn extends L10n {
+@@ -19915,7 +20949,7 @@ class L10nEn extends L10n {
    String get starPromptLater => 'Maybe later';
  
    @override
@@ -122573,7 +122691,7 @@ index 546fef867..c224372a5 100644
  
    @override
    String get hubStartPage => 'Start page';
-@@ -19946,7 +20959,7 @@ class L10nEn extends L10n {
+@@ -19946,7 +20980,7 @@ class L10nEn extends L10n {
        'The startup token arrived, but the local service port did not become ready. Check the logs.';
  
    @override
@@ -122582,7 +122700,7 @@ index 546fef867..c224372a5 100644
  
    @override
    String get stateStoragePermission => 'No storage permission to save to Downloads';
-@@ -20228,7 +21241,7 @@ class L10nEn extends L10n {
+@@ -20228,7 +21262,7 @@ class L10nEn extends L10n {
    String get statePrivateKeyTooLarge => 'File is too large to be a private key';
  
    @override
@@ -122591,7 +122709,7 @@ index 546fef867..c224372a5 100644
  
    @override
    String get stateBotOperationFailed => 'Couldn’t finish. Try again.';
-@@ -20518,7 +21531,7 @@ class L10nEn extends L10n {
+@@ -20518,7 +21552,7 @@ class L10nEn extends L10n {
    String get stateInventoryConditional => 'Conditional';
  
    @override
@@ -122600,7 +122718,7 @@ index 546fef867..c224372a5 100644
  
    @override
    String get stateBundleHeadless => 'Headless';
-@@ -20590,7 +21603,7 @@ class L10nEn extends L10n {
+@@ -20590,7 +21624,7 @@ class L10nEn extends L10n {
    String get stateRegistryMirror => 'npmmirror mirror';
  
    @override
@@ -122609,7 +122727,7 @@ index 546fef867..c224372a5 100644
  
    @override
    String get statePluginInstallCancelled => 'Installation cancelled';
-@@ -20599,7 +21612,7 @@ class L10nEn extends L10n {
+@@ -20599,7 +21633,7 @@ class L10nEn extends L10n {
    String get statePluginNoChanges => 'Nothing was changed';
  
    @override
@@ -122618,7 +122736,7 @@ index 546fef867..c224372a5 100644
  
    @override
    String get statePluginNetworkFailed => 'Can’t connect';
-@@ -21142,12 +22155,12 @@ class L10nEn extends L10n {
+@@ -21142,12 +22176,12 @@ class L10nEn extends L10n {
  
    @override
    String statePluginRuntimeIncompatible(String version) {
@@ -122633,7 +122751,7 @@ index 546fef867..c224372a5 100644
    }
  
    @override
-@@ -21198,7 +22211,7 @@ class L10nEn extends L10n {
+@@ -21198,7 +22232,7 @@ class L10nEn extends L10n {
  
    @override
    String stateSafeRepairPrompt(String what) {
@@ -122642,7 +122760,7 @@ index 546fef867..c224372a5 100644
    }
  
    @override
-@@ -21275,7 +22288,7 @@ class L10nEn extends L10n {
+@@ -21275,7 +22309,7 @@ class L10nEn extends L10n {
    String get systemActionsWaitingEngine => 'On, waiting for the local engine';
  
    @override
@@ -122651,7 +122769,7 @@ index 546fef867..c224372a5 100644
  
    @override
    String get systemActionsConnecting => 'Connecting';
-@@ -21296,11 +22309,11 @@ class L10nEn extends L10n {
+@@ -21296,11 +22330,11 @@ class L10nEn extends L10n {
    String get systemActionsRemoteHint => 'System actions only work in the local engine\'s chats';
  
    @override
@@ -122665,7 +122783,7 @@ index 546fef867..c224372a5 100644
  
    @override
    String get systemActionsCanTitle => 'What it can do';
-@@ -21407,7 +22420,7 @@ class L10nEn extends L10n {
+@@ -21407,7 +22441,7 @@ class L10nEn extends L10n {
  
    @override
    String get systemActionsDisclosureWhenBody =>
@@ -122674,7 +122792,7 @@ index 546fef867..c224372a5 100644
  
    @override
    String get systemActionsDisclosureWhoTitle => 'Who gets what';
-@@ -21433,7 +22446,7 @@ class L10nEn extends L10n {
+@@ -21433,7 +22467,7 @@ class L10nEn extends L10n {
  
    @override
    String get systemActionsHandoffNote =>
@@ -122683,7 +122801,7 @@ index 546fef867..c224372a5 100644
  
    @override
    String get systemActionsHandoffFailed => 'That didn\'t count. If the prompt is still here, press it again';
-@@ -21463,7 +22476,7 @@ class L10nEn extends L10n {
+@@ -21463,7 +22497,7 @@ class L10nEn extends L10n {
    String get systemActionsResultUnsupported => 'HarmonyOS doesn\'t support this action. Nothing ran.';
  
    @override
@@ -122692,7 +122810,7 @@ index 546fef867..c224372a5 100644
  
    @override
    String get systemActionsResultUnavailable =>
-@@ -22630,7 +23643,7 @@ class L10nEn extends L10n {
+@@ -22630,7 +23664,7 @@ class L10nEn extends L10n {
    }
  
    @override
@@ -122701,7 +122819,7 @@ index 546fef867..c224372a5 100644
  
    @override
    String get tavernStorybookContents => 'Contents';
-@@ -25490,7 +26503,7 @@ class L10nEn extends L10n {
+@@ -25490,7 +26524,7 @@ class L10nEn extends L10n {
  
    @override
    String get updateSettingsOpenFailedMessage =>
@@ -122710,7 +122828,7 @@ index 546fef867..c224372a5 100644
  
    @override
    String get updateInstallCancelled => 'Installation cancelled';
-@@ -25510,10 +26523,10 @@ class L10nEn extends L10n {
+@@ -25510,10 +26544,10 @@ class L10nEn extends L10n {
  
    @override
    String get updateSignatureMismatchMessage =>
@@ -122723,7 +122841,7 @@ index 546fef867..c224372a5 100644
  
    @override
    String get updateWrongPackageMessage => 'The wrong file was downloaded and deleted. Try again later.';
-@@ -25522,7 +26535,7 @@ class L10nEn extends L10n {
+@@ -25522,7 +26556,7 @@ class L10nEn extends L10n {
    String get updateDowngradeBlocked => 'Can’t install an older version';
  
    @override
@@ -122732,7 +122850,7 @@ index 546fef867..c224372a5 100644
  
    @override
    String get updateIncompatible => 'Incompatible with this phone';
-@@ -25575,7 +26588,7 @@ class L10nEn extends L10n {
+@@ -25575,7 +26609,7 @@ class L10nEn extends L10n {
    String get updateNoReleaseNotes => 'No release notes for this version.';
  
    @override
@@ -122741,7 +122859,7 @@ index 546fef867..c224372a5 100644
  
    @override
    String get updateNoCompatiblePackage => 'No package for this phone';
-@@ -25610,7 +26623,7 @@ class L10nEn extends L10n {
+@@ -25610,7 +26644,7 @@ class L10nEn extends L10n {
    String get updateReadyToInstall => 'Verified and ready to install.';
  
    @override
@@ -122750,7 +122868,7 @@ index 546fef867..c224372a5 100644
  
    @override
    String get updateAllowInstallMessage =>
-@@ -25684,7 +26697,7 @@ class L10nEn extends L10n {
+@@ -25684,7 +26718,7 @@ class L10nEn extends L10n {
    String get usageStatsTitle => 'Send anonymous usage stats';
  
    @override
@@ -122759,7 +122877,7 @@ index 546fef867..c224372a5 100644
  
    @override
    String get usageStatsFooter =>
-@@ -25694,7 +26707,7 @@ class L10nEn extends L10n {
+@@ -25694,7 +26728,7 @@ class L10nEn extends L10n {
    String get usageNoticeBody => 'No chats or personal info.\nTurn off anytime.';
  
    @override
@@ -122768,7 +122886,7 @@ index 546fef867..c224372a5 100644
  
    @override
    String get usageUpgradeLearn => 'Learn more';
-@@ -25839,7 +26852,7 @@ class L10nEn extends L10n {
+@@ -25839,7 +26873,7 @@ class L10nEn extends L10n {
    String get viewBalanceNoAlert => 'Off';
  
    @override
@@ -122777,7 +122895,7 @@ index 546fef867..c224372a5 100644
  
    @override
    String get viewBalanceTurnOff => 'Turn off';
-@@ -26425,7 +27438,7 @@ class L10nEn extends L10n {
+@@ -26425,7 +27459,7 @@ class L10nEn extends L10n {
    String get viewTipFolderNewChat => 'Long-press a folder in the sidebar to start a chat inside it';
  
    @override
@@ -122786,7 +122904,7 @@ index 546fef867..c224372a5 100644
  
    @override
    String get viewTipPasteImage => 'Screenshots and stickers from your keyboard can go straight into the composer';
-@@ -26452,7 +27465,7 @@ class L10nEn extends L10n {
+@@ -26452,7 +27486,7 @@ class L10nEn extends L10n {
    String get viewTipKeyboard => 'With a keyboard: Ctrl+Enter sends, Esc twice stops';
  
    @override
@@ -122795,7 +122913,7 @@ index 546fef867..c224372a5 100644
  
    @override
    String get viewTipShareSelect => 'When sharing a chat, long-press and slide to pick several messages at once';
-@@ -26693,7 +27706,7 @@ class L10nEn extends L10n {
+@@ -26693,7 +27727,7 @@ class L10nEn extends L10n {
  
    @override
    String viewContinueHeader(String value) {
@@ -122804,7 +122922,7 @@ index 546fef867..c224372a5 100644
    }
  
    @override
-@@ -26748,7 +27761,7 @@ class L10nEn extends L10n {
+@@ -26748,7 +27782,7 @@ class L10nEn extends L10n {
  
    @override
    String viewShareLinkText(String first, String second) {
@@ -122813,7 +122931,7 @@ index 546fef867..c224372a5 100644
    }
  
    @override
-@@ -26767,7 +27780,7 @@ class L10nEn extends L10n {
+@@ -26767,7 +27801,7 @@ class L10nEn extends L10n {
    }
  
    @override
@@ -122822,7 +122940,7 @@ index 546fef867..c224372a5 100644
  
    @override
    String get viewShareWebHint => 'Opens in any browser, even offline';
-@@ -26895,10 +27908,10 @@ class L10nEn extends L10n {
+@@ -26895,10 +27929,10 @@ class L10nEn extends L10n {
    String get viewShareProjectQr => 'Project QR code';
  
    @override
@@ -122835,7 +122953,7 @@ index 546fef867..c224372a5 100644
  
    @override
    String viewShareSteps(int count) {
-@@ -27559,6 +28572,9 @@ class L10nEn extends L10n {
+@@ -27559,6 +28593,9 @@ class L10nEn extends L10n {
    @override
    String get wallpaperDim => 'Dim';
  
@@ -122845,7 +122963,7 @@ index 546fef867..c224372a5 100644
    @override
    String get wallpaperReplace => 'Replace picture';
  
-@@ -27829,7 +28845,7 @@ class L10nEn extends L10n {
+@@ -27829,7 +28866,7 @@ class L10nEn extends L10n {
  
    @override
    String workshopMinApp(String version) {
@@ -122855,7 +122973,7 @@ index 546fef867..c224372a5 100644
  
    @override
 diff --git a/app/lib/l10n/gen/app_localizations_zh.dart b/app/lib/l10n/gen/app_localizations_zh.dart
-index c66b20ded..c9dcc70a8 100644
+index c66b20ded..8b605b38a 100644
 --- a/app/lib/l10n/gen/app_localizations_zh.dart
 +++ b/app/lib/l10n/gen/app_localizations_zh.dart
 @@ -19,10 +19,10 @@ class L10nZh extends L10n {
@@ -123906,40 +124024,11 @@ index c66b20ded..c9dcc70a8 100644
  
    @override
    String get phoneInterruptionTitle => '上次手机任务未确认结束';
-@@ -12820,77 +13141,397 @@ class L10nZh extends L10n {
+@@ -12849,48 +13170,368 @@ class L10nZh extends L10n {
    }
  
    @override
--  String get phoneBackgroundParallelOff => '后台通道已关闭。保存此偏好不会开启通道。';
-+  String get phoneBackgroundParallelOff => '后台通道已关闭。保存此偏好不会开启通道。';
-+
-+  @override
-+  String get phoneBackgroundParallelUnsupported => '此设备当前无法使用后台操作。';
-+
-+  @override
-+  String get phoneBackgroundParallelConnection => '建立连接后才能接纳新的后台任务。';
-+
-+  @override
-+  String get phoneBackgroundParallelBusy => '后台通道正在准备或维护，暂不能接纳新任务。';
-+
-+  @override
-+  String get phoneGateRetest => '重新检查此通道';
-+
-+  @override
-+  String get phoneBackgroundParallelSerial => '此连接支持一个后台槽位，设置偏好仍会保留。';
-+
-+  @override
-+  String get phoneSkillBundlePublishedUnverified => '文件已发布，但尚未通过完整核验。不要重复保存。';
-+
-+  @override
-+  String get phoneSkillBundleUnknown => '保存结果尚未确认，文件可能已经写入。不要重复保存。';
-+
-+  @override
-+  String phoneSkillBundleRevision(String revision) {
-+    return '路线版本：$revision';
-+  }
-+
-+  @override
+-  String get phoneSkillReplayReview => '核对手机路线';
 +  String get phoneSkillReplayReview => '核对手机路线';
 +
 +  @override
@@ -124225,107 +124314,96 @@ index c66b20ded..c9dcc70a8 100644
 +
 +  @override
 +  String get memorySearchEmpty => '没有匹配的记忆';
- 
-   @override
--  String get phoneBackgroundParallelUnsupported => '此设备当前无法使用后台操作。';
++
++  @override
 +  String get memoryAddTitle => '添加一条';
- 
-   @override
--  String get phoneBackgroundParallelConnection => '建立连接后才能接纳新的后台任务。';
++
++  @override
 +  String get memoryAddHint => '写要记住的事，比如：女朋友生日是 5 月 20 号';
- 
-   @override
--  String get phoneBackgroundParallelBusy => '后台通道正在准备或维护，暂不能接纳新任务。';
++
++  @override
 +  String get memoryEmpty => '还没有记忆';
- 
-   @override
--  String get phoneGateRetest => '重新检查此通道';
++
++  @override
 +  String memorySaveFailed(String reason) {
 +    return '保存失败：$reason';
 +  }
- 
-   @override
--  String get phoneBackgroundParallelSerial => '此连接支持一个后台槽位，设置偏好仍会保留。';
++
++  @override
 +  String get memoryEditTitle => '编辑记忆';
- 
-   @override
--  String get phoneSkillBundlePublishedUnverified => '文件已发布，但尚未通过完整核验。不要重复保存。';
++
++  @override
 +  String get teachAiSummarize => '让 AI 整理成草稿';
- 
-   @override
--  String get phoneSkillBundleUnknown => '保存结果尚未确认，文件可能已经写入。不要重复保存。';
++
++  @override
 +  String get teachAiQueued => '已交给空空整理，整理好的技能会存进技能库，去对话里看结果';
- 
-   @override
--  String phoneSkillBundleRevision(String revision) {
--    return '路线版本：$revision';
--  }
++
++  @override
 +  String get teachAiSendFailed => '没发出去，请回到对话再试';
- 
-   @override
--  String get phoneSkillReplayReview => '核对手机路线';
++
++  @override
 +  String get teachNoSession => '当前没有打开的对话，先开一个对话再试';
- 
-   @override
--  String get phoneSkillReplaySourceChanged => '本机会话或连接已改变，请返回当前本机会话重新选择。';
++
++  @override
 +  String get proactiveTitle => '主动行为';
  
    @override
--  String get phoneSkillReplayUnavailable => '此路线尚不能在当前本机安全执行。仍可按普通技能模板使用。';
+-  String get phoneSkillReplaySourceChanged => '本机会话或连接已改变，请返回当前本机会话重新选择。';
 +  String get proactiveNote => '以下是空空的主动行为内容。';
  
    @override
--  String get phoneSkillReplayConfirm => '我已核对这条路线与本次选择的 App。';
+-  String get phoneSkillReplayUnavailable => '此路线尚不能在当前本机安全执行。仍可按普通技能模板使用。';
 +  String get proactiveAddTitle => '添加内容';
  
    @override
--  String get phoneSkillReplayToComposer => '放入当前对话';
+-  String get phoneSkillReplayConfirm => '我已核对这条路线与本次选择的 App。';
 +  String get proactiveEmpty => '还没有规则，加一条指令试试';
+ 
+   @override
+-  String get phoneSkillReplayToComposer => '放入当前对话';
++  String proactiveConditionScreen(int n) {
++    return '玩手机超过 $n 分钟';
++  }
  
    @override
 -  String phoneSkillReplayStartText(String request) {
 -    return '本机已选择并核对手机路线。请仅调用 mcp__phone__replay，参数 $request。若不可用或被拒绝，交回用户/模型，不要改为普通动作重放。';
-+  String proactiveConditionScreen(int n) {
-+    return '玩手机超过 $n 分钟';
++  String proactiveConditionIdle(int n) {
++    return '超过 $n 小时没跟空空说话';
    }
  
    @override
 -  String get phoneSkillReplayQueue => '发送路线（排队）';
-+  String proactiveConditionIdle(int n) {
-+    return '超过 $n 小时没跟空空说话';
-+  }
- 
-   @override
--  String get phoneSkillReplayQueued => '路线消息已被接收或排队，尚不代表路线执行成功。';
 +  String proactiveConditionDaily(int n) {
 +    return '每天 $n 点';
 +  }
  
    @override
--  String get phoneSkillReplaySendUncertain => '路线消息未确认发送成功；没有自动重新准备或重放。请核对原对话结果。';
+-  String get phoneSkillReplayQueued => '路线消息已被接收或排队，尚不代表路线执行成功。';
 +  String get proactiveActionPopup => '弹窗提醒';
  
    @override
--  String get phoneIosServiceTitle => 'iOS 自动化服务';
+-  String get phoneSkillReplaySendUncertain => '路线消息未确认发送成功；没有自动重新准备或重放。请核对原对话结果。';
 +  String get proactiveActionNotify => '发通知';
  
    @override
--  String get phoneIosServiceHint => '授权后按需启动。任务结束会停止服务，系统的“Automation Running”提示也会结束。';
+-  String get phoneIosServiceTitle => 'iOS 自动化服务';
 +  String get proactiveActionVoiceCall => '打语音通话';
  
    @override
--  String get phoneIosSetupHint => '保持 LocalDevVPN 已连接，首次使用时允许 30 分钟操控。';
+-  String get phoneIosServiceHint => '授权后按需启动。任务结束会停止服务，系统的“Automation Running”提示也会结束。';
 +  String get proactiveTextLabel => '对你说的话';
  
    @override
--  String get phoneIosReturnHint => '任务完成后回到当前对话，并停止手机操控服务。';
+-  String get phoneIosSetupHint => '保持 LocalDevVPN 已连接，首次使用时允许 30 分钟操控。';
 +  String get proactiveTextHint => '用大白话写整条规则，比如：如果一天没理我，就给我打个语音问问；刷抖音超过一小时就提醒我休息。';
  
    @override
--  String get phoneIosNeedsSetup => '运行器尚未就绪，请确认本机引擎和开发者环境已配置。';
+-  String get phoneIosReturnHint => '任务完成后回到当前对话，并停止手机操控服务。';
 +  String get proactiveUsageAccessTitle => '打开「使用情况访问」';
-+
-+  @override
+ 
+   @override
+-  String get phoneIosNeedsSetup => '运行器尚未就绪，请确认本机引擎和开发者环境已配置。';
 +  String get proactiveUsageAccessSub => '检测玩手机时长需要这个权限，去系统设置开启后回来刷新';
  
    @override
@@ -125132,7 +125210,7 @@ index c66b20ded..c9dcc70a8 100644
    @override
    String get speechCallPause => '停顿多久算说完';
  
-@@ -18838,17 +19649,186 @@ class L10nZh extends L10n {
+@@ -18838,17 +19649,207 @@ class L10nZh extends L10n {
    @override
    String get speechCallVisualGlass => '光球';
  
@@ -125242,6 +125320,27 @@ index c66b20ded..c9dcc70a8 100644
 +  String get globalRulesReload => '重新读取';
 +
 +  @override
++  String get streamingRulesTitle => '流式规则';
++
++  @override
++  String get streamingRulesHint => '开关打开时写进 AGENTS.md 的那段。改完立刻生效。';
++
++  @override
++  String get streamingRulesCustom => '已自定义';
++
++  @override
++  String get streamingRulesBuiltin => '内置默认';
++
++  @override
++  String get streamingRulesReset => '恢复默认';
++
++  @override
++  String get streamingRulesSaved => '流式规则已保存并生效';
++
++  @override
++  String get streamingRulesResetDone => '已恢复内置默认';
++
++  @override
 +  String get globalRulesSaved => '已写入全局规则文件';
 +
 +  @override
@@ -125322,7 +125421,7 @@ index c66b20ded..c9dcc70a8 100644
      );
      return '$_temp0';
    }
-@@ -18869,7 +19849,7 @@ class L10nZh extends L10n {
+@@ -18869,7 +19870,7 @@ class L10nZh extends L10n {
    String get starPromptLater => '下次再说';
  
    @override
@@ -125331,7 +125430,7 @@ index c66b20ded..c9dcc70a8 100644
  
    @override
    String get hubStartPage => '起始页';
-@@ -18898,7 +19878,7 @@ class L10nZh extends L10n {
+@@ -18898,7 +19899,7 @@ class L10nZh extends L10n {
    String get phoneStartupPortNotReady => '已收到启动标记，但本机服务端口尚未就绪，请查看日志';
  
    @override
@@ -125340,7 +125439,7 @@ index c66b20ded..c9dcc70a8 100644
  
    @override
    String get stateStoragePermission => '没有存储权限，存不进「下载」';
-@@ -19180,7 +20160,7 @@ class L10nZh extends L10n {
+@@ -19180,7 +20181,7 @@ class L10nZh extends L10n {
    String get statePrivateKeyTooLarge => '文件太大，不像是私钥';
  
    @override
@@ -125349,7 +125448,7 @@ index c66b20ded..c9dcc70a8 100644
  
    @override
    String get stateBotOperationFailed => '没能完成操作，再试一次';
-@@ -19465,7 +20445,7 @@ class L10nZh extends L10n {
+@@ -19465,7 +20466,7 @@ class L10nZh extends L10n {
    String get stateInventoryConditional => '条件启用';
  
    @override
@@ -125358,7 +125457,7 @@ index c66b20ded..c9dcc70a8 100644
  
    @override
    String get stateBundleHeadless => '无界面运行';
-@@ -19537,7 +20517,7 @@ class L10nZh extends L10n {
+@@ -19537,7 +20538,7 @@ class L10nZh extends L10n {
    String get stateRegistryMirror => 'npmmirror 镜像';
  
    @override
@@ -125367,7 +125466,7 @@ index c66b20ded..c9dcc70a8 100644
  
    @override
    String get statePluginInstallCancelled => '已取消安装';
-@@ -19546,7 +20526,7 @@ class L10nZh extends L10n {
+@@ -19546,7 +20547,7 @@ class L10nZh extends L10n {
    String get statePluginNoChanges => '没有改动任何东西';
  
    @override
@@ -125376,7 +125475,7 @@ index c66b20ded..c9dcc70a8 100644
  
    @override
    String get statePluginNetworkFailed => '网络连不上';
-@@ -19615,7 +20595,7 @@ class L10nZh extends L10n {
+@@ -19615,7 +20616,7 @@ class L10nZh extends L10n {
    String get statePluginUninstallFirst => '换版本需先卸载';
  
    @override
@@ -125385,7 +125484,7 @@ index c66b20ded..c9dcc70a8 100644
  
    @override
    String get statePluginNoEntry => '这个包没有插件入口，已撤销安装';
-@@ -20026,12 +21006,12 @@ class L10nZh extends L10n {
+@@ -20026,12 +21027,12 @@ class L10nZh extends L10n {
  
    @override
    String statePluginRuntimeIncompatible(String version) {
@@ -125400,7 +125499,7 @@ index c66b20ded..c9dcc70a8 100644
    }
  
    @override
-@@ -20082,7 +21062,7 @@ class L10nZh extends L10n {
+@@ -20082,7 +21083,7 @@ class L10nZh extends L10n {
  
    @override
    String stateSafeRepairPrompt(String what) {
@@ -125409,7 +125508,7 @@ index c66b20ded..c9dcc70a8 100644
    }
  
    @override
-@@ -20159,7 +21139,7 @@ class L10nZh extends L10n {
+@@ -20159,7 +21160,7 @@ class L10nZh extends L10n {
    String get systemActionsWaitingEngine => '已开启，等本机引擎启动';
  
    @override
@@ -125418,7 +125517,7 @@ index c66b20ded..c9dcc70a8 100644
  
    @override
    String get systemActionsConnecting => '正在连接';
-@@ -20180,10 +21160,10 @@ class L10nZh extends L10n {
+@@ -20180,10 +21181,10 @@ class L10nZh extends L10n {
    String get systemActionsRemoteHint => '系统操作只在本机引擎的对话里有效';
  
    @override
@@ -125431,7 +125530,7 @@ index c66b20ded..c9dcc70a8 100644
  
    @override
    String get systemActionsCanTitle => '能做的';
-@@ -20285,7 +21265,7 @@ class L10nZh extends L10n {
+@@ -20285,7 +21286,7 @@ class L10nZh extends L10n {
    String get systemActionsDisclosureWhenTitle => '什么时候做';
  
    @override
@@ -125440,7 +125539,7 @@ index c66b20ded..c9dcc70a8 100644
  
    @override
    String get systemActionsDisclosureWhoTitle => '发给谁';
-@@ -20309,7 +21289,7 @@ class L10nZh extends L10n {
+@@ -20309,7 +21310,7 @@ class L10nZh extends L10n {
    String get systemActionsHandoffTitle => '轮到你来操作';
  
    @override
@@ -125449,7 +125548,7 @@ index c66b20ded..c9dcc70a8 100644
  
    @override
    String get systemActionsHandoffFailed => '这次没算上，提示如果还在可以再点一次';
-@@ -20336,7 +21316,7 @@ class L10nZh extends L10n {
+@@ -20336,7 +21337,7 @@ class L10nZh extends L10n {
    String get systemActionsResultUnsupported => '鸿蒙版不支持这个动作，没有执行。';
  
    @override
@@ -125458,7 +125557,7 @@ index c66b20ded..c9dcc70a8 100644
  
    @override
    String get systemActionsResultUnavailable => '系统操作没开或暂时连不上，没有执行。到「设置 → 系统操作」看看。';
-@@ -21440,7 +22420,7 @@ class L10nZh extends L10n {
+@@ -21440,7 +22441,7 @@ class L10nZh extends L10n {
    }
  
    @override
@@ -125467,7 +125566,7 @@ index c66b20ded..c9dcc70a8 100644
  
    @override
    String get tavernStorybookContents => '目录';
-@@ -24200,7 +25180,7 @@ class L10nZh extends L10n {
+@@ -24200,7 +25201,7 @@ class L10nZh extends L10n {
    String get updateSettingsOpenFailed => '没能打开系统设置';
  
    @override
@@ -125476,7 +125575,7 @@ index c66b20ded..c9dcc70a8 100644
  
    @override
    String get updateInstallCancelled => '已取消安装';
-@@ -24218,10 +25198,10 @@ class L10nZh extends L10n {
+@@ -24218,10 +25219,10 @@ class L10nZh extends L10n {
    String get updateSignatureMismatch => '签名不一致，不能直接覆盖';
  
    @override
@@ -125489,7 +125588,7 @@ index c66b20ded..c9dcc70a8 100644
  
    @override
    String get updateWrongPackageMessage => '下载到的文件不对，已删除，请稍后重试。';
-@@ -24230,7 +25210,7 @@ class L10nZh extends L10n {
+@@ -24230,7 +25231,7 @@ class L10nZh extends L10n {
    String get updateDowngradeBlocked => '不能降级安装';
  
    @override
@@ -125498,7 +125597,7 @@ index c66b20ded..c9dcc70a8 100644
  
    @override
    String get updateIncompatible => '和这台手机不兼容';
-@@ -24281,7 +25261,7 @@ class L10nZh extends L10n {
+@@ -24281,7 +25282,7 @@ class L10nZh extends L10n {
    String get updateNoReleaseNotes => '这个版本没有写更新说明。';
  
    @override
@@ -125507,7 +125606,7 @@ index c66b20ded..c9dcc70a8 100644
  
    @override
    String get updateNoCompatiblePackage => '没有适合本机的安装包';
-@@ -24316,7 +25296,7 @@ class L10nZh extends L10n {
+@@ -24316,7 +25317,7 @@ class L10nZh extends L10n {
    String get updateReadyToInstall => '校验通过，可以安装了。';
  
    @override
@@ -125516,7 +125615,7 @@ index c66b20ded..c9dcc70a8 100644
  
    @override
    String get updateAllowInstallMessage => '在系统设置里打开「安装未知应用」，回来后自动继续。';
-@@ -24344,7 +25324,7 @@ class L10nZh extends L10n {
+@@ -24344,7 +25345,7 @@ class L10nZh extends L10n {
  
    @override
    String get updateExportApkMessage =>
@@ -125525,7 +125624,7 @@ index c66b20ded..c9dcc70a8 100644
  
    @override
    String updateExportApkDone(String path) {
-@@ -24389,7 +25369,7 @@ class L10nZh extends L10n {
+@@ -24389,7 +25390,7 @@ class L10nZh extends L10n {
    String get usageStatsTitle => '发送匿名使用统计';
  
    @override
@@ -125534,7 +125633,7 @@ index c66b20ded..c9dcc70a8 100644
  
    @override
    String get usageStatsFooter =>
-@@ -24399,7 +25379,7 @@ class L10nZh extends L10n {
+@@ -24399,7 +25400,7 @@ class L10nZh extends L10n {
    String get usageNoticeBody => '不含对话和个人信息，可随时关闭';
  
    @override
@@ -125543,7 +125642,7 @@ index c66b20ded..c9dcc70a8 100644
  
    @override
    String get usageUpgradeLearn => '了解';
-@@ -25054,7 +26034,7 @@ class L10nZh extends L10n {
+@@ -25054,7 +26055,7 @@ class L10nZh extends L10n {
    String get viewTipFolderNewChat => '长按侧栏的文件夹，可以直接在里面开新对话';
  
    @override
@@ -125552,7 +125651,7 @@ index c66b20ded..c9dcc70a8 100644
  
    @override
    String get viewTipPasteImage => '输入法里的截图和贴图，可以直接贴进输入框';
-@@ -25081,7 +26061,7 @@ class L10nZh extends L10n {
+@@ -25081,7 +26082,7 @@ class L10nZh extends L10n {
    String get viewTipKeyboard => '接了键盘：Ctrl+Enter 发送，连按两次 Esc 停止';
  
    @override
@@ -125561,7 +125660,7 @@ index c66b20ded..c9dcc70a8 100644
  
    @override
    String get viewTipShareSelect => '分享对话时长按再滑动，可以一次选中多条消息';
-@@ -25318,7 +26298,7 @@ class L10nZh extends L10n {
+@@ -25318,7 +26319,7 @@ class L10nZh extends L10n {
  
    @override
    String viewContinueHeader(String value) {
@@ -125570,7 +125669,7 @@ index c66b20ded..c9dcc70a8 100644
    }
  
    @override
-@@ -25372,7 +26352,7 @@ class L10nZh extends L10n {
+@@ -25372,7 +26373,7 @@ class L10nZh extends L10n {
  
    @override
    String viewShareLinkText(String first, String second) {
@@ -125579,7 +125678,7 @@ index c66b20ded..c9dcc70a8 100644
    }
  
    @override
-@@ -25389,7 +26369,7 @@ class L10nZh extends L10n {
+@@ -25389,7 +26390,7 @@ class L10nZh extends L10n {
    }
  
    @override
@@ -125588,7 +125687,7 @@ index c66b20ded..c9dcc70a8 100644
  
    @override
    String get viewShareWebHint => '任何浏览器都能打开，不用联网';
-@@ -25515,10 +26495,10 @@ class L10nZh extends L10n {
+@@ -25515,10 +26516,10 @@ class L10nZh extends L10n {
    String get viewShareProjectQr => '项目主页二维码';
  
    @override
@@ -125601,7 +125700,7 @@ index c66b20ded..c9dcc70a8 100644
  
    @override
    String viewShareSteps(int count) {
-@@ -25560,7 +26540,7 @@ class L10nZh extends L10n {
+@@ -25560,7 +26561,7 @@ class L10nZh extends L10n {
  
    @override
    String viewSharePluginTitle(String value) {
@@ -125610,7 +125709,7 @@ index c66b20ded..c9dcc70a8 100644
    }
  
    @override
-@@ -26148,6 +27128,9 @@ class L10nZh extends L10n {
+@@ -26148,6 +27149,9 @@ class L10nZh extends L10n {
    @override
    String get wallpaperDim => '压暗';
  
@@ -125620,7 +125719,7 @@ index c66b20ded..c9dcc70a8 100644
    @override
    String get wallpaperReplace => '更换图片';
  
-@@ -26203,7 +27186,7 @@ class L10nZh extends L10n {
+@@ -26203,7 +27207,7 @@ class L10nZh extends L10n {
    String get searchKwWallpaper => '背景,背景图,聊天背景,自定义背景,换背景,模糊,壁纸图片';
  
    @override
@@ -125629,7 +125728,7 @@ index c66b20ded..c9dcc70a8 100644
  
    @override
    String get webSshAppOnly => '经 SSH 隧道的地址只能在 App 内打开';
-@@ -26414,7 +27397,7 @@ class L10nZh extends L10n {
+@@ -26414,7 +27418,7 @@ class L10nZh extends L10n {
  
    @override
    String workshopMinApp(String version) {
@@ -128901,7 +129000,7 @@ index 8c086cd3a..4a285193a 100644
      "placeholders": {
        "skill": {
 diff --git a/app/lib/l10n/parts/speech_en.arb b/app/lib/l10n/parts/speech_en.arb
-index 1b20cf24b..f1e1f624d 100644
+index 1b20cf24b..abe7e2337 100644
 --- a/app/lib/l10n/parts/speech_en.arb
 +++ b/app/lib/l10n/parts/speech_en.arb
 @@ -3,6 +3,16 @@
@@ -128958,7 +129057,7 @@ index 1b20cf24b..f1e1f624d 100644
    "speechCallPause": "Pause before she answers",
    "speechCallPauseQuick": "Short",
    "speechCallPauseNormal": "Medium",
-@@ -134,5 +149,62 @@
+@@ -134,5 +149,69 @@
    "speechCallVisualRing": "Ring",
    "speechCallVisualMono": "Line",
    "speechCallVisualGlass": "Orb",
@@ -128999,6 +129098,13 @@ index 1b20cf24b..f1e1f624d 100644
 +  "globalRulesEdit": "Rules text (the AGENTS.md the engine reads)",
 +  "globalRulesSave": "Save",
 +  "globalRulesReload": "Reload",
++  "streamingRulesTitle": "Streaming rules",
++  "streamingRulesHint": "The block written into AGENTS.md while the switch is on. Applies immediately.",
++  "streamingRulesCustom": "Customised",
++  "streamingRulesBuiltin": "Built-in default",
++  "streamingRulesReset": "Reset to default",
++  "streamingRulesSaved": "Streaming rules saved",
++  "streamingRulesResetDone": "Back to the built-in default",
 +  "globalRulesSaved": "Written to the global rules file",
 +  "globalRulesFailed": "Not saved; check that the local engine is installed",
 +  "globalRulesLoading": "Loading…",
@@ -129023,7 +129129,7 @@ index 1b20cf24b..f1e1f624d 100644
 +  "devConfigDefault": "Default: {defaultValue}"
  }
 diff --git a/app/lib/l10n/parts/speech_zh.arb b/app/lib/l10n/parts/speech_zh.arb
-index 3822fa206..0808d8339 100644
+index 3822fa206..50b20ee2c 100644
 --- a/app/lib/l10n/parts/speech_zh.arb
 +++ b/app/lib/l10n/parts/speech_zh.arb
 @@ -3,6 +3,16 @@
@@ -129080,7 +129186,7 @@ index 3822fa206..0808d8339 100644
    "speechCallPause": "停顿多久算说完",
    "speechCallPauseQuick": "快",
    "speechCallPauseNormal": "适中",
-@@ -134,5 +149,62 @@
+@@ -134,5 +149,69 @@
    "speechCallVisualRing": "光环",
    "speechCallVisualMono": "细线",
    "speechCallVisualGlass": "光球",
@@ -129121,6 +129227,13 @@ index 3822fa206..0808d8339 100644
 +  "globalRulesEdit": "全局规则正文（引擎实际读取的 AGENTS.md）",
 +  "globalRulesSave": "保存并生效",
 +  "globalRulesReload": "重新读取",
++  "streamingRulesTitle": "流式规则",
++  "streamingRulesHint": "开关打开时写进 AGENTS.md 的那段。改完立刻生效。",
++  "streamingRulesCustom": "已自定义",
++  "streamingRulesBuiltin": "内置默认",
++  "streamingRulesReset": "恢复默认",
++  "streamingRulesSaved": "流式规则已保存并生效",
++  "streamingRulesResetDone": "已恢复内置默认",
 +  "globalRulesSaved": "已写入全局规则文件",
 +  "globalRulesFailed": "没保存成功，检查本机引擎是否已安装",
 +  "globalRulesLoading": "读取中…",
@@ -130793,7 +130906,7 @@ index 000000000..c7435eed1
 +  }
 +}
 diff --git a/app/lib/phone/phone_channel.dart b/app/lib/phone/phone_channel.dart
-index 61789e5dc..be25456d0 100644
+index 61789e5dc..721f9526a 100644
 --- a/app/lib/phone/phone_channel.dart
 +++ b/app/lib/phone/phone_channel.dart
 @@ -8,6 +8,8 @@ import 'dart:async';
@@ -130965,7 +131078,7 @@ index 61789e5dc..be25456d0 100644
  
    final MethodChannel _methods;
    final EventChannel _events;
-@@ -1355,8 +1423,185 @@ class PhoneChannel {
+@@ -1355,8 +1423,199 @@ class PhoneChannel {
      return controller.stream.map(PhonePreviewFrame.parse);
    }
  
@@ -131119,6 +131232,20 @@ index 61789e5dc..be25456d0 100644
 +  Future<bool> globalRulesSet(String text) async =>
 +      await _methods.invokeMethod<bool>('globalRulesSet', {'text': text}) ?? false;
 +
++  /// 流式规则（开关打开时生效的那段）：读到的是「用户改过的」，没改过就是内置默认。
++  Future<({bool ok, bool custom, String text})> streamingRulesGet() async {
++    final raw = await _methods.invokeMapMethod<String, Object?>('streamingRulesGet');
++    return (ok: raw?['ok'] == true, custom: raw?['custom'] == true, text: (raw?['text'] as String?) ?? '');
++  }
++
++  /// 保存自定义流式规则，并立刻重写 AGENTS.md 里那段。
++  Future<bool> streamingRulesSet(String text) async =>
++      await _methods.invokeMethod<bool>('streamingRulesSet', {'text': text}) ?? false;
++
++  /// 恢复内置默认。
++  Future<bool> streamingRulesReset() async =>
++      await _methods.invokeMethod<bool>('streamingRulesReset') ?? false;
++
 +  Future<bool> assistantPromptSet({required bool on, required String text}) async =>
 +      await _methods.invokeMethod<bool>('assistantPromptSet', {'on': on, 'text': text}) ?? false;
 +
@@ -131151,7 +131278,7 @@ index 61789e5dc..be25456d0 100644
    Future<PhoneSkillReply> openSkillDraft(PhoneSkillCandidate candidate, {required bool confirmed}) =>
        _skillReply('skillDraft', {'action': 'open', 'taskId': candidate.taskId,
          'generation': candidate.generation, 'confirmed': confirmed});
-@@ -1391,6 +1636,87 @@ class PhoneChannel {
+@@ -1391,6 +1650,87 @@ class PhoneChannel {
      }
    }
  
@@ -141654,10 +141781,10 @@ index 000000000..236bec4d7
 +}
 diff --git a/app/lib/ui/settings/global_rules_page.dart b/app/lib/ui/settings/global_rules_page.dart
 new file mode 100644
-index 000000000..6415a9674
+index 000000000..6958e1411
 --- /dev/null
 +++ b/app/lib/ui/settings/global_rules_page.dart
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,204 @@
 +// 「全局规则」设置页：直接显示并编辑引擎读的那份 AGENTS.md 原文。
 +// 与设置页里「助手指令（破甲）」不同：那个写的是 App 生成的部分，这里改的是文件本身。
 +
@@ -141682,19 +141809,24 @@ index 000000000..6415a9674
 +class _GlobalRulesPageState extends ConsumerState<GlobalRulesPage> {
 +  final _channel = PhoneChannel();
 +  final _editor = TextEditingController();
++  final _streaming = TextEditingController();
 +  bool _loaded = false;
 +  bool _exists = false;
 +  bool _busy = false;
++  bool _streamingCustom = false;
++  bool _streamingBusy = false;
 +
 +  @override
 +  void initState() {
 +    super.initState();
 +    unawaited(_load());
++    unawaited(_loadStreaming());
 +  }
 +
 +  @override
 +  void dispose() {
 +    _editor.dispose();
++    _streaming.dispose();
 +    super.dispose();
 +  }
 +
@@ -141717,6 +141849,42 @@ index 000000000..6415a9674
 +    if (ok) setState(() => _exists = true);
 +    ScaffoldMessenger.of(context).showSnackBar(
 +      SnackBar(content: Text(ok ? context.l10n.globalRulesSaved : context.l10n.globalRulesFailed)),
++    );
++  }
++
++  Future<void> _loadStreaming() async {
++    final r = await _channel.streamingRulesGet();
++    if (!mounted) return;
++    setState(() {
++      _streaming.text = r.text;
++      _streamingCustom = r.custom;
++    });
++  }
++
++  Future<void> _saveStreaming() async {
++    if (_streamingBusy) return;
++    setState(() => _streamingBusy = true);
++    final ok = await _channel.streamingRulesSet(_streaming.text);
++    if (!mounted) return;
++    setState(() {
++      _streamingBusy = false;
++      if (ok) _streamingCustom = true;
++    });
++    ScaffoldMessenger.of(context).showSnackBar(
++      SnackBar(content: Text(ok ? context.l10n.streamingRulesSaved : context.l10n.globalRulesFailed)),
++    );
++  }
++
++  Future<void> _resetStreaming() async {
++    if (_streamingBusy) return;
++    setState(() => _streamingBusy = true);
++    final ok = await _channel.streamingRulesReset();
++    if (!mounted) return;
++    setState(() => _streamingBusy = false);
++    if (ok) await _loadStreaming();
++    if (!mounted) return;
++    ScaffoldMessenger.of(context).showSnackBar(
++      SnackBar(content: Text(ok ? context.l10n.streamingRulesResetDone : context.l10n.globalRulesFailed)),
 +    );
 +  }
 +
@@ -141766,6 +141934,48 @@ index 000000000..6415a9674
 +              ),
 +            ],
 +          ),
++        ListPageCard(
++          children: [
++            ListPageRow(
++              icon: AppIcons.chat,
++              title: l10n.streamingRulesTitle,
++              subtitle: _streamingCustom ? l10n.streamingRulesCustom : l10n.streamingRulesBuiltin,
++              chevron: false,
++            ),
++            Padding(
++              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
++              child: TextField(
++                key: const ValueKey('streaming-rules-editor'),
++                controller: _streaming,
++                minLines: 14,
++                maxLines: 40,
++                keyboardType: TextInputType.multiline,
++                decoration: InputDecoration(
++                  hintText: l10n.streamingRulesHint,
++                  border: const OutlineInputBorder(),
++                ),
++              ),
++            ),
++            Padding(
++              padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
++              child: Row(
++                children: [
++                  FilledButton(
++                    key: const ValueKey('streaming-rules-save'),
++                    onPressed: _streamingBusy ? null : () => unawaited(_saveStreaming()),
++                    child: Text(l10n.globalRulesSave),
++                  ),
++                  const SizedBox(width: 12),
++                  OutlinedButton(
++                    key: const ValueKey('streaming-rules-reset'),
++                    onPressed: _streamingBusy ? null : () => unawaited(_resetStreaming()),
++                    child: Text(l10n.streamingRulesReset),
++                  ),
++                ],
++              ),
++            ),
++          ],
++        ),
 +        ListPageCard(
 +          children: [
 +            ListPageRow(
