@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Fri, 04 Dec 2026 08:06:26 +0800
+Date: Fri, 04 Dec 2026 08:28:08 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 540 files changed, 43061 insertions(+), 2816 deletions(-)
+ 541 files changed, 43109 insertions(+), 2816 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a0..3e877c7ee 100644
@@ -525,8 +525,61 @@ index 000000000..63b0803d0
 +        }
 +    }
 +}
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/KKPrefs.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/KKPrefs.kt
+new file mode 100644
+index 000000000..485841310
+--- /dev/null
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/KKPrefs.kt
+@@ -0,0 +1,47 @@
++package io.github.ccch1mneyyy.dsh_app
++
++import android.content.Context
++
++/**
++ * 偏好体检：Flutter 的 shared_preferences 每次启动都会把整个文件读出来，只要里面有一个它
++ * 反序列化不了的值，**整份偏好都读失败**（实测报错 `Invalid argument: Instance of 'JObject'`），
++ * 于是设置状态永远 loaded=false，App 卡在启动页。
++ *
++ * 这里在 Dart 起来之前扫一遍：把每个键的类型记进日志；类型不是 Flutter 认得的
++ * （Boolean / Int / Long / Float / String / Set<String>）就删掉，让偏好重新可用。
++ */
++object KKPrefs {
++    private const val FILE = "FlutterSharedPreferences"
++
++    fun doctor(context: Context) {
++        try {
++            val prefs = context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
++            val all = prefs.all
++            val bad = mutableListOf<String>()
++            val edit = prefs.edit()
++            for ((key, value) in all) {
++                when (value) {
++                    is Boolean, is Int, is Long, is Float, is String -> Unit
++                    is Set<*> -> if (value.any { it !is String }) {
++                        bad += "$key=${value.javaClass.simpleName}"
++                        edit.remove(key)
++                    }
++                    else -> {
++                        bad += "$key=${value?.javaClass?.name ?: "null"}"
++                        edit.remove(key)
++                    }
++                }
++            }
++            if (bad.isEmpty()) {
++                KKBoot.trace("prefs doctor: ${all.size} keys clean")
++            } else {
++                edit.commit()
++                KKBoot.trace("prefs doctor removed ${bad.size}: $bad")
++            }
++            // 键名清单（最多 40 个），出问题时能对照是哪一类值写坏了。
++            KKBoot.trace("prefs keys: " + all.keys.take(40).joinToString(","))
++        } catch (t: Throwable) {
++            KKBoot.trace("prefs doctor FAIL ${t.javaClass.name}: ${t.message}")
++        }
++    }
++}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt
-index f7f949041..136cd00ca 100644
+index f7f949041..625e81305 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt
 @@ -8,6 +8,7 @@ import android.content.res.Configuration
@@ -619,11 +672,12 @@ index f7f949041..136cd00ca 100644
          }
      }
  
-@@ -83,17 +98,38 @@ class MainActivity : FlutterActivity() {
+@@ -83,17 +98,39 @@ class MainActivity : FlutterActivity() {
          packageManager.getActivityInfo(ComponentName(this, MainActivity::class.java), PackageManager.GET_META_DATA).metaData
  
      override fun onCreate(savedInstanceState: Bundle?) {
 +        KKBoot.trace("onCreate enter coldDart=${FlutterEngineCache.getInstance().get(ENGINE_ID) == null}")
++        KKPrefs.doctor(applicationContext)
          // 「打开 App 时自动启动」: DSH boots while Flutter starts, not after its first frame.
 -        LaunchStart.onActivityCreate(this)
 +        KKBoot.step("LaunchStart") { LaunchStart.onActivityCreate(this) }
@@ -661,7 +715,7 @@ index f7f949041..136cd00ca 100644
          // Fully transparent system bars, no OEM scrim behind the gesture handle.
          window.statusBarColor = Color.TRANSPARENT
          window.navigationBarColor = Color.TRANSPARENT
-@@ -108,15 +144,63 @@ class MainActivity : FlutterActivity() {
+@@ -108,15 +145,63 @@ class MainActivity : FlutterActivity() {
          LaunchThemeSync.sync(this)
      }
  
@@ -725,7 +779,7 @@ index f7f949041..136cd00ca 100644
          inForeground = true
          // Coming back counts as activity: the first frames may not be scheduled yet.
          framesActive = true
-@@ -152,6 +236,7 @@ class MainActivity : FlutterActivity() {
+@@ -152,6 +237,7 @@ class MainActivity : FlutterActivity() {
      }
  
      override fun onPause() {
@@ -733,7 +787,7 @@ index f7f949041..136cd00ca 100644
          inForeground = false
          framesActive = false
          applyRefreshRate()
-@@ -188,10 +273,36 @@ class MainActivity : FlutterActivity() {
+@@ -188,10 +274,36 @@ class MainActivity : FlutterActivity() {
                      applyRefreshRate()
                      result.success(null)
                  }
@@ -771,7 +825,7 @@ index f7f949041..136cd00ca 100644
                      )
                      result.success(null)
                  }
-@@ -213,7 +324,57 @@ class MainActivity : FlutterActivity() {
+@@ -213,7 +325,57 @@ class MainActivity : FlutterActivity() {
      /** Flutter produced a frame recently (see RefreshRateService): auto mode follows it. */
      private var framesActive = true
  
