@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Sat, 05 Dec 2026 00:26:01 +0800
+Date: Sat, 05 Dec 2026 07:54:27 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 554 files changed, 45120 insertions(+), 2847 deletions(-)
+ 554 files changed, 45154 insertions(+), 2854 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a0..3e877c7ee 100644
@@ -133752,7 +133752,7 @@ index 2b839a953..0737b5d1c 100644
    void _close(SpeechOutEvent event) {
      if (_ended) return;
 diff --git a/app/lib/speech/read_aloud.dart b/app/lib/speech/read_aloud.dart
-index 580c9dc24..e9e407de7 100644
+index 580c9dc24..850b84dc7 100644
 --- a/app/lib/speech/read_aloud.dart
 +++ b/app/lib/speech/read_aloud.dart
 @@ -12,6 +12,7 @@ import 'deepseek_speech.dart';
@@ -133783,24 +133783,84 @@ index 580c9dc24..e9e407de7 100644
      final speaker = ref.read(speechSpeakerProvider);
      if (settings.source != CompanionVoiceSource.deepseek && !await speaker.ready(settings)) {
        if (run != _run || !ref.mounted) return;
-@@ -78,10 +85,12 @@ class ReadAloudController extends Notifier<ReadAloudState> {
+@@ -78,11 +85,16 @@ class ReadAloudController extends Notifier<ReadAloudState> {
        if (!identical(_out, out)) return;
        switch (event) {
          case SpeechOutStarted():
 +          diagWake('read-aloud: playing');
            state = ReadAloudState(id: messageId, phase: ReadAloudPhase.playing);
          case SpeechOutDone():
-           _clear(out);
+-          _clear(out);
++          _clear(out, reason: 'done');
++        case SpeechOutStopped():
++          diagWake('read-aloud: stopped');
++          _clear(out, reason: 'stopped');
          case SpeechOutFailed(:final error):
+-          _clear(out);
 +          diagWake('read-aloud: failed $error');
-           _clear(out);
++          _clear(out, reason: 'failed');
            onError?.call(error);
          case SpeechOutLevel():
+           break;
+@@ -93,11 +105,18 @@ class ReadAloudController extends Notifier<ReadAloudState> {
+       ..finish();
+   }
+ 
+-  void _clear(SpeechOut out) {
++  /// 这一段是怎么结束的：done / stopped / failed。聊天页靠它区分「念完了」和「被打断」。
++  String? _endedReason;
++
++  /// 上一次朗读结束的原因；没结束过是 null。
++  String? get endedReason => _endedReason;
++
++  void _clear(SpeechOut out, {required String reason}) {
+     if (!identical(_out, out)) return;
+     _out = null;
+     unawaited(_sub?.cancel());
+     _sub = null;
++    _endedReason = reason;
+     state = const ReadAloudState();
+   }
+ 
+@@ -117,7 +136,10 @@ class ReadAloudController extends Notifier<ReadAloudState> {
+     unawaited(_sub?.cancel());
+     _sub = null;
+     out?.stop();
+-    if (state.id != null) state = const ReadAloudState();
++    if (state.id != null) {
++      _endedReason = 'stopped';
++      state = const ReadAloudState();
++    }
+   }
+ }
+ 
 diff --git a/app/lib/speech/speech_out.dart b/app/lib/speech/speech_out.dart
-index b8918b40e..df34b6cf8 100644
+index b8918b40e..176c9885c 100644
 --- a/app/lib/speech/speech_out.dart
 +++ b/app/lib/speech/speech_out.dart
-@@ -58,6 +58,14 @@ abstract class SpeechOut {
+@@ -38,11 +38,20 @@ final class SpeechOutLevel extends SpeechOutEvent {
+   final double value;
+ }
+ 
+-/// Everything given was spoken (or [stop] ended it).
++/// Everything given was spoken. [stop] does not report this.
+ final class SpeechOutDone extends SpeechOutEvent {
+   const SpeechOutDone();
+ }
+ 
++/// Playing was cut short by [stop]: the text did not run out.
++///
++/// Kept apart from [SpeechOutDone] on purpose — "said everything" and "was
++/// interrupted" drive different behaviour (a wait_spoken gate may only open on
++/// the former).
++final class SpeechOutStopped extends SpeechOutEvent {
++  const SpeechOutStopped();
++}
++
+ final class SpeechOutFailed extends SpeechOutEvent {
+   const SpeechOutFailed(this.error);
+   final Object error;
+@@ -58,6 +67,14 @@ abstract class SpeechOut {
    /// Silence now; [SpeechOutDone] follows.
    void stop();
  
@@ -133815,7 +133875,7 @@ index b8918b40e..df34b6cf8 100644
    Stream<SpeechOutEvent> get events;
  
    /// Ended: done, stopped or failed.
-@@ -144,6 +152,12 @@ class SpeechChunker {
+@@ -144,6 +161,12 @@ class SpeechChunker {
  
    void add(String text) => _buffer.write(text);
  
@@ -133828,7 +133888,7 @@ index b8918b40e..df34b6cf8 100644
    /// The pieces ready now; with [final_], everything left.
    List<String> take({bool final_ = false}) {
      final out = <String>[];
-@@ -305,6 +319,12 @@ class DeepSeekOut implements SpeechOut {
+@@ -305,6 +328,12 @@ class DeepSeekOut implements SpeechOut {
      if (_pieces.isEmpty && !_writing) _end();
    }
  
@@ -133841,7 +133901,7 @@ index b8918b40e..df34b6cf8 100644
    void _queue(List<String> texts) {
      for (final text in texts) {
        _pieces.add(_Piece(text));
-@@ -381,6 +401,13 @@ class DeepSeekOut implements SpeechOut {
+@@ -381,6 +410,13 @@ class DeepSeekOut implements SpeechOut {
                }
              }
              var waiting = await _audio.write(id, chunk);
@@ -133855,10 +133915,14 @@ index b8918b40e..df34b6cf8 100644
              while (waiting > _waitingBytes && !_stopped) {
                await Future<void>.delayed(const Duration(milliseconds: 150));
                waiting = await _audio.waiting(id);
-@@ -431,6 +458,20 @@ class DeepSeekOut implements SpeechOut {
-     _close(const SpeechOutDone());
-   }
- 
+@@ -428,7 +464,21 @@ class DeepSeekOut implements SpeechOut {
+     _stopped = true;
+     _cancelFetches();
+     if (_opened) unawaited(_audio.stop());
+-    _close(const SpeechOutDone());
++    _close(const SpeechOutStopped());
++  }
++
 +  @override
 +  void dropPending() {
 +    if (_stopped || _ended) return;
@@ -133871,12 +133935,10 @@ index b8918b40e..df34b6cf8 100644
 +      piece.chunks.clear();
 +    }
 +    _pieces.removeWhere((piece) => !identical(piece, keep));
-+  }
-+
+   }
+ 
    @override
-   String get heard {
-     final out = <String>[];
-@@ -547,6 +588,12 @@ class SpeakerOut implements SpeechOut {
+@@ -547,6 +597,12 @@ class SpeakerOut implements SpeechOut {
      _say(_chunker.take());
    }
  
@@ -133889,21 +133951,23 @@ index b8918b40e..df34b6cf8 100644
    @override
    void finish() {
      if (_finished || _ended) return;
-@@ -639,6 +686,14 @@ class SpeakerOut implements SpeechOut {
-     _close(const SpeechOutDone());
-   }
- 
+@@ -636,7 +692,15 @@ class SpeakerOut implements SpeechOut {
+     _open.clear();
+     _held.clear();
+     onPlaying?.call(false);
+-    _close(const SpeechOutDone());
++    _close(const SpeechOutStopped());
++  }
++
 +  @override
 +  void dropPending() {
 +    if (_ended) return;
 +    _chunker.clear();
 +    // 已经交给系统在念的那几句念完；还没轮到的丢掉。
 +    _held.clear();
-+  }
-+
+   }
+ 
    void _close(SpeechOutEvent last) {
-     if (_ended) return;
-     if (last is SpeechOutFailed) unawaited(const DiagnosticsChannel().recordVoiceStage('failed'));
 diff --git a/app/lib/speech/speech_settings.dart b/app/lib/speech/speech_settings.dart
 index 7dfbb157b..aa2e0c90c 100644
 --- a/app/lib/speech/speech_settings.dart
@@ -135798,7 +135862,7 @@ index 0702d0aed..bde4c2c38 100644
    }
    return rows;
 diff --git a/app/lib/ui/chat/chat_screen.dart b/app/lib/ui/chat/chat_screen.dart
-index 46d2fd320..62d168be3 100644
+index 46d2fd320..a9a696dba 100644
 --- a/app/lib/ui/chat/chat_screen.dart
 +++ b/app/lib/ui/chat/chat_screen.dart
 @@ -19,6 +19,7 @@ import '../../runtime/local_footprint.dart' show RuntimeMissing;
@@ -135895,7 +135959,7 @@ index 46d2fd320..62d168be3 100644
        _switchDraft(next);
      });
      ref.listenManual(activeConnectionProvider.select((c) => c.value?.client), (_, _) {
-@@ -530,8 +574,202 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -530,8 +574,207 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      return size.width < WindowClass.mediumMin && size.height >= WindowClass.compactHeight;
    }
  
@@ -135953,12 +136017,17 @@ index 46d2fd320..62d168be3 100644
 +    _callWasLive = ActiveCall.instance.live;
 +    _autoReadStateSub = ref.listenManual(readAloudProvider, (prev, next) {
 +      if (prev?.id != null && next.id == null) {
-+        // 这一段念完了（或被停掉）。只有它正是 wait_spoken 在等的那一段时才放行：
-+        // 否则模型会在上一段念完时就被放走，表现出来就是「永远落后一段」。
++        // 这一段结束了。只有「真的念完」才允许放行 wait_spoken：被 stop 掐断、
++        // 合成失败都如实回「被打断」，否则模型会以为用户已经听见了。
 +        final finished = _autoReading;
 +        _autoReading = null;
-+        if (_spokenWaitKey == null || _spokenWaitKey == finished) {
-+          _completeSpokenWait('spoken');
++        final reason = ref.read(readAloudProvider.notifier).endedReason;
++        if (reason == 'done') {
++          if (_spokenWaitKey == null || _spokenWaitKey == finished) {
++            _completeSpokenWait('spoken');
++          }
++        } else {
++          _completeSpokenWait('interrupted');
 +        }
 +        _pumpAutoRead();
 +      }
@@ -136098,7 +136167,7 @@ index 46d2fd320..62d168be3 100644
      _toTop?.dispose();
      _dropPreparedPhoneSkill();
      WidgetsBinding.instance.removeObserver(this);
-@@ -1072,6 +1310,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1072,6 +1315,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
          if (ownsDraft() && mounted) await _startCall(ownsDraft);
          return;
        }
@@ -136109,7 +136178,7 @@ index 46d2fd320..62d168be3 100644
        if (choice is GenerateChoice) {
          if (ownsDraft()) _enterGenerate();
          return;
-@@ -1474,33 +1716,94 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1474,33 +1721,94 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      showUsageSheet(context, sessionId: sessionId, model: model);
    }
  
@@ -136212,7 +136281,7 @@ index 46d2fd320..62d168be3 100644
      );
    }
  
-@@ -2176,6 +2479,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -2176,6 +2484,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                                        strip: false,
                                      ),
                                    ),
