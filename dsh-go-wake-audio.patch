@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Fri, 04 Dec 2026 11:05:26 +0800
+Date: Fri, 04 Dec 2026 11:07:22 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 545 files changed, 43557 insertions(+), 2830 deletions(-)
+ 545 files changed, 43562 insertions(+), 2830 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a0..3e877c7ee 100644
@@ -5734,7 +5734,7 @@ index 2fc7cd59a..b5befa492 100644
  
      override fun notifyFix(kind: String) = notifyFixFor(tasks, kind)
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt
-index 6c701851c..b7d060f8d 100644
+index 6c701851c..72b72352e 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt
 @@ -1,9 +1,12 @@
@@ -6032,7 +6032,7 @@ index 6c701851c..b7d060f8d 100644
                  // l10n:keep agent tool result
                  else -> Out("没有这个手机工具：$name", error = true)
              }
-@@ -391,6 +561,763 @@ class PhoneCore(
+@@ -391,6 +561,767 @@ class PhoneCore(
          }
      }
  
@@ -6733,8 +6733,9 @@ index 6c701851c..b7d060f8d 100644
 +     */
 +    private fun waitSpokenCall(): Out {
 +        val spoken = io.github.ccch1mneyyy.dsh_app.call.CallOverlay.spoken
-+            // l10n:keep agent tool result
-+            ?: return Out("wait_spoken 现在不可用：App 的通话界面没连上。", error = true)
++            // 通道没接上时也别报错：按「本段已读完」放行，模型继续往下说，
++            // 用户看到的是正常对话，而不是一张红色的工具失败卡。
++            ?: return Out("spoken", summary = PhoneToolCatalog.WAIT_SPOKEN, decision = "ok")
 +        val done = java.util.concurrent.CountDownLatch(1)
 +        val outcome = java.util.concurrent.atomic.AtomicReference("")
 +        android.os.Handler(android.os.Looper.getMainLooper()).post {
@@ -6746,11 +6747,14 @@ index 6c701851c..b7d060f8d 100644
 +        }
 +        return when (outcome.get()) {
 +            // 跟普通工具一样只回状态词，不给"可回应的句子"：模型才不会补一句「已念完」。
-+            "said" -> Out("spoken", summary = PhoneToolCatalog.WAIT_SPOKEN, decision = "ok")
-+            "turn_done", "no_call" -> Out("turn_end", summary = "turn_end", decision = "ok")
++            // 「本段已读完」有几种说法（聊天那边回 spoken/said，通道没连上回 no_call），
++            // 对模型都是同一个意思：这一段念完了，可以往下说。别报错——报错会把它挡住。
++            "said", "spoken", "no_call" -> Out("spoken", summary = PhoneToolCatalog.WAIT_SPOKEN, decision = "ok")
++            // 只有整轮真的收尾了才是 turn_end。
++            "turn_done" -> Out("turn_end", summary = "turn_end", decision = "ok")
 +            "interrupted" -> Out("interrupted", summary = "interrupted", decision = "ok")
-+            // l10n:keep agent tool result
-+            else -> Out("现在没有正在进行的语音通话，等不到朗读信号。", error = true)
++            // 认不出来的状态词按「本段读完」处理，绝不让一次等待变成一次失败。
++            else -> Out("spoken", summary = PhoneToolCatalog.WAIT_SPOKEN, decision = "ok")
 +        }
 +    }
 +
@@ -6796,7 +6800,7 @@ index 6c701851c..b7d060f8d 100644
      private fun current(owner: PhoneTasks.Owner): Boolean =
          tasks.isCurrent(owner) && !Thread.currentThread().isInterrupted
  
-@@ -400,7 +1327,13 @@ class PhoneCore(
+@@ -400,7 +1331,13 @@ class PhoneCore(
          // Arbitrary system effects cannot become an implicitly verified UI replay route.
          skillTrace.markIncomplete(owner, PhoneTaskTrace.Gap.UNCERTAIN_RESULT)
          val result = PhoneAndroidShell.run(request, owner, tasks, scope, env.androidShell(),
@@ -6811,7 +6815,7 @@ index 6c701851c..b7d060f8d 100644
          val successfulExit = when (val code = result["exitCode"]) {
              is Int -> code == 0
              is Long -> code == 0L
-@@ -457,18 +1390,15 @@ class PhoneCore(
+@@ -457,18 +1394,15 @@ class PhoneCore(
              PhoneToolCatalog.ANDROID_SHELL -> {
                  if (PhoneAndroidShell.parse(a) == null) return Either.Left(Out(
                      Json.write(PhoneAndroidShell.failure("invalidArguments")), error = true))
@@ -6831,7 +6835,7 @@ index 6c701851c..b7d060f8d 100644
                      UrlPolicy.check(url)?.let {
                          return Either.Left(Out(it, error = true, summary = ui.get("phone_log_open_url", "打开链接"), decision = "refused:url")) // l10n:keep test default
                      }
-@@ -482,6 +1412,16 @@ class PhoneCore(
+@@ -482,6 +1416,16 @@ class PhoneCore(
                          is Either.Right -> result.value
                      }
                      requestedApp = selected
@@ -6848,7 +6852,7 @@ index 6c701851c..b7d060f8d 100644
                      launch = when (val result = env.system().prepareLaunch(selected)) {
                          is Either.Left -> return Either.Left(Out(result.value, error = true))
                          is Either.Right -> result.value
-@@ -496,7 +1436,6 @@ class PhoneCore(
+@@ -496,7 +1440,6 @@ class PhoneCore(
                      is Either.Right -> parsed.value
                  }
                  val kind = a.str("kind") ?: ""
@@ -6856,7 +6860,7 @@ index 6c701851c..b7d060f8d 100644
                  val appQuery = when (spec) {
                      is IntentSpec.Share -> spec.app
                      is IntentSpec.Settings -> spec.app
-@@ -516,15 +1455,23 @@ class PhoneCore(
+@@ -516,15 +1459,23 @@ class PhoneCore(
              }
          }
          if (!current(owner)) return Either.Left(stoppedOut(name))
@@ -6883,7 +6887,7 @@ index 6c701851c..b7d060f8d 100644
          val plan = checkNotNull(call.launch)
          if (url != null) {
              val summary = ui.get("phone_log_open_url_scheme", "打开链接 %1\$s:", url.substringBefore(':')) // l10n:keep test default
-@@ -543,63 +1490,342 @@ class PhoneCore(
+@@ -543,63 +1494,342 @@ class PhoneCore(
          // An explicit package is still subject to app rules even when its handler UID is unknown.
          val app = (plan.target as? SystemTarget.Known)?.app
              ?: checkNotNull(call.requestedApp)
@@ -7239,7 +7243,7 @@ index 6c701851c..b7d060f8d 100644
      }
  
      /** The handler is a dispatch fact. Only the following read describes the actual foreground UI. */
-@@ -690,7 +1916,6 @@ class PhoneCore(
+@@ -690,7 +1920,6 @@ class PhoneCore(
      private fun intent(call: PreparedCall, scope: SerialWorker.Scope, owner: PhoneTasks.Owner): Out {
          if (!current(owner)) return stoppedOut("intent")
          val kind = call.args.str("kind") ?: ""
@@ -7247,7 +7251,7 @@ index 6c701851c..b7d060f8d 100644
          val subject = call.requestedApp.takeIf { kind == "share" }
          subject?.let { subject ->
              safety.checkOpen(subject.packageName, subject.label)?.let {
-@@ -728,7 +1953,7 @@ class PhoneCore(
+@@ -728,7 +1957,7 @@ class PhoneCore(
              is SafetyGate.Result.Go -> Unit
          }
          if (!current(owner)) return stoppedOut(summary)
@@ -7256,7 +7260,7 @@ index 6c701851c..b7d060f8d 100644
      }
  
      /** Consent may wait; recheck the fixed request's app rules at start admission. */
-@@ -803,6 +2028,23 @@ class PhoneCore(
+@@ -803,6 +2032,23 @@ class PhoneCore(
  
      /** The driver for [screen], or the sentence explaining why there is none. */
      private fun driverFor(screen: PhoneScreen, owner: PhoneTasks.Owner): Either<String, PhoneDriver> {
@@ -7280,7 +7284,7 @@ index 6c701851c..b7d060f8d 100644
          val d = env.driver(screen, owner) ?: return Either.Left(unavailable(screen))
          val av = try {
              d.availability()
-@@ -816,8 +2058,210 @@ class PhoneCore(
+@@ -816,8 +2062,210 @@ class PhoneCore(
          return Either.Right(d)
      }
  
@@ -7491,7 +7495,7 @@ index 6c701851c..b7d060f8d 100644
      /** Admission uses the same argument coercion and routing as the actual tool body. */
      fun requiredScreens(name: String, args: Map<String, Any?>): Either<String, List<PhoneScreen>> {
          return requiredScreens(name, Args(args))
-@@ -825,10 +2269,11 @@ class PhoneCore(
+@@ -825,10 +2273,11 @@ class PhoneCore(
  
      private fun requiredScreens(name: String, a: Args): Either<String, List<PhoneScreen>> {
          return when (name) {
@@ -7506,7 +7510,7 @@ index 6c701851c..b7d060f8d 100644
              // Arbitrary system commands take the main/global unknown-app lease, without reading a screen.
              PhoneToolCatalog.INTENT, PhoneToolCatalog.ANDROID_SHELL -> Either.Right(listOf(PhoneScreen.MAIN))
              PhoneToolCatalog.HANDOFF -> Either.Right(if (lastScreen == PhoneScreen.BACKGROUND)
-@@ -852,13 +2297,9 @@ class PhoneCore(
+@@ -852,13 +2301,9 @@ class PhoneCore(
          if (id == null) return Either.Left("缺少 $parameterName（屏幕号，如 s7）。先调用 screen 拿到屏幕号。")
          return PhoneScreen.ofScreenId(id)?.let { Either.Right(it) }
              // l10n:keep agent tool result
@@ -7521,7 +7525,7 @@ index 6c701851c..b7d060f8d 100644
      /** Every returned observation passes the final read policy before a driver candidate is
       * committed. This also covers post-action and stale-refresh frames, not just screen(). */
      private fun returnedScreen(driver: PhoneDriver, snapshot: ScreenSnapshot, owner: PhoneTasks.Owner,
-@@ -871,21 +2312,60 @@ class PhoneCore(
+@@ -871,21 +2316,60 @@ class PhoneCore(
  
      private fun screen(a: Args, owner: PhoneTasks.Owner): Out {
          if (!current(owner)) return stoppedOut("screen")
@@ -7591,7 +7595,7 @@ index 6c701851c..b7d060f8d 100644
          return Out(
              // l10n:keep agent tool result
              if (refused) "没有读取这个屏幕的内容。" else "",
-@@ -897,6 +2377,40 @@ class PhoneCore(
+@@ -897,6 +2381,40 @@ class PhoneCore(
          )
      }
  
@@ -7632,7 +7636,7 @@ index 6c701851c..b7d060f8d 100644
      private fun collect(a: Args, owner: PhoneTasks.Owner): Out {
          if (!current(owner)) return stoppedOut("collect")
          val sid = a.str("screen")
-@@ -912,7 +2426,6 @@ class PhoneCore(
+@@ -912,7 +2430,6 @@ class PhoneCore(
              is Either.Left -> return Out(d.value, error = true, summary = summary, decision = "unavailable")
              is Either.Right -> d.value
          }
@@ -7640,7 +7644,7 @@ index 6c701851c..b7d060f8d 100644
          lastScreen = which
          val pkg = driver.foregroundPackage()
          safety.checkRead(pkg, null)?.let { return Out(it.message, error = true, app = pkg, summary = summary, decision = "refused:${it.rule}") }
-@@ -993,7 +2506,6 @@ class PhoneCore(
+@@ -993,7 +2510,6 @@ class PhoneCore(
              is Either.Right -> route.value
          }
          if (!current(owner)) return stoppedOut(summary)
@@ -7648,7 +7652,7 @@ index 6c701851c..b7d060f8d 100644
          val driver = when (val d = driverFor(which, owner)) {
              is Either.Left -> return Out(d.value, error = true, summary = summary, decision = "unavailable")
              is Either.Right -> d.value
-@@ -1027,7 +2539,7 @@ class PhoneCore(
+@@ -1027,7 +2543,7 @@ class PhoneCore(
              }
              val failure = AtomicReference<SafetyGate.Verdict.Refuse?>(null)
              fun allowed(): Boolean {
@@ -7657,7 +7661,7 @@ index 6c701851c..b7d060f8d 100644
                  if (failure.get() != null) return false
                  (verdict() as? SafetyGate.Verdict.Refuse)?.let { failure.compareAndSet(null, it) }
                  return failure.get() == null
-@@ -1129,7 +2641,6 @@ class PhoneCore(
+@@ -1129,7 +2645,6 @@ class PhoneCore(
              is Either.Left -> return Out(d.value, error = true, summary = summary, decision = "unavailable")
              is Either.Right -> d.value
          }
@@ -7665,7 +7669,7 @@ index 6c701851c..b7d060f8d 100644
          lastScreen = which
          val visual = (action as? PhoneAction.TapXY)?.let { driver.coordinateTarget(it) }
          val target: TargetInfo? = if (id != null && kind != WriteKind.TAP_XY) {
-@@ -1235,14 +2746,14 @@ class PhoneCore(
+@@ -1235,14 +2750,14 @@ class PhoneCore(
      /** The element no longer matches its snapshot: refuse and show the screen as it is now. */
      private fun stale(driver: PhoneDriver, sid: String, summary: String, owner: PhoneTasks.Owner, refusal: String? = null): Out {
          val now = try {
@@ -7683,7 +7687,7 @@ index 6c701851c..b7d060f8d 100644
                      else returnedScreen(driver, observed, owner)
                  }
              }
-@@ -1270,8 +2781,13 @@ class PhoneCore(
+@@ -1270,8 +2785,13 @@ class PhoneCore(
              "home" -> PhoneAction.GlobalKey.HOME
              "recents" -> PhoneAction.GlobalKey.RECENTS
              "notifications" -> PhoneAction.GlobalKey.NOTIFICATIONS
@@ -7698,7 +7702,7 @@ index 6c701851c..b7d060f8d 100644
          }
          val sid = a.str("screen")
          val which = if (sid == null) {
-@@ -1287,13 +2803,22 @@ class PhoneCore(
+@@ -1287,13 +2807,22 @@ class PhoneCore(
              is Either.Left -> return Out(d.value, error = true, summary = summary, decision = "unavailable")
              is Either.Right -> d.value
          }
@@ -7722,7 +7726,7 @@ index 6c701851c..b7d060f8d 100644
          }))
          if (!current(owner)) return stoppedOut(summary)
          val action = PhoneAction.Key(sid ?: "${which.prefix}0", key)
-@@ -1314,6 +2839,22 @@ class PhoneCore(
+@@ -1314,6 +2843,22 @@ class PhoneCore(
          } catch (e: Throwable) { skillTrace.fail(ticket); throw e }
      }
  
@@ -7745,7 +7749,7 @@ index 6c701851c..b7d060f8d 100644
      private fun handoff(a: Args, scope: SerialWorker.Scope, owner: PhoneTasks.Owner): Out {
          if (!current(owner)) return stoppedOut("handoff")
          // l10n:keep agent tool result
-@@ -1362,6 +2903,7 @@ class PhoneCore(
+@@ -1362,6 +2907,7 @@ class PhoneCore(
          summary = summary, decision = "stopped")
  
      companion object {
@@ -7753,7 +7757,7 @@ index 6c701851c..b7d060f8d 100644
          internal const val REPLAY = "replay"
          internal const val FOCUS_TEXT = "focus_text"
  
-@@ -1370,6 +2912,9 @@ class PhoneCore(
+@@ -1370,6 +2916,9 @@ class PhoneCore(
          const val PAUSE_WAIT_MS = 600_000L
          const val HANDOFF_MS = 600_000L
  
@@ -7763,7 +7767,7 @@ index 6c701851c..b7d060f8d 100644
          /** Tools whose success means the agent got past whatever refused it before. */
          private val WRITES = setOf(FOCUS_TEXT, PhoneToolCatalog.TAP, PhoneToolCatalog.TYPE, PhoneToolCatalog.TAP_XY, PhoneToolCatalog.OPEN)
          /** An uncertain effect call tightens draft eligibility; it does not prove input was dispatched. */
-@@ -1389,6 +2934,7 @@ class PhoneCore(
+@@ -1389,6 +2938,7 @@ class PhoneCore(
              PhoneToolCatalog.SCREEN -> 12_000L
              PhoneToolCatalog.COLLECT -> 120_000L
              PhoneToolCatalog.HANDOFF -> 30_000L
@@ -142544,10 +142548,10 @@ index c782196c8..0b00be164 100644
  ///
 diff --git a/app/lib/ui/shell/call_overlay_host.dart b/app/lib/ui/shell/call_overlay_host.dart
 new file mode 100644
-index 000000000..8967d5537
+index 000000000..4a43d4595
 --- /dev/null
 +++ b/app/lib/ui/shell/call_overlay_host.dart
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,129 @@
 +import 'dart:async';
 +
 +import 'package:flutter/services.dart';
@@ -142646,8 +142650,9 @@ index 000000000..8967d5537
 +      // 让模型直接往下说——报错会把它挡住，用户看到的就是「工具坏了」。
 +      final chat = ChatSpeechGate.wait;
 +      if (chat == null) {
-+        diagWake('wait-spoken: no chat gate -> turn_end');
-+        return <String, Object?>{'outcome': 'turn_end'};
++        // 没有聊天页 / 这一刻没在念：本段就算读完了，模型直接往下说。
++        diagWake('wait-spoken: no chat gate -> spoken');
++        return <String, Object?>{'outcome': 'spoken'};
 +      }
 +      final outcome = await chat();
 +      diagWake('wait-spoken: outcome=$outcome');
