@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Fri, 04 Dec 2026 09:41:00 +0800
+Date: Fri, 04 Dec 2026 10:02:30 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 543 files changed, 43333 insertions(+), 2828 deletions(-)
+ 545 files changed, 43548 insertions(+), 2830 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a0..3e877c7ee 100644
@@ -456,10 +456,10 @@ index 1473ba240..63103317b 100644
           https://developer.android.com/training/package-visibility and
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/KKBoot.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/KKBoot.kt
 new file mode 100644
-index 000000000..63b0803d0
+index 000000000..7cb9dd933
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/KKBoot.kt
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,75 @@
 +package io.github.ccch1mneyyy.dsh_app
 +
 +import io.github.ccch1mneyyy.dsh_app.wake.WakeTrace
@@ -524,13 +524,23 @@ index 000000000..63b0803d0
 +            start()
 +        }
 +    }
++
++    /** 静默走一步：成功不记，失败才记一笔（插件挂载这类高频点用这个，别刷屏）。 */
++    inline fun <T> quiet(name: String, block: () -> T): T {
++        try {
++            return block()
++        } catch (t: Throwable) {
++            trace("$name FAIL ${t.javaClass.name}: ${t.message}")
++            throw t
++        }
++    }
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/KKPrefs.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/KKPrefs.kt
 new file mode 100644
-index 000000000..2108b0daf
+index 000000000..8ba753907
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/KKPrefs.kt
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,119 @@
 +package io.github.ccch1mneyyy.dsh_app
 +
 +import android.content.Context
@@ -553,20 +563,22 @@ index 000000000..2108b0daf
 +        try {
 +            val prefs = context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
 +            val all = prefs.all
-+            KKBoot.trace("prefs doctor: ${all.size} keys")
-+            // 逐个键的类型与大小：坏值在这里一眼能认出来（异常大的 String、非基本类型等）。
-+            val dump = all.entries.joinToString(", ") { (key, value) ->
-+                val type = value?.javaClass?.simpleName ?: "null"
-+                val size = when (value) {
-+                    is String -> value.length
-+                    is Set<*> -> value.size
-+                    else -> 0
-+                }
-+                "$key=$type($size)"
-+            }
-+            KKBoot.trace("prefs dump: $dump")
 +            val ok = normalize(context, all)
-+            KKBoot.trace("prefs normalize ok=$ok")
++            // 只在出问题时才把键的类型/大小打出来，正常启动只留一行。
++            if (ok) {
++                KKBoot.trace("prefs doctor: ${all.size} keys ok")
++            } else {
++                val dump = all.entries.joinToString(", ") { (key, value) ->
++                    val type = value?.javaClass?.simpleName ?: "null"
++                    val size = when (value) {
++                        is String -> value.length
++                        is Set<*> -> value.size
++                        else -> 0
++                    }
++                    "$key=$type($size)"
++                }
++                KKBoot.trace("prefs doctor FAILED normalize: $dump")
++            }
 +        } catch (t: Throwable) {
 +            KKBoot.trace("prefs doctor FAIL ${t.javaClass.name}: ${t.message}")
 +        }
@@ -649,7 +661,7 @@ index 000000000..2108b0daf
 +        context.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit().clear().commit()
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt
-index f7f949041..318b3f987 100644
+index f7f949041..4a04ecd73 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt
 @@ -8,6 +8,7 @@ import android.content.res.Configuration
@@ -701,7 +713,7 @@ index f7f949041..318b3f987 100644
 +        KKBoot.trace("provideFlutterEngine: new engine")
 +        return KKBoot.step("FlutterEngine ctor") { FlutterEngine(applicationContext) }.also { engine ->
 +            fun plug(p: io.flutter.embedding.engine.plugins.FlutterPlugin) {
-+                KKBoot.step("plugin ${p.javaClass.simpleName}") { engine.plugins.add(p) }
++                KKBoot.quiet("plugin ${p.javaClass.simpleName}") { engine.plugins.add(p) }
 +            }
 +            plug(RuntimePlugin())
 +            plug(PhonePlugin())
@@ -134553,40 +134565,55 @@ index 000000000..cceee81c5
 +}
 diff --git a/app/lib/state/native_prefs_store.dart b/app/lib/state/native_prefs_store.dart
 new file mode 100644
-index 000000000..787eb5704
+index 000000000..f669fcb40
 --- /dev/null
 +++ b/app/lib/state/native_prefs_store.dart
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,98 @@
 +import 'package:flutter/services.dart';
 +import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
++import 'package:shared_preferences_platform_interface/types.dart';
 +
-+/// 把 Flutter 的偏好存储整个换成原生实现（通道 `dsh/kkprefs`）。
++/// 把 Flutter 的偏好存储换成原生实现（通道 `dsh/kkprefs`）——**这是正式实现，不是兜底**。
 +///
-+/// 原因：shared_preferences_android 2.5.x 改成了 JNI 直连 Java，它的解码器只认
-+/// Long / Double / String / Boolean / 数组 / List / Map，**不认 `java.util.Set`**。
-+/// 而 Flutter 存 `List<String>` 时 Android 底层存的就是 `Set<String>`，于是只要偏好里
-+/// 有一个列表型设置，整份 `getAll()` 就抛 `Invalid argument: Instance of 'JObject'`，
-+/// 所有设置读不出来、App 卡在启动页。
++/// 为什么自建：`shared_preferences_android` 2.5.x 改成 JNI 直连 Java 之后，解码器不认
++/// `java.util.Set`，而 Flutter 的 `List<String>` 在 Android 上正是存成 `Set<String>`。
++/// 结果：只要偏好里有一个列表型设置，整份 `getAll()` 就抛
++/// `Invalid argument: Instance of 'JObject'`，所有设置读不出来、App 卡在启动页。
 +///
-+/// 这里不再用插件，直接读写 SharedPreferences（原生侧 `KKPrefs`）：
-+/// 键仍带 `flutter.` 前缀（legacy API 自己会剥），列表以 List 返回，不再出现 Set。
++/// 契约（必须与 `SharedPreferences` 的 legacy 实现一致）：
++/// - 键保留存储里的原样，带 `flutter.` 前缀；前缀由 `SharedPreferences` 自己剥。
++/// - `Int` 存 Long、`Double` 存 Float、`StringList` 存 StringSet；读回时列表一律以 List 返回。
++/// - 只认 Boolean / Int / Long / Float / String / StringSet，其它类型读时跳过（局部降级，
++///   绝不让整份读取失败）。
 +class NativePrefsStore extends SharedPreferencesStorePlatform {
-+  NativePrefsStore();
++  NativePrefsStore({MethodChannel? channel}) : _channel = channel ?? _defaultChannel;
 +
-+  static const _channel = MethodChannel('dsh/kkprefs');
++  static const _defaultChannel = MethodChannel('dsh/kkprefs');
++  final MethodChannel _channel;
 +
 +  @override
 +  Future<Map<String, Object>> getAll() async {
 +    final raw = await _channel.invokeMethod<Map<Object?, Object?>>('getAll');
 +    final out = <String, Object>{};
-+    if (raw != null) {
-+      for (final entry in raw.entries) {
-+        final key = entry.key;
-+        final value = entry.value;
-+        if (key is String && value != null) out[key] = value;
-+      }
++    if (raw == null) return out;
++    for (final entry in raw.entries) {
++      final key = entry.key;
++      final value = entry.value;
++      // null 是「这个键没有值」，跳过而不是塞 null：Map<String, Object> 不接受它。
++      if (key is String && value != null) out[key] = value;
 +    }
 +    return out;
++  }
++
++  @override
++  Future<Map<String, Object>> getAllWithParameters(GetAllParameters parameters) async {
++    final all = await getAll();
++    final prefix = parameters.filter.prefix;
++    final allow = parameters.filter.allowList;
++    return <String, Object>{
++      for (final entry in all.entries)
++        if (entry.key.startsWith(prefix) && (allow == null || allow.contains(entry.key))) entry.key: entry.value,
++    };
 +  }
 +
 +  @override
@@ -134619,6 +134646,25 @@ index 000000000..787eb5704
 +    } on PlatformException {
 +      return false;
 +    }
++  }
++
++  @override
++  Future<bool> clearWithPrefix(String prefix) => clearWithParameters(
++        ClearParameters(filter: PreferencesFilter(prefix: prefix)),
++      );
++
++  @override
++  Future<bool> clearWithParameters(ClearParameters parameters) async {
++    final prefix = parameters.filter.prefix;
++    final allow = parameters.filter.allowList;
++    final all = await getAll();
++    var ok = true;
++    for (final key in all.keys) {
++      if (!key.startsWith(prefix)) continue;
++      if (allow != null && !allow.contains(key)) continue;
++      ok = await remove(key) && ok;
++    }
++    return ok;
 +  }
 +}
 diff --git a/app/lib/state/phone_state.dart b/app/lib/state/phone_state.dart
@@ -145589,7 +145635,7 @@ index bd68e4ea2..9f684ab6e 100644
    return out;
  }
 diff --git a/app/pubspec.lock b/app/pubspec.lock
-index d2ab11436..5ad801da4 100644
+index d2ab11436..86f3dcbc2 100644
 --- a/app/pubspec.lock
 +++ b/app/pubspec.lock
 @@ -809,6 +809,14 @@ packages:
@@ -145607,11 +145653,28 @@ index d2ab11436..5ad801da4 100644
    platform:
      dependency: transitive
      description:
+@@ -946,7 +954,7 @@ packages:
+     source: hosted
+     version: "2.4.1"
+   shared_preferences_platform_interface:
+-    dependency: "direct dev"
++    dependency: "direct main"
+     description:
+       name: shared_preferences_platform_interface
+       sha256: "649dc798a33931919ea356c4305c2d1f81619ea6e92244070b520187b5140ef9"
 diff --git a/app/pubspec.yaml b/app/pubspec.yaml
-index 182116dbd..b5a342530 100644
+index 182116dbd..c521d2328 100644
 --- a/app/pubspec.yaml
 +++ b/app/pubspec.yaml
-@@ -52,6 +52,8 @@ dependencies:
+@@ -44,6 +44,7 @@ dependencies:
+   cupertino_icons: ^1.0.8
+   flutter_riverpod: ^3.4.3
+   shared_preferences: ^2.5.6
++  shared_preferences_platform_interface: ^2.4.2
+   flutter_secure_storage: ^11.2.0
+   webview_flutter: ^4.14.1
+   webview_flutter_android: ^4.14.1
+@@ -52,6 +53,8 @@ dependencies:
    val_latex_flutter: ^0.1.3
    re_highlight: ^0.0.3
    path_provider: ^2.1.6
@@ -145620,6 +145683,14 @@ index 182116dbd..b5a342530 100644
    url_launcher: ^6.3.3
    dsh_client:
      path: ../packages/dsh_client
+@@ -103,7 +106,6 @@ dependencies:
+ dev_dependencies:
+   flutter_test:
+     sdk: flutter
+-  shared_preferences_platform_interface: ^2.4.2
+ 
+   # The "flutter_lints" package below contains a set of recommended lints to
+   # encourage good coding practices. The lint set provided by the package is
 @@ -161,6 +163,8 @@ flutter:
      - assets/licenses/jquery-3.7.1-LICENSE.txt
      - assets/licenses/lodash-4.17.21-LICENSE.txt
@@ -145821,6 +145892,111 @@ index b56e125db..71c13c85e 100644
 +    rig.call.hangUp();
 +  });
  }
+diff --git a/app/test/state/native_prefs_store_test.dart b/app/test/state/native_prefs_store_test.dart
+new file mode 100644
+index 000000000..6cd287160
+--- /dev/null
++++ b/app/test/state/native_prefs_store_test.dart
+@@ -0,0 +1,99 @@
++import 'package:dsh_app/state/native_prefs_store.dart';
++import 'package:flutter/services.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
++import 'package:shared_preferences_platform_interface/types.dart';
++
++/// 自建偏好存储的契约测试。
++///
++/// 这条回归来自真机事故：`shared_preferences_android` 2.5.x 的 JNI 解码器不认
++/// `java.util.Set`，而 Flutter 的 `List<String>` 在 Android 上就存成 `Set<String>`，
++/// 于是只要偏好里有一个列表型设置，整份读取就抛 `Invalid argument`，设置永远加载不出来。
++/// 这些用例锁住「列表以 List 返回」「坏值只跳过不炸整份」两条契约。
++void main() {
++  TestWidgetsFlutterBinding.ensureInitialized();
++
++  const channel = MethodChannel('dsh/kkprefs.test');
++  late Map<String, Object?> disk;
++  late NativePrefsStore store;
++
++  setUp(() {
++    disk = <String, Object?>{};
++    store = NativePrefsStore(channel: channel);
++    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
++      final args = (call.arguments as Map<Object?, Object?>?) ?? const <Object?, Object?>{};
++      switch (call.method) {
++        case 'getAll':
++          return Map<String, Object?>.from(disk);
++        case 'setValue':
++          disk[args['key'] as String] = args['value'];
++          return true;
++        case 'remove':
++          disk.remove(args['key'] as String);
++          return true;
++        case 'clear':
++          disk.clear();
++          return true;
++        default:
++          return null;
++      }
++    });
++  });
++
++  tearDown(() {
++    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, null);
++  });
++
++  test('列表值读回来还是 List（真机事故的直接回归）', () async {
++    disk['flutter.session_ids'] = <String>['a', 'b'];
++    final all = await store.getAll();
++    expect(all['flutter.session_ids'], isA<List<Object?>>());
++    expect(all['flutter.session_ids'], <String>['a', 'b']);
++  });
++
++  test('四种标量往返不丢类型', () async {
++    await store.setValue('Bool', 'flutter.flag', true);
++    await store.setValue('Int', 'flutter.count', 42);
++    await store.setValue('Double', 'flutter.ratio', 0.25);
++    await store.setValue('String', 'flutter.theme_mode', 'dark');
++    await store.setValue('StringList', 'flutter.list', <String>['x', 'y']);
++
++    final all = await store.getAll();
++    expect(all['flutter.flag'], true);
++    expect(all['flutter.count'], 42);
++    expect(all['flutter.ratio'], 0.25);
++    expect(all['flutter.theme_mode'], 'dark');
++    expect(all['flutter.list'], <String>['x', 'y']);
++  });
++
++  test('没有值的键被跳过，不会让整份读取失败', () async {
++    disk['flutter.empty'] = null;
++    disk['flutter.ok'] = 1;
++    final all = await store.getAll();
++    expect(all.containsKey('flutter.empty'), isFalse);
++    expect(all['flutter.ok'], 1);
++  });
++
++  test('按前缀与 allowList 过滤', () async {
++    disk['flutter.a'] = 1;
++    disk['flutter.b'] = 2;
++    disk['other.c'] = 3;
++    final byPrefix = await store.getAllWithParameters(
++      GetAllParameters(filter: PreferencesFilter(prefix: 'flutter.')),
++    );
++    expect(byPrefix.keys, <String>['flutter.a', 'flutter.b']);
++
++    final byAllow = await store.getAllWithParameters(
++      GetAllParameters(filter: PreferencesFilter(prefix: 'flutter.', allowList: <String>{'flutter.b'})),
++    );
++    expect(byAllow.keys, <String>['flutter.b']);
++  });
++
++  test('按前缀清理只删匹配的键', () async {
++    disk['flutter.a'] = 1;
++    disk['other.b'] = 2;
++    final ok = await store.clearWithPrefix('flutter.');
++    expect(ok, isTrue);
++    expect(disk.keys, <String>['other.b']);
++  });
++}
 diff --git a/app/tool/guide_sync.py b/app/tool/guide_sync.py
 index 5e86021c2..2ce105179 100644
 --- a/app/tool/guide_sync.py
@@ -145912,6 +146088,80 @@ index fc8054d30..e289895e6 100644
          self.assertNotIn('harmony', manifest)
  
      def test_harmony_page_must_replace_a_page_in_both_languages(self):
+diff --git a/docs/prefs-native.md b/docs/prefs-native.md
+new file mode 100644
+index 000000000..26e1c3078
+--- /dev/null
++++ b/docs/prefs-native.md
+@@ -0,0 +1,68 @@
++# 偏好存储：为什么空空的偏好不走官方插件
++
++> 2026-12-04 真机事故记录 + 长期约定。改这块之前先读完。
++
++## 事故
++
++装上新包后 App 停在启动页，怎么重装、重启都一样，日志干净、没有崩溃。启动断点显示：
++`settings.loaded` 永远是 `false`，而引擎和引导状态都正常。
++
++根因（日志原文）：
++
++```
++settings: prefs failed 8ms Invalid argument: Instance of 'JObject'
++```
++
++`SharedPreferences.getInstance()` 读整份偏好直接抛错。
++
++## 为什么
++
++`shared_preferences_android` 2.5.x 把底层从 MethodChannel 改成了 **JNI 直连 Java**
++（为了省掉整份 map 的编解码和拷贝）。改写的解码器
++（`lib/src/messages_async.g.dart` 的 `_PigeonJniCodec.readValue`）只认：
++
++`JLong / JDouble / JString / JBoolean / byte[] / int[] / long[] / double[] / List / Map`
++
++**不认 `java.util.Set`**。而 Flutter 存 `List<String>` 时，Android 的 `SharedPreferences`
++落地就是 `Set<String>`。于是：偏好里只要有**一个**列表型设置，整份 `getAll()` 抛异常 →
++所有设置读不出来 → `RootGate` 永远等 `settings.loaded` → 启动页不关。
++
++这也解释了「突然坏、重装无效、换个包有时又碰不到」：某个列表值在那一刻被写进偏好，
++从那时起每次启动必炸；重装不清数据，所以怎么试都一样。
++
++## 现在的做法
++
++偏好存储整个换成原生实现，**这是正式实现，不是临时兜底**：
++
++- Dart：`app/lib/state/native_prefs_store.dart`（`SharedPreferencesStorePlatform` 的实现），
++  在 `main()` 里第一件事就 `SharedPreferencesStorePlatform.instance = NativePrefsStore();`
++- 原生：`KKPrefs.kt` + 通道 `dsh/kkprefs`（`getAll` / `setValue` / `remove` / `clear`）
++- 测试：`app/test/state/native_prefs_store_test.dart`（列表往返、标量类型、坏值跳过、前缀过滤、按前缀清理）
++
++契约（跟随 `SharedPreferences` 的 legacy 实现，别自作聪明改）：
++
++| Dart 类型 | 存储类型 |
++|---|---|
++| bool | Boolean |
++| int | Long |
++| double | Float |
++| String | String |
++| List<String> | StringSet（读回时以 List 返回） |
++
++键保留存储里的原样（带 `flutter.` 前缀），前缀由 `SharedPreferences` 自己剥。
++
++## 两条硬规则
++
++1. **单个坏值不许毁掉整份读取**：不认识的类型跳过并记日志，其余照常返回。
++   偏好是基础设施，失败必须局部降级。这次事故的伤害就是被放大到了整个 App。
++2. 启动路径上任何外部读取（偏好、Keystore、密钥库、性能数据）都必须有上限时间；
++   超时按默认值继续，并写一行日志说明是谁超时。`settings_state.dart` 里的
++   `_limited` 就是这个规则。
++
++## 以后升级 Flutter 时要看什么
++
++- `SharedPreferencesStorePlatform` 的接口是否变了（`getAllWithParameters` /
++  `clearWithParameters` 的参数类型）。
++- legacy API 是否被弃用；若换到 `SharedPreferencesAsync`，本实现要跟着换一层
++  （`SharedPreferencesAsyncPlatform`），类型映射照上表。
++- 官方修好 JNI 之后可以评估切回，但**测试要先绿**，并且在真机上验证读写。
 diff --git a/docs/wake-word.md b/docs/wake-word.md
 new file mode 100644
 index 000000000..3ff7806a7
