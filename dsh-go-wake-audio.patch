@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Fri, 04 Dec 2026 08:28:08 +0800
+Date: Fri, 04 Dec 2026 08:58:17 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 541 files changed, 43109 insertions(+), 2816 deletions(-)
+ 542 files changed, 43188 insertions(+), 2828 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a0..3e877c7ee 100644
@@ -527,10 +527,10 @@ index 000000000..63b0803d0
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/KKPrefs.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/KKPrefs.kt
 new file mode 100644
-index 000000000..485841310
+index 000000000..fb18b7b26
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/KKPrefs.kt
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,67 @@
 +package io.github.ccch1mneyyy.dsh_app
 +
 +import android.content.Context
@@ -577,9 +577,29 @@ index 000000000..485841310
 +            KKBoot.trace("prefs doctor FAIL ${t.javaClass.name}: ${t.message}")
 +        }
 +    }
++
++    /**
++     * 绕过 Flutter 的 shared_preferences 插件，直接把整份偏好读给 Dart
++     * （通道 `dsh/kkprefs`）。插件那条路在这台机器上读整份会报
++     * `Invalid argument: Instance of 'JObject'`，而原生直接读是好的。
++     */
++    fun readAll(context: Context): Map<String, Any?> {
++        val out = LinkedHashMap<String, Any?>()
++        for ((key, value) in context.getSharedPreferences(FILE, Context.MODE_PRIVATE).all) {
++            when (value) {
++                is Boolean, is Int, is Long, is Float, is String -> out[key] = value
++                is Set<*> -> {
++                    val list = value.filterIsInstance<String>()
++                    if (list.size == value.size) out[key] = ArrayList(list)
++                }
++                else -> Unit
++            }
++        }
++        return out
++    }
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt
-index f7f949041..625e81305 100644
+index f7f949041..d129d73b8 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/MainActivity.kt
 @@ -8,6 +8,7 @@ import android.content.res.Configuration
@@ -787,7 +807,21 @@ index f7f949041..625e81305 100644
          inForeground = false
          framesActive = false
          applyRefreshRate()
-@@ -188,10 +274,36 @@ class MainActivity : FlutterActivity() {
+@@ -161,6 +247,13 @@ class MainActivity : FlutterActivity() {
+     /** Per activity: the handler acts on this activity, so it goes with it (see [cleanUpFlutterEngine]). */
+     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+         super.configureFlutterEngine(flutterEngine)
++        // 偏好的原生读取通道：Flutter 插件读整份偏好会报 Invalid argument，这里绕过它。
++        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dsh/kkprefs").setMethodCallHandler { call, result ->
++            when (call.method) {
++                "getAll" -> result.success(KKPrefs.readAll(applicationContext))
++                else -> result.notImplemented()
++            }
++        }
+         appChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dsh/app")
+         appChannel!!.setMethodCallHandler { call, result ->
+             when (call.method) {
+@@ -188,10 +281,36 @@ class MainActivity : FlutterActivity() {
                      applyRefreshRate()
                      result.success(null)
                  }
@@ -825,7 +859,7 @@ index f7f949041..625e81305 100644
                      )
                      result.success(null)
                  }
-@@ -213,7 +325,57 @@ class MainActivity : FlutterActivity() {
+@@ -213,7 +332,57 @@ class MainActivity : FlutterActivity() {
      /** Flutter produced a frame recently (see RefreshRateService): auto mode follows it. */
      private var framesActive = true
  
@@ -134394,6 +134428,44 @@ index 000000000..3565cb0c1
 +
 +final cloudDialProvider =
 +    NotifierProvider<CloudDialController, CloudDialSettings>(CloudDialController.new);
+diff --git a/app/lib/state/kk_prefs_bridge.dart b/app/lib/state/kk_prefs_bridge.dart
+new file mode 100644
+index 000000000..cceee81c5
+--- /dev/null
++++ b/app/lib/state/kk_prefs_bridge.dart
+@@ -0,0 +1,32 @@
++import 'package:flutter/services.dart';
++
++/// 偏好的原生读取通道（`dsh/kkprefs`）。
++///
++/// 这台机器上 Flutter 的 shared_preferences 读**整份**偏好会报
++/// `Invalid argument: Instance of 'JObject'`，于是设置永远加载不出来、App 卡在启动页；
++/// 而原生直接读同一个文件是好的（启动时的偏好体检就是走原生）。
++/// 插件失败时用它把设置捞回来。只读，写入仍走插件。
++class KkPrefsBridge {
++  const KkPrefsBridge();
++
++  static const _channel = MethodChannel('dsh/kkprefs');
++
++  /// 键名已去掉 `flutter.` 前缀，和 `SharedPreferences` 的用法一致；缺失时返回 null。
++  Future<Map<String, Object?>?> readAll() async {
++    try {
++      final raw = await _channel.invokeMethod<Map<Object?, Object?>>('getAll');
++      if (raw == null) return null;
++      final out = <String, Object?>{};
++      for (final entry in raw.entries) {
++        final key = entry.key;
++        if (key is! String) continue;
++        out[key.startsWith('flutter.') ? key.substring('flutter.'.length) : key] = entry.value;
++      }
++      return out;
++    } on MissingPluginException {
++      return null;
++    } on PlatformException {
++      return null;
++    }
++  }
++}
 diff --git a/app/lib/state/phone_state.dart b/app/lib/state/phone_state.dart
 index a99b77b51..5d3e04c4a 100644
 --- a/app/lib/state/phone_state.dart
@@ -134468,10 +134540,10 @@ index a99b77b51..5d3e04c4a 100644
  
  final phoneProvider = NotifierProvider<PhoneController, PhoneState>(PhoneController.new);
 diff --git a/app/lib/state/settings_state.dart b/app/lib/state/settings_state.dart
-index c0ea72be5..d735e9099 100644
+index c0ea72be5..a8a5a82db 100644
 --- a/app/lib/state/settings_state.dart
 +++ b/app/lib/state/settings_state.dart
-@@ -1,7 +1,10 @@
+@@ -1,10 +1,14 @@
 +import 'dart:async';
 +
  import 'package:flutter/material.dart';
@@ -134482,7 +134554,11 @@ index c0ea72be5..d735e9099 100644
  import '../l10n/l10n.dart';
  import '../performance/performance_state.dart';
  import '../secrets/secure_storage.dart';
-@@ -152,21 +155,36 @@ class SettingsController extends Notifier<AppSettings> {
++import 'kk_prefs_bridge.dart';
+ import 'provider_keys.dart';
+ import 'read_list_epoch.dart';
+ 
+@@ -152,46 +156,87 @@ class SettingsController extends Notifier<AppSettings> {
    }
  
    Future<void> _load() async {
@@ -134490,14 +134566,21 @@ index c0ea72be5..d735e9099 100644
 +    bootTrace('settings: load begin');
 +    // 真机实测：这一句会永不返回（偏好读取挂住），闸门就永远不放行。限时后按默认值起步。
 +    final prefs = await _limited<SharedPreferences>('prefs', () => SharedPreferences.getInstance());
-+    bootTrace('settings: prefs ${prefs == null ? "unavailable -> defaults" : "ok"}');
++    bootTrace('settings: prefs ${prefs == null ? "unavailable" : "ok"}');
      if (!ref.mounted) return;
 -    await performanceReady(ref);
-+    if (prefs == null) {
++    // 插件读不了就绕过去，直接问原生（体检证明原生读这份文件是好的）。
++    final native = prefs == null ? await _limited<Map<String, Object?>?>('kkprefs', () => const KkPrefsBridge().readAll()) : null;
++    if (prefs == null && native == null) {
 +      state = const AppSettings(autoStartLocalExplicit: false).copyWith(loaded: true);
-+      bootTrace('settings: started on defaults');
++      bootTrace('settings: no prefs at all -> defaults');
 +      return;
 +    }
++    bootTrace('settings: source ${prefs != null ? "plugin" : "native(${native!.length} keys)"}');
++    bool? boolOf(String k) => prefs != null ? prefs.getBool(k) : (native![k] is bool ? native[k] as bool : null);
++    String? stringOf(String k) => prefs != null ? prefs.getString(k) : (native![k] is String ? native[k] as String : null);
++    double? doubleOf(String k) => prefs != null ? prefs.getDouble(k) : (native![k] is num ? (native[k] as num).toDouble() : null);
++    bool hasKey(String k) => prefs != null ? prefs.containsKey(k) : (native?.containsKey(k) ?? false);
 +    // 每一步都限时：性能数据、Keystore 里的密钥、provider 密钥库任一环节不回话，
 +    // 都不能把整个 App 卡在启动页（真机实测：Keystore 读挂了，闸门永远不放行）。
 +    await _limited<bool>('performance', () async {
@@ -134525,7 +134608,37 @@ index c0ea72be5..d735e9099 100644
        // Same: the providers still work, only the self-heal copy is gone.
      }
      if (!ref.mounted) return;
-@@ -192,6 +210,25 @@ class SettingsController extends Notifier<AppSettings> {
+     state = AppSettings(
+       apiKey: apiKey,
+       themeMode: ThemeMode.values.firstWhere(
+-        (m) => m.name == prefs.getString(_themeKey),
++        (m) => m.name == stringOf(_themeKey),
+         orElse: () => ThemeMode.system,
+       ),
+-      autoStartLocal: prefs.getBool(_autoStartKey) ?? ref.read(performanceDefaultsProvider).autoStartLocal,
+-      autoStartLocalExplicit: prefs.containsKey(_autoStartKey),
+-      autoApproveCommands: prefs.getBool(_autoApproveKey) ?? false,
+-      automaticDiagnostics: prefs.getBool(_automaticDiagnosticsKey) ?? false,
+-      phoneStorage: prefs.getBool(_phoneStorageKey) ?? false,
+-      webPhoneLayout: prefs.getBool(_webPhoneLayoutKey) ?? true,
+-      chatSuggestions: prefs.getBool(_chatSuggestionsKey) ?? true,
+-      hardwareEnterSends: prefs.getBool(_hardwareEnterKey) ?? false,
+-      chatTextScale: _knownScale(prefs.getDouble(_chatTextScaleKey)),
+-      foldCompletedTurns: prefs.getBool(_foldTurnsKey) ?? true,
+-      visualReplies: prefs.getBool(_visualRepliesKey) ?? true,
++      autoStartLocal: boolOf(_autoStartKey) ?? ref.read(performanceDefaultsProvider).autoStartLocal,
++      autoStartLocalExplicit: hasKey(_autoStartKey),
++      autoApproveCommands: boolOf(_autoApproveKey) ?? false,
++      automaticDiagnostics: boolOf(_automaticDiagnosticsKey) ?? false,
++      phoneStorage: boolOf(_phoneStorageKey) ?? false,
++      webPhoneLayout: boolOf(_webPhoneLayoutKey) ?? true,
++      chatSuggestions: boolOf(_chatSuggestionsKey) ?? true,
++      hardwareEnterSends: boolOf(_hardwareEnterKey) ?? false,
++      chatTextScale: _knownScale(doubleOf(_chatTextScaleKey)),
++      foldCompletedTurns: boolOf(_foldTurnsKey) ?? true,
++      visualReplies: boolOf(_visualRepliesKey) ?? true,
+       customProviderIds: providerIds,
+       loaded: true,
      );
    }
  
