@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Fri, 04 Dec 2026 19:44:57 +0800
+Date: Fri, 04 Dec 2026 20:21:25 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 553 files changed, 45009 insertions(+), 2847 deletions(-)
+ 554 files changed, 45094 insertions(+), 2847 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a0..3e877c7ee 100644
@@ -7844,7 +7844,7 @@ index 6c701851c..5ab29eec3 100644
          }
      }
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
-index 4a76535f0..5edd3b54f 100644
+index 4a76535f0..1b6ea9cd5 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 @@ -1,8 +1,25 @@
@@ -8677,7 +8677,7 @@ index 4a76535f0..5edd3b54f 100644
              "acknowledgeTaskInterruption" -> async(result) {
                  (call.argument<Any?>("batchToken") as? String)?.let(control::acknowledgeTaskInterruption) == true
              }
-@@ -237,9 +967,228 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -237,9 +967,230 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  if (enabled == null) result.success(false)
                  else async(result, shortControl = true) { control.setSkillSavePrompt(enabled) }
              }
@@ -8877,7 +8877,7 @@ index 4a76535f0..5edd3b54f 100644
 +            }
 +            "globalRulesGet" -> {
 +                val root = RuntimeController.get(appContext).settingsRoot()
-+                val file = root?.let { java.io.File(it, GuestSetup.USER_RULES_PATH) }
++                val file = root?.let { java.io.File(it, "root/.dsh/AGENTS.md") }
 +                val text = if (file != null && file.isFile) {
 +                    runCatching { file.readText() }.getOrDefault("")
 +                } else ""
@@ -8890,9 +8890,11 @@ index 4a76535f0..5edd3b54f 100644
 +                    result.success(false)
 +                } else {
 +                    result.success(runCatching {
-+                        val file = java.io.File(root, GuestSetup.USER_RULES_PATH)
++                        val file = java.io.File(root, "root/.dsh/AGENTS.md")
 +                        file.parentFile?.mkdirs()
 +                        file.writeText(text)
++                        // 用户手改过：以后启动不再整份重写，只维护流式段。
++                        RuntimeController.get(appContext).markAgentsMdUserEdited()
 +                        true
 +                    }.getOrDefault(false))
 +                }
@@ -8906,7 +8908,7 @@ index 4a76535f0..5edd3b54f 100644
              "discardSkillReplay" -> {
                  val args = call.arguments as? Map<*, *>
                  val id = args?.get("invocation") as? String
-@@ -249,6 +1198,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -249,6 +1200,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  result.success(if (removed) mapOf("kind" to "discarded") else replayRejected("stale"))
              }
              "setBackgroundPreview" -> result.success(control.preview.setEnabled(call.argument<Boolean>("enabled") == true))
@@ -9010,7 +9012,7 @@ index 4a76535f0..5edd3b54f 100644
              "setBackgroundKeep" -> {
                  val selected = call.argument<String>("mode").orEmpty()
                  val enabled = call.argument<Boolean>("enabled") == true
-@@ -388,6 +1434,165 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -388,6 +1436,165 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          control.skillDrafts.clientCurrent(value.client) && control.skillDrafts.currentEpoch() == value.epoch &&
          value.origin.runtime.phoneSkillOriginCurrent(value.origin)
  
@@ -23492,10 +23494,10 @@ index e1d313bf9..2684a7f4a 100644
      private var phase = Phase.STAGING
      private var outcome: PhoneSkillInstallResult? = null
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
-index 57e1916e0..ce3b53f95 100644
+index 57e1916e0..7adf10ef6 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
-@@ -358,6 +358,98 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+@@ -358,6 +358,125 @@ class RuntimeController private constructor(private val app: Context) : DshProce
          internal val root: File,
      )
  
@@ -23508,6 +23510,36 @@ index 57e1916e0..ce3b53f95 100644
 +
 +    internal fun rememberAgentsParams(storage: Boolean, phone: Boolean, visual: Boolean, direct: Boolean, locale: String) {
 +        agentsParams = AgentsParams(storage, phone, visual, direct, locale, streamingReplies())
++    }
++
++    /**
++     * 用户在「全局规则」页手改过 AGENTS.md 之后，App 就**不再整份重写**它，
++     * 只按开关维护流式那一段（否则每次启动都会把用户写的东西冲掉）。
++     */
++    internal fun agentsMdUserEdited(): Boolean = runCatching {
++        app.getSharedPreferences("FlutterSharedPreferences", android.content.Context.MODE_PRIVATE)
++            .getBoolean("flutter.agents_md_user_edited", false)
++    }.getOrDefault(false)
++
++    internal fun markAgentsMdUserEdited() = runCatching {
++        app.getSharedPreferences("FlutterSharedPreferences", android.content.Context.MODE_PRIVATE)
++            .edit().putBoolean("flutter.agents_md_user_edited", true).apply()
++    }
++
++    /** 写 AGENTS.md：用户改过就只维护流式段，没改过才整份重建。 */
++    internal fun applyAgentsMd(
++        rootfs: java.io.File, storage: Boolean, phone: Boolean, visual: Boolean, direct: Boolean, locale: String,
++    ) {
++        if (agentsMdUserEdited()) {
++            setStreamingReplies(streamingReplies())
++            return
++        }
++        GuestSetup.writeAgentsMd(
++            rootfs, storage, phone, visual, direct,
++            nativeLocale = locale,
++            streaming = streamingReplies(),
++            streamingText = streamingRulesText(),
++        )
 +    }
 +
 +    /** 用户在设置里改过的流式规则正文；空＝用内置默认。 */
@@ -23577,10 +23609,7 @@ index 57e1916e0..ce3b53f95 100644
 +        val root = settingsRoot() ?: return
 +        try {
 +            worker.execute {
-+                GuestSetup.writeAgentsMd(root, p.storage, p.phone, p.visual, p.direct,
-+                    nativeLocale = p.locale,
-+                    streaming = streamingReplies(),
-+                    streamingText = streamingRulesText())
++                applyAgentsMd(root, p.storage, p.phone, p.visual, p.direct, p.locale)
 +            }
 +        } catch (_: java.util.concurrent.RejectedExecutionException) {
 +        }
@@ -23594,7 +23623,7 @@ index 57e1916e0..ce3b53f95 100644
      @Synchronized internal fun capturePhoneSkillOrigin(): PhoneSkillOrigin? =
          if (phase == Phase.RUNNING && !runSafe && !resetting && stopGen < runGen &&
              phoneSkillStoppedGeneration < runGen) PhoneSkillOrigin(this, runGen, installer.rootfs) else null
-@@ -387,6 +479,221 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+@@ -387,6 +506,221 @@ class RuntimeController private constructor(private val app: Context) : DshProce
          }
      }
  
@@ -23816,7 +23845,7 @@ index 57e1916e0..ce3b53f95 100644
      /** User-selected phone draft only. Lock order: Controller -> write; no IO under either. */
      internal fun savePhoneSkill(write: PhoneSkillWrite, onDone: (PhoneSkillInstallResult) -> Unit) {
          val origin = capturePhoneSkillOrigin()?.let(write::bindSaveOrigin)
-@@ -416,6 +723,19 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+@@ -416,6 +750,19 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                      PhoneSkillBundleInstaller.Result.Refused.CONFLICT -> PhoneSkillInstallResult.Refused.CONFLICT
                      PhoneSkillBundleInstaller.Result.Refused.IO, PhoneSkillBundleInstaller.Result.Refused.INVALID -> PhoneSkillInstallResult.Refused.IO
                  }
@@ -23836,7 +23865,7 @@ index 57e1916e0..ce3b53f95 100644
              } finally {
                  // Physical completion precedes any UI callback. A permit already consumed is
                  // not proof of zero publication when the operation fails without a result.
-@@ -581,10 +901,18 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+@@ -581,10 +928,15 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                  p.start(env, if (storage) PhoneStorage.binds() else emptyList(), safe, phone, direct.requested, direct.failed, searchOverlay, authOverlay, speechOverlay,
                      tawcEngine = tawc.saved == true, tawcFailed = tawc.failed) { actualDirect ->
                      // SafeMode.prepare writes its own briefing; leave the original home untouched.
@@ -23847,13 +23876,10 @@ index 57e1916e0..ce3b53f95 100644
 +                    if (!safe) {
 +                        val locale = if (AppStrings.isEnglish(app)) "en" else "zh-CN"
 +                        rememberAgentsParams(storage, phone && PhoneControl.switchedOn(app), pendingVisualReplies, actualDirect, locale)
-+                        GuestSetup.writeAgentsMd(
++                        // 启动时也按当前开关重建；用户手改过就只维护流式段（applyAgentsMd 里判断）。
++                        applyAgentsMd(
 +                            installer.rootfs, storage, phone && PhoneControl.switchedOn(app), pendingVisualReplies, actualDirect,
-+                            nativeLocale = locale,
-+                            // 启动时也要按当前开关重建规则段：不然每次引擎重启都会把流式规则抹掉，
-+                            // 只有拨开关那一刻才加回来（真机实测：重开 App 后规则消失）。
-+                            streaming = streamingReplies(),
-+                            streamingText = streamingRulesText(),
++                            locale,
 +                        )
 +                    }
                  }
@@ -141715,10 +141741,10 @@ index 000000000..e03f3b8a0
 +}
 diff --git a/app/lib/ui/settings/developer_mode_page.dart b/app/lib/ui/settings/developer_mode_page.dart
 new file mode 100644
-index 000000000..236bec4d7
+index 000000000..ee079db9a
 --- /dev/null
 +++ b/app/lib/ui/settings/developer_mode_page.dart
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,68 @@
 +// 「开发者模式」总项：把四个偏技术向的入口收在一起。
 +// 参数配置（原「开发者模式（配置）」）、AI 工具说明、全局规则、助手指令（破甲）。
 +
@@ -141732,6 +141758,7 @@ index 000000000..236bec4d7
 +import 'assistant_prompt_page.dart';
 +import 'dev_config_page.dart';
 +import 'global_rules_page.dart';
++import 'streaming_rules_page.dart';
 +
 +class DeveloperModePage extends StatelessWidget {
 +  const DeveloperModePage({super.key});
@@ -141759,6 +141786,13 @@ index 000000000..236bec4d7
 +              onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const PhoneToolDescPage())),
 +            ),
 +            ListPageRow(
++              icon: AppIcons.chat,
++              title: l10n.streamingRulesTitle,
++              subtitle: l10n.streamingRulesHint,
++              chevron: true,
++              onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const StreamingRulesPage())),
++            ),
++            ListPageRow(
 +              icon: AppIcons.skill,
 +              title: l10n.globalRulesTitle,
 +              subtitle: l10n.devModeRulesHint,
@@ -141781,10 +141815,10 @@ index 000000000..236bec4d7
 +}
 diff --git a/app/lib/ui/settings/global_rules_page.dart b/app/lib/ui/settings/global_rules_page.dart
 new file mode 100644
-index 000000000..6958e1411
+index 000000000..6415a9674
 --- /dev/null
 +++ b/app/lib/ui/settings/global_rules_page.dart
-@@ -0,0 +1,204 @@
+@@ -0,0 +1,121 @@
 +// 「全局规则」设置页：直接显示并编辑引擎读的那份 AGENTS.md 原文。
 +// 与设置页里「助手指令（破甲）」不同：那个写的是 App 生成的部分，这里改的是文件本身。
 +
@@ -141809,24 +141843,19 @@ index 000000000..6958e1411
 +class _GlobalRulesPageState extends ConsumerState<GlobalRulesPage> {
 +  final _channel = PhoneChannel();
 +  final _editor = TextEditingController();
-+  final _streaming = TextEditingController();
 +  bool _loaded = false;
 +  bool _exists = false;
 +  bool _busy = false;
-+  bool _streamingCustom = false;
-+  bool _streamingBusy = false;
 +
 +  @override
 +  void initState() {
 +    super.initState();
 +    unawaited(_load());
-+    unawaited(_loadStreaming());
 +  }
 +
 +  @override
 +  void dispose() {
 +    _editor.dispose();
-+    _streaming.dispose();
 +    super.dispose();
 +  }
 +
@@ -141849,42 +141878,6 @@ index 000000000..6958e1411
 +    if (ok) setState(() => _exists = true);
 +    ScaffoldMessenger.of(context).showSnackBar(
 +      SnackBar(content: Text(ok ? context.l10n.globalRulesSaved : context.l10n.globalRulesFailed)),
-+    );
-+  }
-+
-+  Future<void> _loadStreaming() async {
-+    final r = await _channel.streamingRulesGet();
-+    if (!mounted) return;
-+    setState(() {
-+      _streaming.text = r.text;
-+      _streamingCustom = r.custom;
-+    });
-+  }
-+
-+  Future<void> _saveStreaming() async {
-+    if (_streamingBusy) return;
-+    setState(() => _streamingBusy = true);
-+    final ok = await _channel.streamingRulesSet(_streaming.text);
-+    if (!mounted) return;
-+    setState(() {
-+      _streamingBusy = false;
-+      if (ok) _streamingCustom = true;
-+    });
-+    ScaffoldMessenger.of(context).showSnackBar(
-+      SnackBar(content: Text(ok ? context.l10n.streamingRulesSaved : context.l10n.globalRulesFailed)),
-+    );
-+  }
-+
-+  Future<void> _resetStreaming() async {
-+    if (_streamingBusy) return;
-+    setState(() => _streamingBusy = true);
-+    final ok = await _channel.streamingRulesReset();
-+    if (!mounted) return;
-+    setState(() => _streamingBusy = false);
-+    if (ok) await _loadStreaming();
-+    if (!mounted) return;
-+    ScaffoldMessenger.of(context).showSnackBar(
-+      SnackBar(content: Text(ok ? context.l10n.streamingRulesResetDone : context.l10n.globalRulesFailed)),
 +    );
 +  }
 +
@@ -141934,48 +141927,6 @@ index 000000000..6958e1411
 +              ),
 +            ],
 +          ),
-+        ListPageCard(
-+          children: [
-+            ListPageRow(
-+              icon: AppIcons.chat,
-+              title: l10n.streamingRulesTitle,
-+              subtitle: _streamingCustom ? l10n.streamingRulesCustom : l10n.streamingRulesBuiltin,
-+              chevron: false,
-+            ),
-+            Padding(
-+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-+              child: TextField(
-+                key: const ValueKey('streaming-rules-editor'),
-+                controller: _streaming,
-+                minLines: 14,
-+                maxLines: 40,
-+                keyboardType: TextInputType.multiline,
-+                decoration: InputDecoration(
-+                  hintText: l10n.streamingRulesHint,
-+                  border: const OutlineInputBorder(),
-+                ),
-+              ),
-+            ),
-+            Padding(
-+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-+              child: Row(
-+                children: [
-+                  FilledButton(
-+                    key: const ValueKey('streaming-rules-save'),
-+                    onPressed: _streamingBusy ? null : () => unawaited(_saveStreaming()),
-+                    child: Text(l10n.globalRulesSave),
-+                  ),
-+                  const SizedBox(width: 12),
-+                  OutlinedButton(
-+                    key: const ValueKey('streaming-rules-reset'),
-+                    onPressed: _streamingBusy ? null : () => unawaited(_resetStreaming()),
-+                    child: Text(l10n.streamingRulesReset),
-+                  ),
-+                ],
-+              ),
-+            ),
-+          ],
-+        ),
 +        ListPageCard(
 +          children: [
 +            ListPageRow(
@@ -142490,6 +142441,146 @@ index 205afab55..d9d8302fa 100644
      const iconWidth = SettingsMetrics.icon + SettingsMetrics.iconGap;
      return anchorSpot(
        spot,
+diff --git a/app/lib/ui/settings/streaming_rules_page.dart b/app/lib/ui/settings/streaming_rules_page.dart
+new file mode 100644
+index 000000000..e787da67c
+--- /dev/null
++++ b/app/lib/ui/settings/streaming_rules_page.dart
+@@ -0,0 +1,134 @@
++import 'dart:async';
++
++import 'package:flutter/material.dart';
++import 'package:flutter_riverpod/flutter_riverpod.dart';
++
++import '../../l10n/l10n.dart';
++import '../../phone/phone_channel.dart';
++import '../common/list_page_row.dart';
++import '../shell/page_frame.dart';
++import '../theme/app_icons.dart';
++
++/// 流式规则：开关打开时写进 AGENTS.md 的那一段。
++///
++/// 内置的就是定稿那份；用户改了会存在本机偏好里，保存后立刻重写引擎读的文件，
++/// 不需要重装、不需要拨开关。想回内置那份点「恢复默认」。
++class StreamingRulesPage extends ConsumerStatefulWidget {
++  const StreamingRulesPage({super.key});
++
++  @override
++  ConsumerState<StreamingRulesPage> createState() => _StreamingRulesPageState();
++}
++
++class _StreamingRulesPageState extends ConsumerState<StreamingRulesPage> {
++  final _channel = PhoneChannel();
++  final _editor = TextEditingController();
++  bool _loaded = false;
++  bool _custom = false;
++  bool _busy = false;
++
++  @override
++  void initState() {
++    super.initState();
++    unawaited(_load());
++  }
++
++  @override
++  void dispose() {
++    _editor.dispose();
++    super.dispose();
++  }
++
++  Future<void> _load() async {
++    final r = await _channel.streamingRulesGet();
++    if (!mounted) return;
++    setState(() {
++      _editor.text = r.text;
++      _custom = r.custom;
++      _loaded = true;
++    });
++  }
++
++  Future<void> _save() async {
++    if (_busy) return;
++    setState(() => _busy = true);
++    final ok = await _channel.streamingRulesSet(_editor.text);
++    if (!mounted) return;
++    setState(() {
++      _busy = false;
++      if (ok) _custom = true;
++    });
++    ScaffoldMessenger.of(context).showSnackBar(
++      SnackBar(content: Text(ok ? context.l10n.streamingRulesSaved : context.l10n.globalRulesFailed)),
++    );
++  }
++
++  Future<void> _reset() async {
++    if (_busy) return;
++    setState(() => _busy = true);
++    final ok = await _channel.streamingRulesReset();
++    if (!mounted) return;
++    setState(() => _busy = false);
++    if (ok) await _load();
++    if (!mounted) return;
++    ScaffoldMessenger.of(context).showSnackBar(
++      SnackBar(content: Text(ok ? context.l10n.streamingRulesResetDone : context.l10n.globalRulesFailed)),
++    );
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final l10n = context.l10n;
++    return AppPage.list(
++      title: l10n.streamingRulesTitle,
++      children: [
++        if (!_loaded)
++          ListPageCard(children: [ListPageRow(icon: AppIcons.time, title: l10n.globalRulesLoading, chevron: false)])
++        else
++          ListPageCard(
++            children: [
++              ListPageRow(
++                icon: AppIcons.chat,
++                title: l10n.streamingRulesTitle,
++                subtitle: _custom ? l10n.streamingRulesCustom : l10n.streamingRulesBuiltin,
++                chevron: false,
++              ),
++              Padding(
++                padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
++                child: TextField(
++                  key: const ValueKey('streaming-rules-editor'),
++                  controller: _editor,
++                  minLines: 16,
++                  maxLines: 60,
++                  keyboardType: TextInputType.multiline,
++                  decoration: InputDecoration(
++                    hintText: l10n.streamingRulesHint,
++                    border: const OutlineInputBorder(),
++                  ),
++                ),
++              ),
++              Padding(
++                padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
++                child: Row(
++                  children: [
++                    FilledButton(
++                      key: const ValueKey('streaming-rules-save'),
++                      onPressed: _busy ? null : () => unawaited(_save()),
++                      child: Text(l10n.globalRulesSave),
++                    ),
++                    const SizedBox(width: 12),
++                    OutlinedButton(
++                      key: const ValueKey('streaming-rules-reset'),
++                      onPressed: _busy ? null : () => unawaited(_reset()),
++                      child: Text(l10n.streamingRulesReset),
++                    ),
++                  ],
++                ),
++              ),
++            ],
++          ),
++        ListPageCard(children: [ListPageRow(icon: AppIcons.info, title: l10n.streamingRulesHint, chevron: false)]),
++      ],
++    );
++  }
++}
 diff --git a/app/lib/ui/settings/voice_settings_page.dart b/app/lib/ui/settings/voice_settings_page.dart
 index 38418e6ad..fd5b27198 100644
 --- a/app/lib/ui/settings/voice_settings_page.dart
