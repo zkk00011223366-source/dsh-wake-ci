@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Fri, 04 Dec 2026 20:21:25 +0800
+Date: Fri, 04 Dec 2026 23:16:45 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 554 files changed, 45094 insertions(+), 2847 deletions(-)
+ 554 files changed, 45120 insertions(+), 2847 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a0..3e877c7ee 100644
@@ -133751,7 +133751,7 @@ index 2b839a953..0737b5d1c 100644
    void _close(SpeechOutEvent event) {
      if (_ended) return;
 diff --git a/app/lib/speech/read_aloud.dart b/app/lib/speech/read_aloud.dart
-index 580c9dc24..19c4a9b57 100644
+index 580c9dc24..e9e407de7 100644
 --- a/app/lib/speech/read_aloud.dart
 +++ b/app/lib/speech/read_aloud.dart
 @@ -12,6 +12,7 @@ import 'deepseek_speech.dart';
@@ -133762,7 +133762,19 @@ index 580c9dc24..19c4a9b57 100644
  
  enum ReadAloudPhase { idle, loading, playing }
  
-@@ -58,6 +59,7 @@ class ReadAloudController extends Notifier<ReadAloudState> {
+@@ -50,6 +51,11 @@ class ReadAloudController extends Notifier<ReadAloudState> {
+     // Keys and tokens were masked by the caller (readAloudReply).
+     final text = speakable(markdown);
+     if (text.isEmpty) {
++      // 这一段念不出字（纯代码块、表格、链接、符号）。也要让监听者收到一次
++      // 「开始过又结束了」：否则自动朗读队列会一直以为它还在念，后面的段落
++      // 全部不响，直到切会话才恢复。
++      state = ReadAloudState(id: messageId, phase: ReadAloudPhase.loading);
++      state = const ReadAloudState();
+       onError?.call(const DeepSeekSpeechError(DeepSeekSpeechFailure.rejected));
+       return;
+     }
+@@ -58,6 +64,7 @@ class ReadAloudController extends Notifier<ReadAloudState> {
      // The chosen voice, once the settings have been read (never a guess).
      final settings = await ref.read(speechVoiceSettingsProvider.notifier).ready();
      if (run != _run || !ref.mounted) return;
@@ -133770,7 +133782,7 @@ index 580c9dc24..19c4a9b57 100644
      final speaker = ref.read(speechSpeakerProvider);
      if (settings.source != CompanionVoiceSource.deepseek && !await speaker.ready(settings)) {
        if (run != _run || !ref.mounted) return;
-@@ -78,10 +80,12 @@ class ReadAloudController extends Notifier<ReadAloudState> {
+@@ -78,10 +85,12 @@ class ReadAloudController extends Notifier<ReadAloudState> {
        if (!identical(_out, out)) return;
        switch (event) {
          case SpeechOutStarted():
@@ -133892,7 +133904,7 @@ index b8918b40e..df34b6cf8 100644
      if (_ended) return;
      if (last is SpeechOutFailed) unawaited(const DiagnosticsChannel().recordVoiceStage('failed'));
 diff --git a/app/lib/speech/speech_settings.dart b/app/lib/speech/speech_settings.dart
-index 7dfbb157b..e44504854 100644
+index 7dfbb157b..aa2e0c90c 100644
 --- a/app/lib/speech/speech_settings.dart
 +++ b/app/lib/speech/speech_settings.dart
 @@ -8,6 +8,9 @@ import 'dart:convert';
@@ -133905,7 +133917,7 @@ index 7dfbb157b..e44504854 100644
  import '../companion/companion_voice_source.dart';
  import '../secrets/secure_storage.dart';
  import '../state/android_features.dart';
-@@ -31,6 +34,89 @@ class SpeechVoiceSettingsController extends VoiceOutputSettingsController {
+@@ -31,6 +34,99 @@ class SpeechVoiceSettingsController extends VoiceOutputSettingsController {
    CompanionVoiceSettings get defaults => const CompanionVoiceSettings(source: CompanionVoiceSource.deepseek);
  }
  
@@ -133925,6 +133937,10 @@ index 7dfbb157b..e44504854 100644
 +
 +  Timer? _sync;
 +
++  /// 手动拨开关正在写盘：这期间的轮询要跳过，否则它会读到盘上的旧值
++  /// 再写回 state，表现就是开关关了又自己弹开。
++  bool _writing = false;
++
 +  Future<void> _restore() async {
 +    final prefs = await SharedPreferences.getInstance();
 +    await prefs.reload();
@@ -133942,6 +133958,7 @@ index 7dfbb157b..e44504854 100644
 +  /// 定时重读偏好（原生 read_aloud 工具写的是文件，缓存里看不到）。
 +  void watchExternalChanges() {
 +    _sync ??= Timer.periodic(const Duration(seconds: 2), (_) async {
++      if (_writing) return;
 +      final prefs = await SharedPreferences.getInstance();
 +      await prefs.reload();
 +      final on = _effective(prefs);
@@ -133955,9 +133972,14 @@ index 7dfbb157b..e44504854 100644
 +
 +  Future<void> set(bool on) async {
 +    state = on;
-+    final prefs = await SharedPreferences.getInstance();
-+    await prefs.setBool(speechAutoReadKey, on);
-+    await prefs.remove(speechAutoReadOverrideKey);
++    _writing = true;
++    try {
++      final prefs = await SharedPreferences.getInstance();
++      await prefs.setBool(speechAutoReadKey, on);
++      await prefs.remove(speechAutoReadOverrideKey);
++    } finally {
++      _writing = false;
++    }
 +  }
 +}
 +
@@ -133995,7 +134017,7 @@ index 7dfbb157b..e44504854 100644
  final speechVoiceSettingsProvider = NotifierProvider<SpeechVoiceSettingsController, CompanionVoiceSettings?>(
    SpeechVoiceSettingsController.new,
  );
-@@ -143,6 +229,7 @@ class CallSettings {
+@@ -143,6 +239,7 @@ class CallSettings {
      this.cue = true,
      this.visual = CallVisual.glass,
      this.pause = CallPause.normal,
@@ -134003,7 +134025,7 @@ index 7dfbb157b..e44504854 100644
    });
  
    /// Speaking over her stops her (else what is said while she talks is ignored).
-@@ -167,6 +254,10 @@ class CallSettings {
+@@ -167,6 +264,10 @@ class CallSettings {
    /// How long a pause ends what the person says.
    final CallPause pause;
  
@@ -134014,7 +134036,7 @@ index 7dfbb157b..e44504854 100644
    CallSettings copyWith({
      bool? bargeIn,
      bool? spoken,
-@@ -176,6 +267,7 @@ class CallSettings {
+@@ -176,6 +277,7 @@ class CallSettings {
      bool? cue,
      CallVisual? visual,
      CallPause? pause,
@@ -134022,7 +134044,7 @@ index 7dfbb157b..e44504854 100644
    }) => CallSettings(
      bargeIn: bargeIn ?? this.bargeIn,
      spoken: spoken ?? this.spoken,
-@@ -185,6 +277,7 @@ class CallSettings {
+@@ -185,6 +287,7 @@ class CallSettings {
      cue: cue ?? this.cue,
      visual: visual ?? this.visual,
      pause: pause ?? this.pause,
@@ -134030,7 +134052,7 @@ index 7dfbb157b..e44504854 100644
    );
  }
  
-@@ -213,6 +306,7 @@ class CallSettingsController extends Notifier<CallSettings> {
+@@ -213,6 +316,7 @@ class CallSettingsController extends Notifier<CallSettings> {
          cue: json['cue'] != false,
          visual: CallVisual.values.asNameMap()[json['visual']] ?? CallVisual.glass,
          pause: CallPause.values.asNameMap()[json['pause']] ?? CallPause.normal,
@@ -134038,7 +134060,7 @@ index 7dfbb157b..e44504854 100644
        );
      } on Object {
        // Defaults for this run.
-@@ -253,6 +347,7 @@ class CallSettingsController extends Notifier<CallSettings> {
+@@ -253,6 +357,7 @@ class CallSettingsController extends Notifier<CallSettings> {
          'cue': next.cue,
          'visual': next.visual.name,
          'pause': next.pause.name,
@@ -135775,7 +135797,7 @@ index 0702d0aed..bde4c2c38 100644
    }
    return rows;
 diff --git a/app/lib/ui/chat/chat_screen.dart b/app/lib/ui/chat/chat_screen.dart
-index 46d2fd320..c3615bd74 100644
+index 46d2fd320..3e3c1dc20 100644
 --- a/app/lib/ui/chat/chat_screen.dart
 +++ b/app/lib/ui/chat/chat_screen.dart
 @@ -19,6 +19,7 @@ import '../../runtime/local_footprint.dart' show RuntimeMissing;
@@ -135872,7 +135894,7 @@ index 46d2fd320..c3615bd74 100644
        _switchDraft(next);
      });
      ref.listenManual(activeConnectionProvider.select((c) => c.value?.client), (_, _) {
-@@ -530,8 +574,193 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -530,8 +574,204 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      return size.width < WindowClass.mediumMin && size.height >= WindowClass.compactHeight;
    }
  
@@ -135929,6 +135951,9 @@ index 46d2fd320..c3615bd74 100644
 +      if (item is AssistantChatItem) _autoReadSeen.add(item.key);
 +      if (item is UserChatItem) _autoReadUserCount++;
 +    }
++    // 进来时这一轮已经在跑：算「看着它跑」，之后新写出来的段落照念。
++    // 已经写在这儿的仍算历史（上面刚标过），所以切页回来不会补念旧内容。
++    _autoReadSawRunning = open.running;
 +    _autoReadSub = ref.listenManual(chatProvider(sid), (prev, next) => _collectAutoRead(next));
 +    ActiveCall.instance.addListener(_onCallStateChanged);
 +    _callWasLive = ActiveCall.instance.live;
@@ -136006,13 +136031,21 @@ index 46d2fd320..c3615bd74 100644
 +    final text = item.text.trim();
 +    if (text.isEmpty) return 'spoken';
 +    if (!RegExp(r'[\p{L}\p{N}]', unicode: true).hasMatch(text)) return 'spoken';
++    final key = item.key;
++    // 这一段已经念完（模型问得比朗读慢，或它连问两次）：不再重念一遍，
++    // 直接按「念完了」回它。
++    if (_autoReading != key &&
++        !_autoReadPending.any((e) => e.key == key) &&
++        _autoReadSeen.contains(key)) {
++      return 'spoken';
++    }
 +    final wait = Completer<String>();
 +    _spokenWait = wait;
-+    _spokenWaitKey = item.key;
-+    if (_autoReading != item.key) {
-+      _autoReadPending.removeWhere((e) => e.key == item.key);
-+      _autoReadPending.insert(0, (key: item.key, text: text));
-+      _autoReadSeen.add(item.key);
++    _spokenWaitKey = key;
++    if (_autoReading != key) {
++      _autoReadPending.removeWhere((e) => e.key == key);
++      _autoReadPending.insert(0, (key: key, text: text));
++      _autoReadSeen.add(key);
 +      _pumpAutoRead();
 +    }
 +    return wait.future;
@@ -136066,7 +136099,7 @@ index 46d2fd320..c3615bd74 100644
      _toTop?.dispose();
      _dropPreparedPhoneSkill();
      WidgetsBinding.instance.removeObserver(this);
-@@ -1072,6 +1301,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1072,6 +1312,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
          if (ownsDraft() && mounted) await _startCall(ownsDraft);
          return;
        }
@@ -136077,7 +136110,7 @@ index 46d2fd320..c3615bd74 100644
        if (choice is GenerateChoice) {
          if (ownsDraft()) _enterGenerate();
          return;
-@@ -1474,33 +1707,94 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1474,33 +1718,94 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      showUsageSheet(context, sessionId: sessionId, model: model);
    }
  
@@ -136180,7 +136213,7 @@ index 46d2fd320..c3615bd74 100644
      );
    }
  
-@@ -2176,6 +2470,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -2176,6 +2481,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                                        strip: false,
                                      ),
                                    ),
