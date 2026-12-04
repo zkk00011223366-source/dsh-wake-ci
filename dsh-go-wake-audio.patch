@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Fri, 04 Dec 2026 09:18:54 +0800
+Date: Fri, 04 Dec 2026 09:22:20 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 542 files changed, 43207 insertions(+), 2828 deletions(-)
+ 542 files changed, 43222 insertions(+), 2828 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a0..3e877c7ee 100644
@@ -129691,10 +129691,16 @@ index 49e128b98..f111beb56 100644
  // Markdown link reaches the router through [openReplyPageLink]
  // (ui/chat/render/markdown_body.dart); a link from outside the app arrives
 diff --git a/app/lib/main.dart b/app/lib/main.dart
-index ba615bcc6..da18cfd72 100644
+index ba615bcc6..f2c987379 100644
 --- a/app/lib/main.dart
 +++ b/app/lib/main.dart
-@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
+@@ -3,11 +3,13 @@ import 'dart:ui';
+ 
+ import 'package:flutter/material.dart';
+ import 'package:flutter/services.dart';
++import 'package:shared_preferences/shared_preferences.dart';
+ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ 
  import 'app.dart';
  import 'dev/frame_probe.dart';
  import 'diagnostics/app_error_log.dart';
@@ -129702,7 +129708,7 @@ index ba615bcc6..da18cfd72 100644
  import 'launch/launch_state.dart';
  import 'links/page_links.dart' show registerPageLink, tavernPageLink;
  import 'runtime/local_paths.dart';
-@@ -22,12 +23,25 @@ import 'ui/theme/theme.dart';
+@@ -22,12 +24,34 @@ import 'ui/theme/theme.dart';
  Future<void> main() => runWithFrameProbe(_startApp);
  
  Future<void> _startApp() async {
@@ -129711,6 +129717,15 @@ index ba615bcc6..da18cfd72 100644
    WidgetsFlutterBinding.ensureInitialized();
 +  bootTrace('binding ok');
    appErrorCapture.install();
++  // 偏好只在这一处先读一次，之后所有 provider 都命中缓存：
++  // 真机实测两处同时首次读取会一成一败（Invalid argument: Instance of 'JObject'），
++  // 失败的调用会把整个设置加载带崩，App 卡在启动页。
++  try {
++    await SharedPreferences.getInstance().timeout(const Duration(seconds: 6));
++    bootTrace('prefs warmed');
++  } on Object catch (error) {
++    bootTrace('prefs warm failed: $error');
++  }
 +  // 诊断里的持久记录只有分类，异常正文会被裁掉：这里把原文也写进启动日志。
 +  final outerError = FlutterError.onError;
 +  FlutterError.onError = (details) {
@@ -129729,7 +129744,7 @@ index ba615bcc6..da18cfd72 100644
    // MIT / OFL notices must ship with the APK, not just the sources.
    registerThirdPartyLicenses();
    registerFontLicenses();
-@@ -41,4 +55,5 @@ Future<void> _startApp() async {
+@@ -41,4 +65,5 @@ Future<void> _startApp() async {
    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
    SystemChrome.setSystemUIOverlayStyle(dshSystemOverlay(PlatformDispatcher.instance.platformBrightness));
    runApp(const ProviderScope(child: DshApp()));
@@ -134559,7 +134574,7 @@ index a99b77b51..5d3e04c4a 100644
  
  final phoneProvider = NotifierProvider<PhoneController, PhoneState>(PhoneController.new);
 diff --git a/app/lib/state/settings_state.dart b/app/lib/state/settings_state.dart
-index c0ea72be5..a8a5a82db 100644
+index c0ea72be5..9da0d65fe 100644
 --- a/app/lib/state/settings_state.dart
 +++ b/app/lib/state/settings_state.dart
 @@ -1,10 +1,14 @@
@@ -134577,14 +134592,19 @@ index c0ea72be5..a8a5a82db 100644
  import 'provider_keys.dart';
  import 'read_list_epoch.dart';
  
-@@ -152,46 +156,87 @@ class SettingsController extends Notifier<AppSettings> {
+@@ -152,46 +156,92 @@ class SettingsController extends Notifier<AppSettings> {
    }
  
    Future<void> _load() async {
 -    final prefs = await SharedPreferences.getInstance();
 +    bootTrace('settings: load begin');
 +    // 真机实测：这一句会永不返回（偏好读取挂住），闸门就永远不放行。限时后按默认值起步。
-+    final prefs = await _limited<SharedPreferences>('prefs', () => SharedPreferences.getInstance());
++    // 第一次读有可能撞上并发初始化的失败，重试一次通常就回来了。
++    SharedPreferences? prefs;
++    for (var attempt = 1; attempt <= 2 && prefs == null; attempt++) {
++      prefs = await _limited<SharedPreferences>('prefs#$attempt', () => SharedPreferences.getInstance());
++      if (prefs == null) await Future<void>.delayed(const Duration(milliseconds: 150));
++    }
 +    bootTrace('settings: prefs ${prefs == null ? "unavailable" : "ok"}');
      if (!ref.mounted) return;
 -    await performanceReady(ref);
