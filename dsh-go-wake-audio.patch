@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Fri, 04 Dec 2026 10:02:30 +0800
+Date: Fri, 04 Dec 2026 11:05:26 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 545 files changed, 43548 insertions(+), 2830 deletions(-)
+ 545 files changed, 43557 insertions(+), 2830 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a0..3e877c7ee 100644
@@ -5734,7 +5734,7 @@ index 2fc7cd59a..b5befa492 100644
  
      override fun notifyFix(kind: String) = notifyFixFor(tasks, kind)
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt
-index 6c701851c..5437e91a4 100644
+index 6c701851c..b7d060f8d 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt
 @@ -1,9 +1,12 @@
@@ -6747,7 +6747,7 @@ index 6c701851c..5437e91a4 100644
 +        return when (outcome.get()) {
 +            // 跟普通工具一样只回状态词，不给"可回应的句子"：模型才不会补一句「已念完」。
 +            "said" -> Out("spoken", summary = PhoneToolCatalog.WAIT_SPOKEN, decision = "ok")
-+            "turn_done" -> Out("turn_end", summary = "turn_end", decision = "ok")
++            "turn_done", "no_call" -> Out("turn_end", summary = "turn_end", decision = "ok")
 +            "interrupted" -> Out("interrupted", summary = "interrupted", decision = "ok")
 +            // l10n:keep agent tool result
 +            else -> Out("现在没有正在进行的语音通话，等不到朗读信号。", error = true)
@@ -135441,7 +135441,7 @@ index 0702d0aed..bde4c2c38 100644
    }
    return rows;
 diff --git a/app/lib/ui/chat/chat_screen.dart b/app/lib/ui/chat/chat_screen.dart
-index 46d2fd320..14a9da49f 100644
+index 46d2fd320..73be1eaaf 100644
 --- a/app/lib/ui/chat/chat_screen.dart
 +++ b/app/lib/ui/chat/chat_screen.dart
 @@ -19,6 +19,7 @@ import '../../runtime/local_footprint.dart' show RuntimeMissing;
@@ -135524,12 +135524,13 @@ index 46d2fd320..14a9da49f 100644
      _voice = VoiceInputController(
        input: _input,
        bridge: ref.read(voiceBridgeProvider),
-@@ -418,9 +458,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -418,9 +458,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      _showDraft(ref.read(draftStoreProvider).drafts[_draftKey]);
      _input.addListener(_resetSlashDismissal);
      _input.addListener(_saveDraft);
 +    _watchAutoRead(ref.read(currentSessionProvider));
-+    ChatSpeechGate.wait = _forceSpokenWait;
++    _spokenGate = _forceSpokenWait;
++    ChatSpeechGate.wait = _spokenGate;
      ref.listenManual(currentSessionProvider, (_, next) {
        // Another conversation: nothing of this one is read aloud any more.
        ref.read(readAloudProvider.notifier).stop();
@@ -135537,7 +135538,7 @@ index 46d2fd320..14a9da49f 100644
        _switchDraft(next);
      });
      ref.listenManual(activeConnectionProvider.select((c) => c.value?.client), (_, _) {
-@@ -531,7 +574,161 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -531,7 +575,165 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
    }
  
    @override
@@ -135559,6 +135560,9 @@ index 46d2fd320..14a9da49f 100644
 +
 +  /// 正在订阅自动朗读的会话；通话结束时要按它补收一次。
 +  String? _autoReadSid;
++
++  /// 交给 [ChatSpeechGate] 的那个回调（dispose 时按它判断是不是自己设的）。
++  SpokenWait? _spokenGate;
 +
 +  /// 这一轮是我们看着跑起来的：没有它，打开会话时加载的历史会被误念。
 +  bool _autoReadSawRunning = false;
@@ -135692,14 +135696,15 @@ index 46d2fd320..14a9da49f 100644
 +  }
 +
    void dispose() {
-+    ChatSpeechGate.wait = null;
++    // 只清自己设的那个：切会话时新页面可能已经先设好，别把它的闸门清掉。
++    if (identical(ChatSpeechGate.wait, _spokenGate)) ChatSpeechGate.wait = null;
 +    ActiveCall.instance.removeListener(_onCallStateChanged);
 +    _autoReadSub?.close();
 +    _autoReadSub = null;
      _toTop?.dispose();
      _dropPreparedPhoneSkill();
      WidgetsBinding.instance.removeObserver(this);
-@@ -1072,6 +1269,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1072,6 +1274,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
          if (ownsDraft() && mounted) await _startCall(ownsDraft);
          return;
        }
@@ -135710,7 +135715,7 @@ index 46d2fd320..14a9da49f 100644
        if (choice is GenerateChoice) {
          if (ownsDraft()) _enterGenerate();
          return;
-@@ -1474,33 +1675,94 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1474,33 +1680,94 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      showUsageSheet(context, sessionId: sessionId, model: model);
    }
  
@@ -135813,7 +135818,7 @@ index 46d2fd320..14a9da49f 100644
      );
    }
  
-@@ -2176,6 +2438,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -2176,6 +2443,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                                        strip: false,
                                      ),
                                    ),
@@ -142539,10 +142544,10 @@ index c782196c8..0b00be164 100644
  ///
 diff --git a/app/lib/ui/shell/call_overlay_host.dart b/app/lib/ui/shell/call_overlay_host.dart
 new file mode 100644
-index 000000000..723a14e54
+index 000000000..8967d5537
 --- /dev/null
 +++ b/app/lib/ui/shell/call_overlay_host.dart
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,128 @@
 +import 'dart:async';
 +
 +import 'package:flutter/services.dart';
@@ -142636,13 +142641,17 @@ index 000000000..723a14e54
 +      if (controller != null) {
 +        return <String, Object?>{'outcome': await controller.waitSpoken()};
 +      }
-+      // 没有通话：等文字对话里这一段的自动朗读念完（聊天页不在就直接放行）。
++      // 没有通话：等文字对话里这一段的自动朗读念完。
++      // 聊天页不在、或这一刻没有在念的东西：回答「这轮结束了」而不是报错，
++      // 让模型直接往下说——报错会把它挡住，用户看到的就是「工具坏了」。
 +      final chat = ChatSpeechGate.wait;
-+      if (chat != null) {
-+        final outcome = await chat();
-+        return <String, Object?>{'outcome': outcome == 'no_read' ? 'said' : outcome};
++      if (chat == null) {
++        diagWake('wait-spoken: no chat gate -> turn_end');
++        return <String, Object?>{'outcome': 'turn_end'};
 +      }
-+      return <String, Object?>{'outcome': 'no_call'};
++      final outcome = await chat();
++      diagWake('wait-spoken: outcome=$outcome');
++      return <String, Object?>{'outcome': outcome == 'no_read' ? 'said' : outcome};
 +    }
 +    if (call.method != 'action') return null;
 +    final active = ActiveCall.instance;
