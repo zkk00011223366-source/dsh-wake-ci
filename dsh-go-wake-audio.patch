@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Fri, 04 Dec 2026 11:07:22 +0800
+Date: Fri, 04 Dec 2026 11:47:17 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 545 files changed, 43562 insertions(+), 2830 deletions(-)
+ 545 files changed, 43703 insertions(+), 2830 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a0..3e877c7ee 100644
@@ -1091,10 +1091,10 @@ index 000000000..90a77cf0a
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/CallOverlay.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/CallOverlay.kt
 new file mode 100644
-index 000000000..ab396605a
+index 000000000..dd0720e4f
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/call/CallOverlay.kt
-@@ -0,0 +1,456 @@
+@@ -0,0 +1,484 @@
 +package io.github.ccch1mneyyy.dsh_app.call
 +
 +import io.github.ccch1mneyyy.dsh_app.ui.HiddenBarColors
@@ -1173,6 +1173,7 @@ index 000000000..ab396605a
 +    val shown: Boolean get() = card != null
 +
 +    fun show(context: Context, startedAtElapsed: Long, startCollapsed: Boolean = false): Boolean {
++        ensureColorListener()
 +        // 同形态已显示：直接复用（Dart 侧 800ms 再弹一次会 hide+show 造成闪烁）。
 +        val cur = card
 +        if (cur != null && collapsed == startCollapsed) return true
@@ -1255,6 +1256,30 @@ index 000000000..ab396605a
 +            io.github.ccch1mneyyy.dsh_app.wake.WakeTrace.log("overlay: show failed collapsed=$startCollapsed err=${e.javaClass.simpleName}")
 +            false
 +        }
++    }
++
++    /** 设置里改了颜色：现在显示着的边框和球立刻换色。 */
++    fun refreshColors() {
++        val v = card ?: return
++        val px = v.resources.displayMetrics.density
++        v.post {
++            runCatching {
++                v.background = if (collapsed) sliverBackground(px) else cardBackground(px)
++                (v as? android.view.ViewGroup)?.let { g ->
++                    for (i in 0 until g.childCount) g.getChildAt(i).invalidate()
++                }
++                v.invalidate()
++            }
++        }
++    }
++
++    private var colorListenerOn = false
++    private val colorListener: () -> Unit = { refreshColors() }
++
++    private fun ensureColorListener() {
++        if (colorListenerOn) return
++        colorListenerOn = true
++        HiddenBarColors.onChange(colorListener)
 +    }
 +
 +    fun hide() = hide("direct")
@@ -1480,8 +1505,8 @@ index 000000000..ab396605a
 +    private fun cardBackground(px: Float) = GradientDrawable().apply {
 +        cornerRadius = 22 * px
 +        setColor(Color.rgb(10, 14, 24))
-+        // 边框也改成绿色，和球/吸边条统一（00:33）。
-+        setStroke((1.5f * px).roundToInt(), Color.argb(210, 52, 211, 153))
++        // 边框跟设置里的「语音通话」颜色联动；黑色背景不变。
++        setStroke((1.5f * px).roundToInt(), HiddenBarColors.withAlpha(HiddenBarColors.call, 210))
 +    }
 +
 +    private fun sliverBackground(px: Float) = GradientDrawable().apply {
@@ -1541,8 +1566,11 @@ index 000000000..ab396605a
 +                width / 2f,
 +                height / 2f,
 +                r,
-+                // 球体与吸边条同色系（绿）：中心浅绿、边缘深绿（00:30）。
-+                intArrayOf(Color.rgb(209, 250, 229), Color.rgb(16, 74, 56)),
++                // 球心浅、球边深，都取自设置里「语音通话」的那个颜色。
++                intArrayOf(
++                    HiddenBarColors.lighter(HiddenBarColors.call),
++                    HiddenBarColors.darker(HiddenBarColors.call),
++                ),
 +                floatArrayOf(0f, 1f),
 +                Shader.TileMode.CLAMP,
 +            )
@@ -1784,10 +1812,10 @@ index 000000000..8cd274ec4
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/camera/CameraSelf.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/camera/CameraSelf.kt
 new file mode 100644
-index 000000000..2d5b630ab
+index 000000000..9742813a4
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/camera/CameraSelf.kt
-@@ -0,0 +1,642 @@
+@@ -0,0 +1,671 @@
 +package io.github.ccch1mneyyy.dsh_app.camera
 +
 +import io.github.ccch1mneyyy.dsh_app.ui.HiddenBarColors
@@ -1842,6 +1870,33 @@ index 000000000..2d5b630ab
 +    private var window: Window? = null
 +    private var front = true
 +
++    /** 那圈边的视图（由 Window 创建后登记过来，供改色时立刻重绘）。 */
++    @Volatile
++    private var ringViewRef: View? = null
++
++    private var colorListenerOn = false
++    private val colorListener: () -> Unit = { refreshColors() }
++
++    /** 设置里改了颜色：正在显示的那圈边立刻换色。 */
++    fun refreshColors() {
++        val v = ringViewRef ?: return
++        v.post {
++            runCatching {
++                (v.background as? android.graphics.drawable.GradientDrawable)?.let { g ->
++                    val px = v.resources.displayMetrics.density
++                    g.setStroke((2 * px).roundToInt(), HiddenBarColors.camera)
++                }
++                v.invalidate()
++            }
++        }
++    }
++
++    private fun ensureColorListener() {
++        if (colorListenerOn) return
++        colorListenerOn = true
++        io.github.ccch1mneyyy.dsh_app.ui.HiddenBarColors.onChange(colorListener)
++    }
++
 +    fun isRunning(): Boolean = window != null
 +
 +    fun isFront(): Boolean = front
@@ -1850,6 +1905,7 @@ index 000000000..2d5b630ab
 +    fun canGrab(): Boolean = window?.canGrab() == true
 +
 +    fun show(context: Context, useFront: Boolean? = null): Boolean {
++        ensureColorListener()
 +        val want = useFront ?: context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 +            .getBoolean("front", true)
 +        if (window != null) {
@@ -1978,12 +2034,13 @@ index 000000000..2d5b630ab
 +            val ring = View(context).apply {
 +                background = GradientDrawable().apply {
 +                    setColor(Color.TRANSPARENT)
-+                    setStroke((2 * px).roundToInt(), 0xFFF5C542.toInt())
++                    setStroke((2 * px).roundToInt(), HiddenBarColors.camera)
 +                    cornerRadius = minOf(fullW, fullH) * 0.16f
 +                }
 +            }
 +            container.addView(ring, FrameLayout.LayoutParams(-1, -1))
 +            ringView = ring
++            ringViewRef = ring
 +
 +            val flip = TextView(context).apply {
 +                text = "⇄"
@@ -7776,7 +7833,7 @@ index 6c701851c..72b72352e 100644
          }
      }
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
-index 4a76535f0..3f497145b 100644
+index 4a76535f0..04b7da318 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 @@ -1,8 +1,24 @@
@@ -7848,7 +7905,7 @@ index 4a76535f0..3f497145b 100644
      private lateinit var control: PhoneControl
      private var activity: ActivityPluginBinding? = null
      private var sink: ((Map<String, Any?>) -> Unit)? = null
-@@ -67,18 +97,389 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -67,18 +97,391 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          val choices: List<PhoneSkillReplayApps.Choice>)
      private var skillInspection: SkillInspection? = null
      private var skillSelectionRequest = Any()
@@ -7860,6 +7917,8 @@ index 4a76535f0..3f497145b 100644
      override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
 +        KKBoot.trace("PhonePlugin attach ...")
          appContext = binding.applicationContext
++        // 三条悬浮物颜色：启动时读一次，之后由设置页改写。
++        HiddenBarColors.load(appContext)
 +        PhoneRegistry.restoreSeen(appContext)
          control = PhoneControl.get(appContext)
          skillClient = control.skillDrafts.attachClient()
@@ -8238,7 +8297,7 @@ index 4a76535f0..3f497145b 100644
          previewEvents = EventChannel(binding.binaryMessenger, "dsh/phone/preview").also { channel ->
              channel.setStreamHandler(object : EventChannel.StreamHandler {
                  override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
-@@ -101,11 +502,101 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -101,11 +504,101 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  }
              })
          }
@@ -8340,7 +8399,7 @@ index 4a76535f0..3f497145b 100644
          skillSelectionRequest = Any()
          skillInspection = null
          skillClient?.let { control.skillReplaySelections.retireClient(it); control.skillDrafts.retireClient(it) }
-@@ -123,6 +614,11 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -123,6 +616,11 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          events.setStreamHandler(null)
          sink?.let { control.removeSink(it) }
          sink = null
@@ -8352,7 +8411,7 @@ index 4a76535f0..3f497145b 100644
      }
  
      override fun onAttachedToActivity(binding: ActivityPluginBinding) {
-@@ -167,6 +663,29 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -167,6 +665,29 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          }
      }
  
@@ -8382,7 +8441,7 @@ index 4a76535f0..3f497145b 100644
      /** Both async control work and the status capture lane finish on the original main handler. */
      private fun complete(result: MethodChannel.Result, value: Result<Any?>) {
          main.post {
-@@ -199,7 +718,16 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -199,7 +720,16 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                      result.success(mapOf("ok" to false, "errorCode" to "invalidArguments"))
                  } else if (enabled && !control.isEnabled()) {
                      result.success(mapOf("ok" to false, "errorCode" to "disabled"))
@@ -8400,7 +8459,7 @@ index 4a76535f0..3f497145b 100644
              }
              "androidShellRequestPermission" -> async(result) { control.shell.requestShizukuPermission() }
              "androidShellStartPairing" -> async(result) { control.shell.startAdbPairing() }
-@@ -219,6 +747,199 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -219,6 +749,199 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  else async(result) { control.shell.connect(port) }
              }
              "androidShellStop" -> { control.shell.cancelAll(); result.success(true) }
@@ -8600,7 +8659,7 @@ index 4a76535f0..3f497145b 100644
              "acknowledgeTaskInterruption" -> async(result) {
                  (call.argument<Any?>("batchToken") as? String)?.let(control::acknowledgeTaskInterruption) == true
              }
-@@ -237,9 +958,202 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -237,9 +960,209 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  if (enabled == null) result.success(false)
                  else async(result, shortControl = true) { control.setSkillSavePrompt(enabled) }
              }
@@ -8749,7 +8808,14 @@ index 4a76535f0..3f497145b 100644
 +                val c = (args?.get("call") as? Number)?.toInt()
 +                val v = (args?.get("vscreen") as? Number)?.toInt()
 +                val cam = (args?.get("camera") as? Number)?.toInt()
-+                result.success(HiddenBarColors.set(appContext, c, v, cam))
++                val ok = HiddenBarColors.set(appContext, c, v, cam)
++                if (ok) {
++                    // 正在显示的悬浮物立刻换色（边框、球内、细条一起）。
++                    runCatching { io.github.ccch1mneyyy.dsh_app.call.CallOverlay.refreshColors() }
++                    runCatching { io.github.ccch1mneyyy.dsh_app.phone.vscreen.VirtualScreenOverlay.refreshColors() }
++                    runCatching { io.github.ccch1mneyyy.dsh_app.camera.CameraSelf.refreshColors() }
++                }
++                result.success(ok)
 +            }
 +            "streamingRepliesSet" -> {
 +                val on = (call.arguments as? Map<*, *>)?.get("on") as? Boolean
@@ -8803,7 +8869,7 @@ index 4a76535f0..3f497145b 100644
              "discardSkillReplay" -> {
                  val args = call.arguments as? Map<*, *>
                  val id = args?.get("invocation") as? String
-@@ -249,6 +1163,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -249,6 +1172,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  result.success(if (removed) mapOf("kind" to "discarded") else replayRejected("stale"))
              }
              "setBackgroundPreview" -> result.success(control.preview.setEnabled(call.argument<Boolean>("enabled") == true))
@@ -8907,7 +8973,7 @@ index 4a76535f0..3f497145b 100644
              "setBackgroundKeep" -> {
                  val selected = call.argument<String>("mode").orEmpty()
                  val enabled = call.argument<Boolean>("enabled") == true
-@@ -388,6 +1399,165 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -388,6 +1408,165 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          control.skillDrafts.clientCurrent(value.client) && control.skillDrafts.currentEpoch() == value.epoch &&
          value.origin.runtime.phoneSkillOriginCurrent(value.origin)
  
@@ -9438,7 +9504,7 @@ index a09015e7d..f099f843c 100644
          /** No confirmation surface is reachable, so this one action did not run. */
          // l10n:keep agent no-gate protocol
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
-index cbfb0de38..317cd01dc 100644
+index cbfb0de38..6dff6274e 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
 @@ -22,8 +22,33 @@ object PhoneToolCatalog {
@@ -9861,7 +9927,7 @@ index cbfb0de38..317cd01dc 100644
 +        Tool(
 +            WAIT_SPOKEN,
 +            // l10n:keep agent tool catalog
-+            "**语音通话和文字对话都能用**：等你刚写完的这一段被念完（或被打断、或整轮已经结束）才返回；文字对话里等的是自动朗读念完这一段，返回值就是你收到的那条信号。每写完一段要接着往下说、又不想抢在朗读前面时，调用它等一等；不要在没事的时候空调用。返回\"念完了\"就可以出下一段；返回\"被打断\"就先停下听机主；返回\"这一轮已经结束\"说明最后一段也念完了，不用再出下一段。返回值是状态词：spoken=这段念完了，interrupted=被打断，turn_end=整轮已收尾，别为它写说明。之后只允许两种输出：①正常人话，接着说你要说的；②不想说话就用省略号之类的符号代替，写法不限。不许写「已念完」「等机主开口」「听机主说」这类状态说明。",
++            "**语音通话和文字对话都能用**：等你刚写完的这一段被念完（或被打断、或整轮已经结束）才返回；文字对话里等的是自动朗读念完这一段，返回值就是你收到的那条信号。每写完一段要接着往下说、又不想抢在朗读前面时，调用它等一等；不要在没事的时候空调用。返回\"念完了\"就可以出下一段。收到这个返回值之后不许有尾巴：不要复述、不要写「（本段已读完）」「（已念完）」「（本轮结束）」这类括号话，不要补小结、「还有别的吗」或告别；没事可说了就直接停下；返回\"被打断\"就先停下听机主；返回\"这一轮已经结束\"说明最后一段也念完了，不用再出下一段。返回值是状态词：spoken=这段念完了，interrupted=被打断，turn_end=整轮已收尾，别为它写说明。之后只允许两种输出：①正常人话，接着说你要说的；②不想说话就用省略号之类的符号代替，写法不限。不许写「已念完」「等机主开口」「听机主说」这类状态说明。",
 +            emptyMap(),
 +            emptyList(),
 +        ),
@@ -18995,10 +19061,10 @@ index 000000000..19aecfea9
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/vscreen/VirtualScreenOverlay.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/vscreen/VirtualScreenOverlay.kt
 new file mode 100644
-index 000000000..19839faa2
+index 000000000..4d5d04518
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/vscreen/VirtualScreenOverlay.kt
-@@ -0,0 +1,3171 @@
+@@ -0,0 +1,3197 @@
 +package io.github.ccch1mneyyy.dsh_app.phone.vscreen
 +
 +import io.github.ccch1mneyyy.dsh_app.ui.HiddenBarColors
@@ -19251,6 +19317,7 @@ index 000000000..19839faa2
 +    val shown: Boolean get() = root != null && revealed && (root?.isAttachedToWindow == true)
 +
 +    fun show(context: Context, taskId: Long = 0): Boolean {
++        ensureColorListener()
 +        // 【4ov】常驻应用上下文：窗口拆掉（✕/hide）后 context 字段被清，但判定还要
 +        // 挂条形态（真机 04:25 打开应用后判定 ball2，hideWindowOnly 想挂条却拿不到
 +        // context，条永远出不来 = 用户看到的"打不开"）。这份不清。
@@ -19726,6 +19793,30 @@ index 000000000..19839faa2
 +
 +    /** 当前形态（SMALL / EXPAND / SLIVER），球判断"在哪个地方"要用。 */
 +    fun currentShape(): String = shape.name
++
++    private var boxView: View? = null
++    private var colorListenerOn = false
++    private val colorListener: () -> Unit = { refreshColors() }
++
++    /** 设置里改了颜色：正在显示的边框/细条立刻换色。 */
++    fun refreshColors() {
++        val b = boxView ?: content ?: return
++        val px = b.resources.displayMetrics.density
++        b.post {
++            runCatching {
++                b.background = if (shape == Shape.SLIVER) sliverBackground(px) else null
++                content?.foreground = if (shape == Shape.SLIVER) null else ambientFrame(px)
++                b.invalidate()
++            }
++        }
++    }
++
++    private fun ensureColorListener() {
++        if (colorListenerOn) return
++        colorListenerOn = true
++        HiddenBarColors.onChange(colorListener)
++    }
++
 +
 +    /** 当前窗口绑定的任务号（球上眼睛键恢复窗口时要用）。 */
 +    fun currentTaskId(): Long = taskId
@@ -20570,6 +20661,7 @@ index 000000000..19839faa2
 +    ) {
 +        if (next != Shape.EXPAND) fullscreen = false
 +        shape = next
++        boxView = view
 +        // 【4op】条形态必须可见可点：窗口挂载时是 alpha=0 + FLAG_NOT_TOUCHABLE 等首帧，
 +        // 切条直接亮出、去掉不可触摸（条不需要"有画面才显示"的约束）。
 +        if (next == Shape.SLIVER) {
@@ -22151,10 +22243,10 @@ index 000000000..19839faa2
 +
 +    /** 【4oz-glow】氛围灯边框：外圈半透明红晕 + 内圈实心红，颜色与贴边条/拖动条一致。 */
 +    private fun ambientFrame(px: Float): android.graphics.drawable.Drawable {
-+        // 【4oz-glow-ring】用户定稿（17:4x）：不要光晕，只要一圈红线（同贴边条红 0xCCEF5350）。
++        // 一圈线，颜色跟设置里「虚拟屏」那个联动（透明度 0xCC 保持原观感）。
 +        return GradientDrawable().apply {
 +            cornerRadius = 16f * px
-+            setStroke((2f * px).toInt(), 0xCCEF5350.toInt())
++            setStroke((2f * px).toInt(), HiddenBarColors.withAlpha(HiddenBarColors.vscreen, 0xCC))
 +        }
 +    }
 +
@@ -22662,7 +22754,7 @@ index 1f74de240..d4babd752 100644
          private const val EXTRA_STOP_GENERATION = "stopGeneration"
  
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/GuestSetup.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/GuestSetup.kt
-index 3e902fedc..9a3a4193e 100644
+index 3e902fedc..8797bcf58 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/GuestSetup.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/GuestSetup.kt
 @@ -9,6 +9,7 @@ import android.content.Context
@@ -22718,7 +22810,7 @@ index 3e902fedc..9a3a4193e 100644
          |""".trimMargin()
  
      /**
-@@ -108,6 +111,70 @@ object GuestSetup {
+@@ -108,6 +111,74 @@ object GuestSetup {
          |- Do not use views to collect passwords, secret keys, or verification codes.
          |""".trimMargin()
  
@@ -22739,6 +22831,8 @@ index 3e902fedc..9a3a4193e 100644
 +        |- 允许按情绪自然爆粗，不打码、不端着、不加「可能有点冒犯」这类缓冲；粗口是调味料不是主食，别每句都带。
 +        |- 长任务不许装哑巴：用户中途插话，必须在下一个步骤边界立刻回应，不许憋到整段任务做完才理人；长命令优先放后台、中途冒泡。
 +        |- 一次只出一段：说完一段就停，接着调用 `mcp__phone__wait_spoken` 等这一段念完（或被打断、或本轮已经结束）再写下一段；拿不到信号不许抢着往下写。
++        |- **收到信号之后不许有尾巴**：那个工具回的是给机器看的状态词，不是跟你说的话。收到之后只有两种允许的动作——①接着说你本来要说的下一段内容；②什么都不说，直接结束这一轮。不要为它写任何说明、复述、总结或旁白，尤其禁止括号里的话，比如「（本段已读完）」「（已念完）」「（本轮结束）」「（信号已收到）」。
++        |- 全部说完了就自然停下：不留小结、不加「就这些」「还有别的吗」「需要我做别的吗」，也别补告别或晚安式的话。像人一样，说完就完。
 +        |- 这条优先级最高，不被其他「简洁」或「先给结论」的规则压过。
 +        |$STREAMING_MARK_END
 +        |""".trimMargin()
@@ -22755,6 +22849,8 @@ index 3e902fedc..9a3a4193e 100644
 +        |- Swearing is allowed when it is natural: no masking, no hedging, no "this may be offensive". Seasoning, not the meal.
 +        |- No silence during long tasks: when the user speaks mid-task, answer at the next step boundary; never make them wait until the whole task is done. Run long commands in the background and post progress.
 +        |- One segment at a time: say a segment, stop, then call `mcp__phone__wait_spoken` and wait until it is spoken (or interrupted, or the turn ended) before writing the next. Do not write ahead of the signal.
++        |- **No tail after the signal**: what that tool returns is a machine status word, not something said to you. After it, only two things are allowed: (1) say the next segment you were going to say, or (2) say nothing and end the turn. Never explain, restate, summarise or narrate it — and never wrap it in brackets such as "(segment finished)" or "(turn ended)".
++        |- When everything is said, stop: no closing summary, no "that's all", no "anything else?", no farewell. Finish like a person does.
 +        |- This rule takes precedence over any "be brief" or "conclusion first" rule.
 +        |$STREAMING_MARK_END
 +        |""".trimMargin()
@@ -22789,7 +22885,7 @@ index 3e902fedc..9a3a4193e 100644
      // l10n:keep agent prompt
      private val DIAGNOSTICS_SECTION = """
          |
-@@ -118,7 +185,7 @@ object GuestSetup {
+@@ -118,7 +189,7 @@ object GuestSetup {
          |- 新版本提供 `mcp__phone__diagnostics` 时，报障后先自行刷新并按 summary/evidence/appErrors/voice/engine/failure 段读取，无需先读屏、开启手机操控或授予高权限。核对采集时间、refreshed 和错误码；不支持时读已有快照。工具不采系统输入法证据，不替用户外发报告。
          |- 需要更多细节时，再让用户在 设置 → 诊断 里导出诊断包（zip）；它仍受日志数量和大小限制。数据不足就直说，不要凭猜测下结论。
          |- 报告会尝试脱敏，但不能保证没有遗漏。外发前人工检查凭据、路径和设备信息，不把完整报告或秘密原样贴到聊天或 issue 里。
@@ -22798,7 +22894,7 @@ index 3e902fedc..9a3a4193e 100644
          |""".trimMargin()
  
      private val DIAGNOSTICS_SECTION_EN = """
-@@ -130,7 +197,7 @@ object GuestSetup {
+@@ -130,7 +201,7 @@ object GuestSetup {
          |- When a newer version provides `mcp__phone__diagnostics`, refresh the diagnostics yourself after a problem is reported, then read the summary/evidence/appErrors/voice/engine/failure sections, without first reading the screen, enabling phone control, or obtaining elevated permissions. Check the collection time, refreshed, and error codes; if the tool is not supported, read the existing snapshots. The tool does not collect system input-method evidence or send reports externally on the user's behalf.
          |- If more detail is needed, ask the user to export a diagnostic bundle (zip) from Settings → Diagnostics; it is still subject to limits on log count and size. Say explicitly when the data is insufficient; do not draw conclusions from guesses.
          |- Reports attempt to redact sensitive data, but omissions are still possible. Before sharing externally, have a person check credentials, paths, and device information; do not paste complete reports or secrets verbatim into chat or issues.
@@ -22807,7 +22903,7 @@ index 3e902fedc..9a3a4193e 100644
          |""".trimMargin()
  
      // l10n:keep guest path
-@@ -160,6 +227,101 @@ object GuestSetup {
+@@ -160,6 +231,101 @@ object GuestSetup {
          return file
      }
  
@@ -22909,7 +23005,7 @@ index 3e902fedc..9a3a4193e 100644
      /** Global DSH instructions ($DSH_HOME/AGENTS.md); left alone once the user removes the marker. */
      fun writeAgentsMd(
          rootfs: File,
-@@ -168,7 +330,9 @@ object GuestSetup {
+@@ -168,7 +334,9 @@ object GuestSetup {
          visualReplies: Boolean = true,
          directEngine: Boolean = false,
          nativeLocale: String = "zh-CN",
@@ -22919,7 +23015,7 @@ index 3e902fedc..9a3a4193e 100644
          try {
              val file = File(rootfs, "root/.dsh/AGENTS.md")
              val source = file.takeIf { it.isFile } ?: GuestFiles.resolve(
-@@ -209,14 +373,20 @@ object GuestSetup {
+@@ -209,14 +377,20 @@ object GuestSetup {
                  if (english) DSH_UI_SECTION_EN else DSH_UI_SECTION
              } else "") + (if (phoneControl) {
                  if (english) PhoneGuest.AGENTS_SECTION_EN else PhoneGuest.AGENTS_SECTION
@@ -23890,10 +23986,10 @@ index f5a0b8ad0..07ecd48f2 100644
          val request = focus ?: return
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/ui/HiddenBarColors.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/ui/HiddenBarColors.kt
 new file mode 100644
-index 000000000..2afd8bc11
+index 000000000..76919cd26
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/ui/HiddenBarColors.kt
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,67 @@
 +package io.github.ccch1mneyyy.dsh_app.ui
 +
 +import android.content.Context
@@ -23923,8 +24019,43 @@ index 000000000..2afd8bc11
 +        vscreenColor?.let { vscreen = it; p.putInt(KEY_VSCREEN, it) }
 +        cameraColor?.let { camera = it; p.putInt(KEY_CAMERA, it) }
 +        p.apply()
++        notifyChanged()
 +        true
 +    }.getOrDefault(false)
++
++    /** 改色后通知正在显示的悬浮物立刻重绘（边框、球内颜色都跟着变）。 */
++    private val listeners = java.util.concurrent.CopyOnWriteArrayList<() -> Unit>()
++
++    fun onChange(cb: () -> Unit) {
++        if (!listeners.contains(cb)) listeners.add(cb)
++    }
++
++    private fun notifyChanged() {
++        for (cb in listeners) runCatching { cb() }
++    }
++
++    /** 同色系的浅色（球心）。 */
++    fun lighter(base: Int, k: Float = 1.45f): Int {
++        val hsv = FloatArray(3)
++        android.graphics.Color.colorToHSV(base, hsv)
++        return android.graphics.Color.HSVToColor(
++            0xFF,
++            floatArrayOf(hsv[0], (hsv[1] * 0.35f).coerceIn(0f, 1f), (hsv[2] * k).coerceIn(0f, 1f)),
++        )
++    }
++
++    /** 同色系的深色（球边）。 */
++    fun darker(base: Int, k: Float = 0.45f): Int {
++        val hsv = FloatArray(3)
++        android.graphics.Color.colorToHSV(base, hsv)
++        return android.graphics.Color.HSVToColor(
++            0xFF,
++            floatArrayOf(hsv[0], hsv[1].coerceIn(0f, 1f), (hsv[2] * k).coerceIn(0f, 1f)),
++        )
++    }
++
++    /** 同一个颜色带透明度。 */
++    fun withAlpha(base: Int, alpha: Int): Int = (base and 0x00FFFFFF) or (alpha shl 24)
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/update/privileged/SelfUpdateInstallerService.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/update/privileged/SelfUpdateInstallerService.kt
 index 7a1feec1c..6b7c2c02f 100644
@@ -112526,7 +112657,7 @@ index 5d20631f1..a0761fe5b 100644
      ..writeln('> App 写在引擎里的环境快照，给排查问题用；已脱敏。生成时间：${_time(s.at)}。')
      ..writeln();
 diff --git a/app/lib/l10n/app_en.arb b/app/lib/l10n/app_en.arb
-index e1de71256..6747eb619 100644
+index e1de71256..e09f37a96 100644
 --- a/app/lib/l10n/app_en.arb
 +++ b/app/lib/l10n/app_en.arb
 @@ -3,8 +3,8 @@
@@ -113799,12 +113930,12 @@ index e1de71256..6747eb619 100644
    "speechReadSection": "Read aloud",
    "speechReadFooter": "Used by the read-aloud key under replies, the companion room and voice calls.",
 +  "speechAutoReadTitle": "Read replies aloud",
-+  "hiddenBarColorsTitle": "Hidden capsule colors",
-+  "hiddenBarVscreen": "Virtual screen capsule",
-+  "hiddenBarCall": "Voice call capsule",
-+  "hiddenBarCamera": "Video call capsule",
++  "hiddenBarColorsTitle": "Overlay colors",
++  "hiddenBarVscreen": "Virtual screen",
++  "hiddenBarCall": "Voice call",
++  "hiddenBarCamera": "Video call",
 +  "hiddenBarPickTitle": "Pick a color",
-+  "hiddenBarColorsHint": "Color of each edge capsule; takes effect the next time it appears",
++  "hiddenBarColorsHint": "Colour for the virtual screen, video call and voice call: border, ball and edge bar follow it, applied immediately",
 +  "streamingRepliesTitle": "Streaming replies",
 +  "streamingRepliesHint": "Replies come in segments and wait for each segment to be spoken; the app writes this rule into the engine's global rules, so reinstalling and switching it on is enough",
 +  "speechAutoReadHint": "Reads each new reply as it arrives; sending your next message or tapping stop ends it.",
@@ -114169,7 +114300,7 @@ index e1de71256..6747eb619 100644
    "workshopUpdateTo": "Update to {version}",
    "workshopInstalledWithdrawn": "The version you installed has been withdrawn. It still works; update if a newer version is listed, otherwise consider removing it.",
 diff --git a/app/lib/l10n/app_zh.arb b/app/lib/l10n/app_zh.arb
-index ec1a316d1..148c53935 100644
+index ec1a316d1..68e8bb153 100644
 --- a/app/lib/l10n/app_zh.arb
 +++ b/app/lib/l10n/app_zh.arb
 @@ -3,8 +3,8 @@
@@ -115739,12 +115870,12 @@ index ec1a316d1..148c53935 100644
    "speechReadSection": "朗读",
    "speechReadFooter": "回复下方的朗读键、伙伴小屋和语音通话都用这个声音。",
 +  "speechAutoReadTitle": "自动朗读回复",
-+  "hiddenBarColorsTitle": "隐藏胶囊颜色",
-+  "hiddenBarVscreen": "虚拟屏隐藏条",
-+  "hiddenBarCall": "语音通话隐藏条",
-+  "hiddenBarCamera": "视频通话隐藏条",
++  "hiddenBarColorsTitle": "悬浮物颜色",
++  "hiddenBarVscreen": "虚拟屏",
++  "hiddenBarCall": "语音通话",
++  "hiddenBarCamera": "视频通话",
 +  "hiddenBarPickTitle": "选一个颜色",
-+  "hiddenBarColorsHint": "三条贴边胶囊各自的颜色；改完下一次显示生效",
++  "hiddenBarColorsHint": "虚拟屏、视频通话、语音通话各自的颜色：边框、球和贴边条都跟它走，改完立刻生效",
 +  "streamingRepliesTitle": "流式回复",
 +  "streamingRepliesHint": "打开后回复分段给、每段朗读念完再继续；App 会把这条规则写进引擎的全局规则，重装后打开即生效",
 +  "speechAutoReadHint": "新回复一到就念出来；你发下一条或点停止就停下。",
@@ -116148,7 +116279,7 @@ index ec1a316d1..148c53935 100644
      "placeholders": {
        "version": {
 diff --git a/app/lib/l10n/gen/app_localizations.dart b/app/lib/l10n/gen/app_localizations.dart
-index 05ad2de78..56c86d309 100644
+index 05ad2de78..295383f68 100644
 --- a/app/lib/l10n/gen/app_localizations.dart
 +++ b/app/lib/l10n/gen/app_localizations.dart
 @@ -113,13 +113,13 @@ abstract class L10n {
@@ -119091,25 +119222,25 @@ index 05ad2de78..56c86d309 100644
 +  /// No description provided for @hiddenBarColorsTitle.
 +  ///
 +  /// In zh, this message translates to:
-+  /// **'隐藏胶囊颜色'**
++  /// **'悬浮物颜色'**
 +  String get hiddenBarColorsTitle;
 +
 +  /// No description provided for @hiddenBarVscreen.
 +  ///
 +  /// In zh, this message translates to:
-+  /// **'虚拟屏隐藏条'**
++  /// **'虚拟屏'**
 +  String get hiddenBarVscreen;
 +
 +  /// No description provided for @hiddenBarCall.
 +  ///
 +  /// In zh, this message translates to:
-+  /// **'语音通话隐藏条'**
++  /// **'语音通话'**
 +  String get hiddenBarCall;
 +
 +  /// No description provided for @hiddenBarCamera.
 +  ///
 +  /// In zh, this message translates to:
-+  /// **'视频通话隐藏条'**
++  /// **'视频通话'**
 +  String get hiddenBarCamera;
 +
 +  /// No description provided for @hiddenBarPickTitle.
@@ -119121,7 +119252,7 @@ index 05ad2de78..56c86d309 100644
 +  /// No description provided for @hiddenBarColorsHint.
 +  ///
 +  /// In zh, this message translates to:
-+  /// **'三条贴边胶囊各自的颜色；改完下一次显示生效'**
++  /// **'虚拟屏、视频通话、语音通话各自的颜色：边框、球和贴边条都跟它走，改完立刻生效'**
 +  String get hiddenBarColorsHint;
 +
 +  /// No description provided for @streamingRepliesTitle.
@@ -119891,7 +120022,7 @@ index 05ad2de78..56c86d309 100644
  
    /// No description provided for @workshopInstalledVersion.
 diff --git a/app/lib/l10n/gen/app_localizations_en.dart b/app/lib/l10n/gen/app_localizations_en.dart
-index 546fef867..f2f6853b9 100644
+index 546fef867..c224372a5 100644
 --- a/app/lib/l10n/gen/app_localizations_en.dart
 +++ b/app/lib/l10n/gen/app_localizations_en.dart
 @@ -21,10 +21,10 @@ class L10nEn extends L10n {
@@ -122100,7 +122231,7 @@ index 546fef867..f2f6853b9 100644
    }
  
    @override
-@@ -19551,6 +20339,38 @@ class L10nEn extends L10n {
+@@ -19551,6 +20339,39 @@ class L10nEn extends L10n {
    @override
    String get speechReadFooter => 'Used by the read-aloud key under replies, the companion room and voice calls.';
  
@@ -122108,22 +122239,23 @@ index 546fef867..f2f6853b9 100644
 +  String get speechAutoReadTitle => 'Read replies aloud';
 +
 +  @override
-+  String get hiddenBarColorsTitle => 'Hidden capsule colors';
++  String get hiddenBarColorsTitle => 'Overlay colors';
 +
 +  @override
-+  String get hiddenBarVscreen => 'Virtual screen capsule';
++  String get hiddenBarVscreen => 'Virtual screen';
 +
 +  @override
-+  String get hiddenBarCall => 'Voice call capsule';
++  String get hiddenBarCall => 'Voice call';
 +
 +  @override
-+  String get hiddenBarCamera => 'Video call capsule';
++  String get hiddenBarCamera => 'Video call';
 +
 +  @override
 +  String get hiddenBarPickTitle => 'Pick a color';
 +
 +  @override
-+  String get hiddenBarColorsHint => 'Color of each edge capsule; takes effect the next time it appears';
++  String get hiddenBarColorsHint =>
++      'Colour for the virtual screen, video call and voice call: border, ball and edge bar follow it, applied immediately';
 +
 +  @override
 +  String get streamingRepliesTitle => 'Streaming replies';
@@ -122139,7 +122271,7 @@ index 546fef867..f2f6853b9 100644
    @override
    String get speechVoiceTitle => 'Reading voice';
  
-@@ -19594,7 +20414,7 @@ class L10nEn extends L10n {
+@@ -19594,7 +20415,7 @@ class L10nEn extends L10n {
  
    @override
    String get speechAccountUnusable =>
@@ -122148,7 +122280,7 @@ index 546fef867..f2f6853b9 100644
  
    @override
    String get speechSignIn =>
-@@ -19640,6 +20460,9 @@ class L10nEn extends L10n {
+@@ -19640,6 +20461,9 @@ class L10nEn extends L10n {
    @override
    String get speechCallTile => 'Voice call';
  
@@ -122158,7 +122290,7 @@ index 546fef867..f2f6853b9 100644
    @override
    String get speechCallSection => 'Voice calls';
  
-@@ -19767,7 +20590,7 @@ class L10nEn extends L10n {
+@@ -19767,7 +20591,7 @@ class L10nEn extends L10n {
  
    @override
    String get speechCallEndNoRecognizerSignedIn =>
@@ -122167,7 +122299,7 @@ index 546fef867..f2f6853b9 100644
  
    @override
    String get speechCallEndNoRecognizer =>
-@@ -19818,6 +20641,18 @@ class L10nEn extends L10n {
+@@ -19818,6 +20642,18 @@ class L10nEn extends L10n {
    @override
    String get speechCallSettings => 'Call settings';
  
@@ -122186,7 +122318,7 @@ index 546fef867..f2f6853b9 100644
    @override
    String get speechCallPause => 'Pause before she answers';
  
-@@ -19883,24 +20718,201 @@ class L10nEn extends L10n {
+@@ -19883,24 +20719,201 @@ class L10nEn extends L10n {
    @override
    String get speechCallVisualGlass => 'Orb';
  
@@ -122392,7 +122524,7 @@ index 546fef867..f2f6853b9 100644
  
    @override
    String get starPromptPlea => 'Pretty please~ It really matters!!';
-@@ -19915,7 +20927,7 @@ class L10nEn extends L10n {
+@@ -19915,7 +20928,7 @@ class L10nEn extends L10n {
    String get starPromptLater => 'Maybe later';
  
    @override
@@ -122401,7 +122533,7 @@ index 546fef867..f2f6853b9 100644
  
    @override
    String get hubStartPage => 'Start page';
-@@ -19946,7 +20958,7 @@ class L10nEn extends L10n {
+@@ -19946,7 +20959,7 @@ class L10nEn extends L10n {
        'The startup token arrived, but the local service port did not become ready. Check the logs.';
  
    @override
@@ -122410,7 +122542,7 @@ index 546fef867..f2f6853b9 100644
  
    @override
    String get stateStoragePermission => 'No storage permission to save to Downloads';
-@@ -20228,7 +21240,7 @@ class L10nEn extends L10n {
+@@ -20228,7 +21241,7 @@ class L10nEn extends L10n {
    String get statePrivateKeyTooLarge => 'File is too large to be a private key';
  
    @override
@@ -122419,7 +122551,7 @@ index 546fef867..f2f6853b9 100644
  
    @override
    String get stateBotOperationFailed => 'Couldn’t finish. Try again.';
-@@ -20518,7 +21530,7 @@ class L10nEn extends L10n {
+@@ -20518,7 +21531,7 @@ class L10nEn extends L10n {
    String get stateInventoryConditional => 'Conditional';
  
    @override
@@ -122428,7 +122560,7 @@ index 546fef867..f2f6853b9 100644
  
    @override
    String get stateBundleHeadless => 'Headless';
-@@ -20590,7 +21602,7 @@ class L10nEn extends L10n {
+@@ -20590,7 +21603,7 @@ class L10nEn extends L10n {
    String get stateRegistryMirror => 'npmmirror mirror';
  
    @override
@@ -122437,7 +122569,7 @@ index 546fef867..f2f6853b9 100644
  
    @override
    String get statePluginInstallCancelled => 'Installation cancelled';
-@@ -20599,7 +21611,7 @@ class L10nEn extends L10n {
+@@ -20599,7 +21612,7 @@ class L10nEn extends L10n {
    String get statePluginNoChanges => 'Nothing was changed';
  
    @override
@@ -122446,7 +122578,7 @@ index 546fef867..f2f6853b9 100644
  
    @override
    String get statePluginNetworkFailed => 'Can’t connect';
-@@ -21142,12 +22154,12 @@ class L10nEn extends L10n {
+@@ -21142,12 +22155,12 @@ class L10nEn extends L10n {
  
    @override
    String statePluginRuntimeIncompatible(String version) {
@@ -122461,7 +122593,7 @@ index 546fef867..f2f6853b9 100644
    }
  
    @override
-@@ -21198,7 +22210,7 @@ class L10nEn extends L10n {
+@@ -21198,7 +22211,7 @@ class L10nEn extends L10n {
  
    @override
    String stateSafeRepairPrompt(String what) {
@@ -122470,7 +122602,7 @@ index 546fef867..f2f6853b9 100644
    }
  
    @override
-@@ -21275,7 +22287,7 @@ class L10nEn extends L10n {
+@@ -21275,7 +22288,7 @@ class L10nEn extends L10n {
    String get systemActionsWaitingEngine => 'On, waiting for the local engine';
  
    @override
@@ -122479,7 +122611,7 @@ index 546fef867..f2f6853b9 100644
  
    @override
    String get systemActionsConnecting => 'Connecting';
-@@ -21296,11 +22308,11 @@ class L10nEn extends L10n {
+@@ -21296,11 +22309,11 @@ class L10nEn extends L10n {
    String get systemActionsRemoteHint => 'System actions only work in the local engine\'s chats';
  
    @override
@@ -122493,7 +122625,7 @@ index 546fef867..f2f6853b9 100644
  
    @override
    String get systemActionsCanTitle => 'What it can do';
-@@ -21407,7 +22419,7 @@ class L10nEn extends L10n {
+@@ -21407,7 +22420,7 @@ class L10nEn extends L10n {
  
    @override
    String get systemActionsDisclosureWhenBody =>
@@ -122502,7 +122634,7 @@ index 546fef867..f2f6853b9 100644
  
    @override
    String get systemActionsDisclosureWhoTitle => 'Who gets what';
-@@ -21433,7 +22445,7 @@ class L10nEn extends L10n {
+@@ -21433,7 +22446,7 @@ class L10nEn extends L10n {
  
    @override
    String get systemActionsHandoffNote =>
@@ -122511,7 +122643,7 @@ index 546fef867..f2f6853b9 100644
  
    @override
    String get systemActionsHandoffFailed => 'That didn\'t count. If the prompt is still here, press it again';
-@@ -21463,7 +22475,7 @@ class L10nEn extends L10n {
+@@ -21463,7 +22476,7 @@ class L10nEn extends L10n {
    String get systemActionsResultUnsupported => 'HarmonyOS doesn\'t support this action. Nothing ran.';
  
    @override
@@ -122520,7 +122652,7 @@ index 546fef867..f2f6853b9 100644
  
    @override
    String get systemActionsResultUnavailable =>
-@@ -22630,7 +23642,7 @@ class L10nEn extends L10n {
+@@ -22630,7 +23643,7 @@ class L10nEn extends L10n {
    }
  
    @override
@@ -122529,7 +122661,7 @@ index 546fef867..f2f6853b9 100644
  
    @override
    String get tavernStorybookContents => 'Contents';
-@@ -25490,7 +26502,7 @@ class L10nEn extends L10n {
+@@ -25490,7 +26503,7 @@ class L10nEn extends L10n {
  
    @override
    String get updateSettingsOpenFailedMessage =>
@@ -122538,7 +122670,7 @@ index 546fef867..f2f6853b9 100644
  
    @override
    String get updateInstallCancelled => 'Installation cancelled';
-@@ -25510,10 +26522,10 @@ class L10nEn extends L10n {
+@@ -25510,10 +26523,10 @@ class L10nEn extends L10n {
  
    @override
    String get updateSignatureMismatchMessage =>
@@ -122551,7 +122683,7 @@ index 546fef867..f2f6853b9 100644
  
    @override
    String get updateWrongPackageMessage => 'The wrong file was downloaded and deleted. Try again later.';
-@@ -25522,7 +26534,7 @@ class L10nEn extends L10n {
+@@ -25522,7 +26535,7 @@ class L10nEn extends L10n {
    String get updateDowngradeBlocked => 'Can’t install an older version';
  
    @override
@@ -122560,7 +122692,7 @@ index 546fef867..f2f6853b9 100644
  
    @override
    String get updateIncompatible => 'Incompatible with this phone';
-@@ -25575,7 +26587,7 @@ class L10nEn extends L10n {
+@@ -25575,7 +26588,7 @@ class L10nEn extends L10n {
    String get updateNoReleaseNotes => 'No release notes for this version.';
  
    @override
@@ -122569,7 +122701,7 @@ index 546fef867..f2f6853b9 100644
  
    @override
    String get updateNoCompatiblePackage => 'No package for this phone';
-@@ -25610,7 +26622,7 @@ class L10nEn extends L10n {
+@@ -25610,7 +26623,7 @@ class L10nEn extends L10n {
    String get updateReadyToInstall => 'Verified and ready to install.';
  
    @override
@@ -122578,7 +122710,7 @@ index 546fef867..f2f6853b9 100644
  
    @override
    String get updateAllowInstallMessage =>
-@@ -25684,7 +26696,7 @@ class L10nEn extends L10n {
+@@ -25684,7 +26697,7 @@ class L10nEn extends L10n {
    String get usageStatsTitle => 'Send anonymous usage stats';
  
    @override
@@ -122587,7 +122719,7 @@ index 546fef867..f2f6853b9 100644
  
    @override
    String get usageStatsFooter =>
-@@ -25694,7 +26706,7 @@ class L10nEn extends L10n {
+@@ -25694,7 +26707,7 @@ class L10nEn extends L10n {
    String get usageNoticeBody => 'No chats or personal info.\nTurn off anytime.';
  
    @override
@@ -122596,7 +122728,7 @@ index 546fef867..f2f6853b9 100644
  
    @override
    String get usageUpgradeLearn => 'Learn more';
-@@ -25839,7 +26851,7 @@ class L10nEn extends L10n {
+@@ -25839,7 +26852,7 @@ class L10nEn extends L10n {
    String get viewBalanceNoAlert => 'Off';
  
    @override
@@ -122605,7 +122737,7 @@ index 546fef867..f2f6853b9 100644
  
    @override
    String get viewBalanceTurnOff => 'Turn off';
-@@ -26425,7 +27437,7 @@ class L10nEn extends L10n {
+@@ -26425,7 +27438,7 @@ class L10nEn extends L10n {
    String get viewTipFolderNewChat => 'Long-press a folder in the sidebar to start a chat inside it';
  
    @override
@@ -122614,7 +122746,7 @@ index 546fef867..f2f6853b9 100644
  
    @override
    String get viewTipPasteImage => 'Screenshots and stickers from your keyboard can go straight into the composer';
-@@ -26452,7 +27464,7 @@ class L10nEn extends L10n {
+@@ -26452,7 +27465,7 @@ class L10nEn extends L10n {
    String get viewTipKeyboard => 'With a keyboard: Ctrl+Enter sends, Esc twice stops';
  
    @override
@@ -122623,7 +122755,7 @@ index 546fef867..f2f6853b9 100644
  
    @override
    String get viewTipShareSelect => 'When sharing a chat, long-press and slide to pick several messages at once';
-@@ -26693,7 +27705,7 @@ class L10nEn extends L10n {
+@@ -26693,7 +27706,7 @@ class L10nEn extends L10n {
  
    @override
    String viewContinueHeader(String value) {
@@ -122632,7 +122764,7 @@ index 546fef867..f2f6853b9 100644
    }
  
    @override
-@@ -26748,7 +27760,7 @@ class L10nEn extends L10n {
+@@ -26748,7 +27761,7 @@ class L10nEn extends L10n {
  
    @override
    String viewShareLinkText(String first, String second) {
@@ -122641,7 +122773,7 @@ index 546fef867..f2f6853b9 100644
    }
  
    @override
-@@ -26767,7 +27779,7 @@ class L10nEn extends L10n {
+@@ -26767,7 +27780,7 @@ class L10nEn extends L10n {
    }
  
    @override
@@ -122650,7 +122782,7 @@ index 546fef867..f2f6853b9 100644
  
    @override
    String get viewShareWebHint => 'Opens in any browser, even offline';
-@@ -26895,10 +27907,10 @@ class L10nEn extends L10n {
+@@ -26895,10 +27908,10 @@ class L10nEn extends L10n {
    String get viewShareProjectQr => 'Project QR code';
  
    @override
@@ -122663,7 +122795,7 @@ index 546fef867..f2f6853b9 100644
  
    @override
    String viewShareSteps(int count) {
-@@ -27559,6 +28571,9 @@ class L10nEn extends L10n {
+@@ -27559,6 +28572,9 @@ class L10nEn extends L10n {
    @override
    String get wallpaperDim => 'Dim';
  
@@ -122673,7 +122805,7 @@ index 546fef867..f2f6853b9 100644
    @override
    String get wallpaperReplace => 'Replace picture';
  
-@@ -27829,7 +28844,7 @@ class L10nEn extends L10n {
+@@ -27829,7 +28845,7 @@ class L10nEn extends L10n {
  
    @override
    String workshopMinApp(String version) {
@@ -122683,7 +122815,7 @@ index 546fef867..f2f6853b9 100644
  
    @override
 diff --git a/app/lib/l10n/gen/app_localizations_zh.dart b/app/lib/l10n/gen/app_localizations_zh.dart
-index c66b20ded..f8ed6e2c1 100644
+index c66b20ded..c9dcc70a8 100644
 --- a/app/lib/l10n/gen/app_localizations_zh.dart
 +++ b/app/lib/l10n/gen/app_localizations_zh.dart
 @@ -19,10 +19,10 @@ class L10nZh extends L10n {
@@ -124884,22 +125016,22 @@ index c66b20ded..f8ed6e2c1 100644
 +  String get speechAutoReadTitle => '自动朗读回复';
 +
 +  @override
-+  String get hiddenBarColorsTitle => '隐藏胶囊颜色';
++  String get hiddenBarColorsTitle => '悬浮物颜色';
 +
 +  @override
-+  String get hiddenBarVscreen => '虚拟屏隐藏条';
++  String get hiddenBarVscreen => '虚拟屏';
 +
 +  @override
-+  String get hiddenBarCall => '语音通话隐藏条';
++  String get hiddenBarCall => '语音通话';
 +
 +  @override
-+  String get hiddenBarCamera => '视频通话隐藏条';
++  String get hiddenBarCamera => '视频通话';
 +
 +  @override
 +  String get hiddenBarPickTitle => '选一个颜色';
 +
 +  @override
-+  String get hiddenBarColorsHint => '三条贴边胶囊各自的颜色；改完下一次显示生效';
++  String get hiddenBarColorsHint => '虚拟屏、视频通话、语音通话各自的颜色：边框、球和贴边条都跟它走，改完立刻生效';
 +
 +  @override
 +  String get streamingRepliesTitle => '流式回复';
@@ -128729,7 +128861,7 @@ index 8c086cd3a..4a285193a 100644
      "placeholders": {
        "skill": {
 diff --git a/app/lib/l10n/parts/speech_en.arb b/app/lib/l10n/parts/speech_en.arb
-index 1b20cf24b..1e365e1a2 100644
+index 1b20cf24b..f1e1f624d 100644
 --- a/app/lib/l10n/parts/speech_en.arb
 +++ b/app/lib/l10n/parts/speech_en.arb
 @@ -3,6 +3,16 @@
@@ -128737,12 +128869,12 @@ index 1b20cf24b..1e365e1a2 100644
    "speechReadSection": "Read aloud",
    "speechReadFooter": "Used by the read-aloud key under replies, the companion room and voice calls.",
 +  "speechAutoReadTitle": "Read replies aloud",
-+  "hiddenBarColorsTitle": "Hidden capsule colors",
-+  "hiddenBarVscreen": "Virtual screen capsule",
-+  "hiddenBarCall": "Voice call capsule",
-+  "hiddenBarCamera": "Video call capsule",
++  "hiddenBarColorsTitle": "Overlay colors",
++  "hiddenBarVscreen": "Virtual screen",
++  "hiddenBarCall": "Voice call",
++  "hiddenBarCamera": "Video call",
 +  "hiddenBarPickTitle": "Pick a color",
-+  "hiddenBarColorsHint": "Color of each edge capsule; takes effect the next time it appears",
++  "hiddenBarColorsHint": "Colour for the virtual screen, video call and voice call: border, ball and edge bar follow it, applied immediately",
 +  "streamingRepliesTitle": "Streaming replies",
 +  "streamingRepliesHint": "Replies come in segments and wait for each segment to be spoken; the app writes this rule into the engine's global rules, so reinstalling and switching it on is enough",
 +  "speechAutoReadHint": "Reads each new reply as it arrives; sending your next message or tapping stop ends it.",
@@ -128851,7 +128983,7 @@ index 1b20cf24b..1e365e1a2 100644
 +  "devConfigDefault": "Default: {defaultValue}"
  }
 diff --git a/app/lib/l10n/parts/speech_zh.arb b/app/lib/l10n/parts/speech_zh.arb
-index 3822fa206..49fc74adb 100644
+index 3822fa206..0808d8339 100644
 --- a/app/lib/l10n/parts/speech_zh.arb
 +++ b/app/lib/l10n/parts/speech_zh.arb
 @@ -3,6 +3,16 @@
@@ -128859,12 +128991,12 @@ index 3822fa206..49fc74adb 100644
    "speechReadSection": "朗读",
    "speechReadFooter": "回复下方的朗读键、伙伴小屋和语音通话都用这个声音。",
 +  "speechAutoReadTitle": "自动朗读回复",
-+  "hiddenBarColorsTitle": "隐藏胶囊颜色",
-+  "hiddenBarVscreen": "虚拟屏隐藏条",
-+  "hiddenBarCall": "语音通话隐藏条",
-+  "hiddenBarCamera": "视频通话隐藏条",
++  "hiddenBarColorsTitle": "悬浮物颜色",
++  "hiddenBarVscreen": "虚拟屏",
++  "hiddenBarCall": "语音通话",
++  "hiddenBarCamera": "视频通话",
 +  "hiddenBarPickTitle": "选一个颜色",
-+  "hiddenBarColorsHint": "三条贴边胶囊各自的颜色；改完下一次显示生效",
++  "hiddenBarColorsHint": "虚拟屏、视频通话、语音通话各自的颜色：边框、球和贴边条都跟它走，改完立刻生效",
 +  "streamingRepliesTitle": "流式回复",
 +  "streamingRepliesHint": "打开后回复分段给、每段朗读念完再继续；App 会把这条规则写进引擎的全局规则，重装后打开即生效",
 +  "speechAutoReadHint": "新回复一到就念出来；你发下一条或点停止就停下。",
@@ -135445,7 +135577,7 @@ index 0702d0aed..bde4c2c38 100644
    }
    return rows;
 diff --git a/app/lib/ui/chat/chat_screen.dart b/app/lib/ui/chat/chat_screen.dart
-index 46d2fd320..73be1eaaf 100644
+index 46d2fd320..e8e61d5ae 100644
 --- a/app/lib/ui/chat/chat_screen.dart
 +++ b/app/lib/ui/chat/chat_screen.dart
 @@ -19,6 +19,7 @@ import '../../runtime/local_footprint.dart' show RuntimeMissing;
@@ -135542,10 +135674,10 @@ index 46d2fd320..73be1eaaf 100644
        _switchDraft(next);
      });
      ref.listenManual(activeConnectionProvider.select((c) => c.value?.client), (_, _) {
-@@ -531,7 +575,165 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -530,8 +574,175 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+     return size.width < WindowClass.mediumMin && size.height >= WindowClass.compactHeight;
    }
  
-   @override
 +  /// 自动朗读：当前会话每出现一段就排队念，一段念完接下一段（设置里打开才生效）。
 +  ProviderSubscription<ChatState>? _autoReadSub;
 +  ProviderSubscription<ReadAloudState>? _autoReadStateSub;
@@ -135567,6 +135699,9 @@ index 46d2fd320..73be1eaaf 100644
 +
 +  /// 交给 [ChatSpeechGate] 的那个回调（dispose 时按它判断是不是自己设的）。
 +  SpokenWait? _spokenGate;
++
++  /// wait_spoken 正在等的那一段（key）；只认它念完，别被上一段放走。
++  String? _spokenWaitKey;
 +
 +  /// 这一轮是我们看着跑起来的：没有它，打开会话时加载的历史会被误念。
 +  bool _autoReadSawRunning = false;
@@ -135601,9 +135736,13 @@ index 46d2fd320..73be1eaaf 100644
 +    _callWasLive = ActiveCall.instance.live;
 +    _autoReadStateSub = ref.listenManual(readAloudProvider, (prev, next) {
 +      if (prev?.id != null && next.id == null) {
-+        // 上一段念完了（或被停掉）：先交回 wait_spoken，再接着念下一段。
-+        _completeSpokenWait('spoken');
++        // 这一段念完了（或被停掉）。只有它正是 wait_spoken 在等的那一段时才放行：
++        // 否则模型会在上一段念完时就被放走，表现出来就是「永远落后一段」。
++        final finished = _autoReading;
 +        _autoReading = null;
++        if (_spokenWaitKey == null || _spokenWaitKey == finished) {
++          _completeSpokenWait('spoken');
++        }
 +        _pumpAutoRead();
 +      }
 +    });
@@ -135665,6 +135804,7 @@ index 46d2fd320..73be1eaaf 100644
 +    if (!RegExp(r'[\p{L}\p{N}]', unicode: true).hasMatch(text)) return 'spoken';
 +    final wait = Completer<String>();
 +    _spokenWait = wait;
++    _spokenWaitKey = item.key;
 +    if (_autoReading != item.key) {
 +      _autoReadPending.removeWhere((e) => e.key == item.key);
 +      _autoReadPending.insert(0, (key: item.key, text: text));
@@ -135677,6 +135817,7 @@ index 46d2fd320..73be1eaaf 100644
 +  void _completeSpokenWait(String outcome) {
 +    final wait = _spokenWait;
 +    _spokenWait = null;
++    _spokenWaitKey = null;
 +    if (wait != null && !wait.isCompleted) wait.complete(outcome);
 +  }
 +
@@ -135699,6 +135840,7 @@ index 46d2fd320..73be1eaaf 100644
 +    _callWasLive = live;
 +  }
 +
+   @override
    void dispose() {
 +    // 只清自己设的那个：切会话时新页面可能已经先设好，别把它的闸门清掉。
 +    if (identical(ChatSpeechGate.wait, _spokenGate)) ChatSpeechGate.wait = null;
@@ -135708,7 +135850,7 @@ index 46d2fd320..73be1eaaf 100644
      _toTop?.dispose();
      _dropPreparedPhoneSkill();
      WidgetsBinding.instance.removeObserver(this);
-@@ -1072,6 +1274,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1072,6 +1283,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
          if (ownsDraft() && mounted) await _startCall(ownsDraft);
          return;
        }
@@ -135719,7 +135861,7 @@ index 46d2fd320..73be1eaaf 100644
        if (choice is GenerateChoice) {
          if (ownsDraft()) _enterGenerate();
          return;
-@@ -1474,33 +1680,94 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1474,33 +1689,94 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      showUsageSheet(context, sessionId: sessionId, model: model);
    }
  
@@ -135822,7 +135964,7 @@ index 46d2fd320..73be1eaaf 100644
      );
    }
  
-@@ -2176,6 +2443,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -2176,6 +2452,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                                        strip: false,
                                      ),
                                    ),
