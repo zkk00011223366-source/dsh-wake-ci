@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Sat, 05 Dec 2026 17:29:22 +0800
+Date: Sat, 05 Dec 2026 18:20:11 +0800
 Subject: [PATCH] kongkong private build
 
- runtime/tests/bridge-speech-gate.test.mjs          |  272 ++
+ runtime/tests/bridge-speech-gate.test.mjs          |  345 +++
  tooling/build-wake-apk.sh                          |   68 +
- 569 files changed, 47192 insertions(+), 3049 deletions(-)
+ 569 files changed, 47508 insertions(+), 3051 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a0..3e877c7ee 100644
@@ -136768,7 +136768,7 @@ index 0702d0aed..bde4c2c38 100644
    }
    return rows;
 diff --git a/app/lib/ui/chat/chat_screen.dart b/app/lib/ui/chat/chat_screen.dart
-index 46d2fd320..ccf56708b 100644
+index 46d2fd320..7667b7334 100644
 --- a/app/lib/ui/chat/chat_screen.dart
 +++ b/app/lib/ui/chat/chat_screen.dart
 @@ -14,11 +14,14 @@ import 'package:flutter/services.dart';
@@ -136810,7 +136810,7 @@ index 46d2fd320..ccf56708b 100644
  
  /// 聊天页:玻璃顶栏 + 消息列表 + 玻璃输入条。
  ///
-@@ -135,6 +143,119 @@ class ChatScreen extends ConsumerStatefulWidget {
+@@ -135,6 +143,215 @@ class ChatScreen extends ConsumerStatefulWidget {
    ConsumerState<ChatScreen> createState() => _ChatScreenState();
  }
  
@@ -136846,6 +136846,18 @@ index 46d2fd320..ccf56708b 100644
 +  return audio;
 +});
 +
++/// Created by a foreground send, never by an arriving row or by a running
++/// flag. The only evidence that binds a new turn is THIS prompt's RPC echo.
++class _TurnHold {
++  _TurnHold(this.owner, this.after, this.latestTurn);
++  final SpeechLease owner;
++  int after;
++  int? latestTurn, turn;
++  String? requestId;
++  bool dispatched = false;
++  Timer? orphan;
++}
++
 +class _ChatAudio {
 +  Object? view;
 +  String? sid;
@@ -136861,10 +136873,94 @@ index 46d2fd320..ccf56708b 100644
 +  Completer<bool> snapshot = Completer<bool>();
 +  // Includes receipt publication, not just time in the player.
 +  final _pending = <(SpeechLease, int)>{};
-+  bool holds(SpeechLease owner) => _pending.any((entry) => identical(entry.$1, owner));
++  final _turns = <_TurnHold>{};
++  bool holds(SpeechLease owner) => _pending.any((entry) => identical(entry.$1, owner)) ||
++      _turns.any((t) => identical(t.owner, owner));
++
++  _TurnHold begin(SpeechLease owner, int after, int? latestTurn) {
++    final t = _TurnHold(owner, after, latestTurn);
++    _turns.add(t);
++    timer?.cancel();
++    timer = null;
++    // Missing/withdrawn/unsubmitted RPC: never leave an unbound reservation
++    // alive indefinitely. A positively identified turn follows its actual end.
++    t.orphan = Timer(const Duration(minutes: 4), () => retire(t, 'no-echo'));
++    return t;
++  }
++
++  void retire(_TurnHold t, String why) {
++    t.orphan?.cancel();
++    if (!_turns.remove(t)) return;
++    diagWake('speech-gate chat turn=${t.turn ?? '-'} event=retire cause=$why');
++    if (_idleReason != null) idle(_idleReason!);
++  }
++
++  void observe(ChatState state, Iterable<SessionLogEvent> events) {
++    if (_turns.isEmpty || state.loading || !state.controlReady) return;
++    if (state.stopping) { release('user-stop'); reader?.stop(); return; }
++    final rows = {for (final r in state.items.whereType<AssistantChatItem>()) if (r.seq != null) r.seq!: r};
++    for (final t in _turns.toList()) {
++      if (!t.dispatched || t.owner.closed || !identical(t.owner, lease)) continue;
++      for (final e in events) {
++        if (e.seq <= t.after) continue;
++        final previous = t.after;
++        t.after = e.seq;
++        if (e is TurnStartedEvent) {
++          if (t.turn != null && t.turn != e.turn) { retire(t, 'next-turn'); break; }
++          t.latestTurn = e.turn;
++        } else if (e is UserMessageEvent && e.isHumanPrompt) {
++          if (e.requestId == t.requestId && t.requestId != null && t.latestTurn != null) {
++            t.turn = t.latestTurn;
++            t.orphan?.cancel();
++            baseline = math.max(baseline, e.seq);
++            diagWake('speech-gate chat turn=${t.turn} event=bound');
++          } else if (t.turn != null) {
++            reader?.stop();
++            if (!_turns.any((next) => next.dispatched && next.requestId == e.requestId && next.requestId != null)) {
++              release('user-prompt');
++              return;
++            }
++            retire(t, 'superseded');
++            break;
++          }
++        } else if (e is AssistantMessageEvent && e.turn == t.turn && e.turn == t.latestTurn) {
++          final row = rows[e.seq];
++          if (e.seq <= baseline || e.message.text.trim().isEmpty) continue;
++          // Raw durable events can precede projection by one tick. Never
++          // speak intentionally filtered text merely because it is in the log.
++          if (row == null) {
++            if (state.turns.any((end) => end.turn == t.turn && end.endSeq != null && end.endSeq! >= e.seq)) {
++              unawaited(track(t.owner, e.seq, Future.value('skipped')));
++              continue;
++            }
++            t.after = previous;
++            break;
++          }
++          final text = row.text;
++          if (text.trim().isEmpty) continue;
++          baseline = e.seq;
++          if (e.interrupted) {
++            unawaited(track(t.owner, e.seq, Future.value('interrupted')));
++          } else if (queue case final q?) {
++            // Same FIFO/UI row identity as the foreground collector. New
++            // admissions are impossible here, even if a stale snapshot arrives.
++            unawaited(track(t.owner, e.seq, q.enqueue(row.key, maskSecrets(text, mark: ''))));
++          }
++        } else if (e is TurnEndedEvent) {
++          if (e.turn == t.turn) { retire(t, 'turn-end'); break; }
++          if (e.turn == t.latestTurn) t.latestTurn = null;
++        }
++      }
++      if (_turns.contains(t) && state.pending.any((p) => p.requestId == t.requestId && p.failed)) {
++        retire(t, 'delivery-failed');
++      }
++    }
++  }
 +  String? _idleReason;
 +
 +  void release(String reason, {bool disabled = false}) {
++    for (final t in _turns) { t.orphan?.cancel(); }
++    _turns.clear();
 +    timer?.cancel();
 +    timer = null;
 +    _idleReason = null;
@@ -136930,7 +137026,7 @@ index 46d2fd320..ccf56708b 100644
  class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObserver {
    final _toTop = defaultTargetPlatform == TargetPlatform.iOS ? StatusBarTop() : null;
  
-@@ -148,8 +269,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -148,8 +365,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      _keyboardInset ??= View.of(context).viewInsets.bottom;
      _interactionRoute = ModalRoute.of<Object?>(context);
      final current = ModalRoute.isCurrentOf(context) ?? true;
@@ -136942,7 +137038,7 @@ index 46d2fd320..ccf56708b 100644
      if (current) {
        _scheduleInteraction();
      } else {
-@@ -178,6 +301,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -178,6 +397,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
  
    @override
    void didChangeAppLifecycleState(AppLifecycleState state) {
@@ -136958,20 +137054,24 @@ index 46d2fd320..ccf56708b 100644
      if (state == AppLifecycleState.resumed) _scheduleInteraction();
    }
  
-@@ -311,7 +443,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -306,12 +534,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+       return;
+     }
+     setState(() => _sendingPhoneSkill = prepared);
+-    final chat = ref.read(chatProvider(prepared.origin.sessionId).notifier);
+     bool ok = false;
      try {
        // No ordinary input, quote or attachments are consumed. Queue rather than
        // steer an existing turn; the final predicate runs beside client.prompt.
 -      ok = await chat.send(prepared.text, mode: SendMode.queue, deliveryAllowed: () => _phoneSkillCurrent(prepared));
 +      if (await _admitChatSend(prepared.origin.sessionId) && _phoneSkillCurrent(prepared)) {
-+        final gate = _deliveryFence(prepared.origin.sessionId);
-+        ok = await chat.send(prepared.text, mode: SendMode.queue,
-+            deliveryAllowed: () => _phoneSkillCurrent(prepared) && gate());
++        ok = await _dispatchChat(prepared.origin.sessionId, prepared.text, mode: SendMode.queue,
++            allowed: () => _phoneSkillCurrent(prepared));
 +      }
      } finally {
        if (!ok) unawaited(prepared.discard());
        if (mounted) {
-@@ -366,6 +502,32 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -366,6 +596,32 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      WidgetsBinding.instance.addObserver(this);
      _scheduleInteraction();
      ref.listenManual(currentSessionProvider, (_, _) => _scheduleInteraction());
@@ -137004,7 +137104,7 @@ index 46d2fd320..ccf56708b 100644
      _voice = VoiceInputController(
        input: _input,
        bridge: ref.read(voiceBridgeProvider),
-@@ -418,12 +580,23 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -418,12 +674,23 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      _showDraft(ref.read(draftStoreProvider).drafts[_draftKey]);
      _input.addListener(_resetSlashDismissal);
      _input.addListener(_saveDraft);
@@ -137029,7 +137129,7 @@ index 46d2fd320..ccf56708b 100644
        _dropPreparedPhoneSkill();
        _draftScope = Object();
        if (_creating != null || _syncWait != null) {
-@@ -530,8 +703,218 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -530,8 +797,278 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      return size.width < WindowClass.mediumMin && size.height >= WindowClass.compactHeight;
    }
  
@@ -137106,6 +137206,56 @@ index 46d2fd320..ccf56708b 100644
 +    };
 +  }
 +
++  // This method is called only after admission and all editable draft checks.
++  // No hold is created for a send that the caller subsequently abandons.
++  Future<bool> _dispatchChat(String sid, String text, {List<DraftAttachment> attachments = const [],
++      SendMode mode = SendMode.now, bool Function()? allowed}) async {
++    final chat = ref.read(chatProvider(sid).notifier);
++    final gate = _deliveryFence(sid);
++    final audio = _audio;
++    final owner = _lease;
++    final t = owner != null && !owner.closed && _readerRequested && !ActiveCall.hasLiveCall && _viewActive
++        ? audio.begin(owner, chat.events.lastOrNull?.seq ?? -1, ref.read(chatProvider(sid)).runningTurn?.turn)
++        : null;
++    bool ok = false;
++    try {
++      ok = await chat.send(text, mode: mode, attachments: attachments,
++        beforeDeliver: t == null ? null : (requestId) async {
++          t.requestId = requestId;
++          return gate() && (allowed?.call() ?? true);
++        },
++        deliveryAllowed: () {
++          if (!gate() || !(allowed?.call() ?? true)) return false;
++          if (t != null && !t.owner.closed && identical(audio.lease, t.owner)) {
++            if (!audio._turns.contains(t) || t.requestId == null) return false;
++            t.dispatched = true;
++          }
++          return true;
++        },
++      );
++      return ok;
++    } finally {
++      if (t != null && (!ok || !t.dispatched)) audio.retire(t, ok ? 'unused-fence' : 'send-failed');
++    }
++  }
++
++  Future<bool> _answerChat(String sid, UserQuestionRequest request, String text) async {
++    final audio = _audio;
++    final owner = _lease;
++    final turn = ref.read(chatProvider(sid)).runningTurn?.turn;
++    final chat = ref.read(chatProvider(sid).notifier);
++    final t = owner != null && !owner.closed && turn != null && _viewActive
++        ? audio.begin(owner, chat.events.lastOrNull?.seq ?? -1, turn) : null;
++    if (t != null) { t.turn = turn; t.dispatched = true; t.orphan?.cancel(); }
++    bool ok = false;
++    try {
++      ok = await chat.answer(request, [QuestionAnswer(request.questions.single.id, custom: text)]);
++      return ok;
++    } finally {
++      if (t != null && !ok) audio.retire(t, 'answer-failed');
++    }
++  }
++
 +  Future<bool> _admitChatSend(String sid) async {
 +    if (!mounted) return false;
 +    final host = ref.read(activeHostProvider);
@@ -137125,6 +137275,7 @@ index 46d2fd320..ccf56708b 100644
 +    }
 +    if (!current()) return false;
 +    if (!_readerRequested || ActiveCall.hasLiveCall) return true;
++    if (!_viewActive) return false; // Only an already dispatched turn may continue out of focus.
 +    var state = ref.read(chatProvider(sid));
 +    if (!_haveSnapshot && !state.loading && state.controlReady) _collectAutoRead(state);
 +    if (!_haveSnapshot) {
@@ -137139,7 +137290,7 @@ index 46d2fd320..ccf56708b 100644
 +        await owner.confirm(keepPending: _audio.holds(owner));
 +    if (!current()) return false;
 +    if (!_readerRequested) return true;
-+    if (ok && identical(owner, _lease) && !owner.closed) return true;
++    if (_viewActive && ok && identical(owner, _lease) && !owner.closed) return true;
 +    diagWake('speech-gate chat send-held snapshot=$_haveSnapshot published=$ok');
 +    _composerToast('${appL10n.stateSendFailed} · ${appL10n.speechReadFailed}');
 +    return false;
@@ -137161,7 +137312,12 @@ index 46d2fd320..ccf56708b 100644
 +    // A user prompt arriving through another surface still stops old audio;
 +    // this observer never enqueues assistant rows or claims a lease.
 +    final audio = _audio;
-+    audio.detachedUserWatch ??= ProviderScope.containerOf(context, listen: false).listen(chatProvider(sid), (_, state) {
++    final container = ProviderScope.containerOf(context, listen: false);
++    final controller = container.read(chatProvider(sid).notifier);
++    audio.detachedUserWatch ??= container.listen(chatProvider(sid), (_, state) {
++      if (audio.sid == sid && audio._turns.isNotEmpty) {
++        audio.observe(state, controller.events);
++      }
 +      if (audio.view != null || audio.sid != sid || !state.controlReady || state.loading) return;
 +      if (state.stopping || state.items.whereType<UserChatItem>().any((u) => u.seq > audio.baseline)) {
 +        audio.release(state.stopping ? 'user-stop' : 'user-prompt');
@@ -137180,6 +137336,10 @@ index 46d2fd320..ccf56708b 100644
 +      return;
 +    }
 +    final initial = !_haveSnapshot;
++    final sid = _autoReadSid;
++    if (_audio._turns.isNotEmpty && sid != null) {
++      _audio.observe(state, ref.read(chatProvider(sid).notifier).events);
++    }
 +    _audio.haveSnapshot = true;
 +    if (!_snapshotReady.isCompleted) _snapshotReady.complete(true);
 +    _syncChatLease();
@@ -137248,7 +137408,7 @@ index 46d2fd320..ccf56708b 100644
      _toTop?.dispose();
      _dropPreparedPhoneSkill();
      WidgetsBinding.instance.removeObserver(this);
-@@ -758,6 +1141,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -758,6 +1295,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
          if (mounted && identical(_syncWait, wait)) setState(() => _syncWait = null);
        }
      }
@@ -137256,28 +137416,29 @@ index 46d2fd320..ccf56708b 100644
      // Creation/model application can also await while the composer is edited,
      // even when the session's baseline is already available on return.
      if (!ownsDraft() ||
-@@ -785,7 +1169,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -783,9 +1321,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+             generate == null &&
+             mode == SendMode.now &&
              current.openApproval == null) {
-       ok = await chat.answer(request, [QuestionAnswer(request.questions.single.id, custom: text)]);
+-      ok = await chat.answer(request, [QuestionAnswer(request.questions.single.id, custom: text)]);
++      ok = await _answerChat(sessionId, request, text);
      } else {
 -      ok = await chat.send(text, attachments: drafts, mode: mode);
-+      ok = await chat.send(text, attachments: drafts, mode: mode,
-+          deliveryAllowed: _deliveryFence(sessionId));
++      ok = await _dispatchChat(sessionId, text, attachments: drafts, mode: mode);
        // A generation request, counted on top of its turn.
        if (ok && generate != null && mounted) ref.read(usageStatsProvider.notifier).count(UsageCount.gen);
      }
-@@ -832,7 +1217,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -832,7 +1370,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
    Future<void> _resend(String sessionId, String text, List<DraftAttachment> images) async {
      final client = ref.read(activeConnectionProvider).value?.client;
      if (client == null) return;
 -    final ok = await ref.read(chatProvider(sessionId).notifier).send(text, attachments: images);
 +    final ok = await _admitChatSend(sessionId) && _sameHost(client) &&
-+        await ref.read(chatProvider(sessionId).notifier).send(text, attachments: images,
-+            deliveryAllowed: _deliveryFence(sessionId));
++        await _dispatchChat(sessionId, text, attachments: images);
      if (ok || !_sameHost(client)) return;
      final (:quote, :body) = splitQuote(text);
      _giveBack(sessionId, quote == null ? text : body, images, quote: quote);
-@@ -1072,6 +1459,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1072,6 +1611,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
          if (ownsDraft() && mounted) await _startCall(ownsDraft);
          return;
        }
@@ -137288,18 +137449,18 @@ index 46d2fd320..ccf56708b 100644
        if (choice is GenerateChoice) {
          if (ownsDraft()) _enterGenerate();
          return;
-@@ -1309,7 +1700,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1309,7 +1852,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
        final text = catalog.resolve(params.model, params.kind) == null ? null : params.tryMessage(prompt).text;
        if (text != null) {
          HapticFeedback.selectionClick();
 -        await ref.read(chatProvider(sessionId).notifier).send(text);
 +        if (await _admitChatSend(sessionId)) {
-+          await ref.read(chatProvider(sessionId).notifier).send(text, deliveryAllowed: _deliveryFence(sessionId));
++          await _dispatchChat(sessionId, text);
 +        }
          return;
        }
      }
-@@ -1474,33 +1867,94 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1474,33 +2019,94 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      showUsageSheet(context, sessionId: sessionId, model: model);
    }
  
@@ -137402,7 +137563,7 @@ index 46d2fd320..ccf56708b 100644
      );
    }
  
-@@ -1509,6 +1963,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1509,6 +2115,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
    Future<void> _stop() async {
      final sessionId = ref.read(currentSessionProvider);
      if (sessionId == null) return;
@@ -137414,7 +137575,7 @@ index 46d2fd320..ccf56708b 100644
      final client = ref.read(activeConnectionProvider).value?.client;
      if (client == null) return;
      final generation = client.mux.generation;
-@@ -2176,6 +2635,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -2176,6 +2787,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                                        strip: false,
                                      ),
                                    ),
@@ -147867,19 +148028,39 @@ index 000000000..73c04f9ed
 +  });
 +}
 diff --git a/app/test/chat/session_creation_scope_test.dart b/app/test/chat/session_creation_scope_test.dart
-index 795bc011c..cefd2520c 100644
+index 795bc011c..c67a915be 100644
 --- a/app/test/chat/session_creation_scope_test.dart
 +++ b/app/test/chat/session_creation_scope_test.dart
-@@ -6,6 +6,8 @@ import 'dart:io';
+@@ -6,6 +6,10 @@ import 'dart:io';
  import 'package:dsh_app/l10n/l10n.dart';
  import 'package:dsh_app/pets/pet_signals.dart';
  import 'package:dsh_app/pets/pet_state.dart';
++import 'package:dsh_app/speech/read_aloud.dart';
++import 'package:dsh_app/speech/text_playback_queue.dart';
 +import 'package:dsh_app/speech/speech_settings.dart';
 +import 'package:dsh_app/state/android_features.dart';
  import 'package:dsh_app/state/chat_state.dart';
  import 'package:dsh_app/state/connection_state.dart';
  import 'package:dsh_app/state/draft_store.dart';
-@@ -52,7 +54,8 @@ class _CreationHarness {
+@@ -26,6 +30,17 @@ import 'session_sync_draft_test.dart' as fixture;
+ import 'support/harness.dart';
+ import 'support/session_sync_host.dart';
+ 
++class _TurnReader extends ReadAloudController {
++  final spoken = <String>[];
++  @override
++  ReadAloudState build() => const ReadAloudState();
++  @override
++  TextPlaybackQueue openTextSession() => TextPlaybackQueue((key, text) async {
++    spoken.add(text);
++    return 'spoken';
++  });
++}
++
+ class _HeldSessions extends FakeSessions {
+   final pending = <Completer<String>>[];
+ 
+@@ -52,7 +67,8 @@ class _CreationHarness {
    final _HeldSessions sessions;
    final List<Override> overrides;
  
@@ -147889,7 +148070,7 @@ index 795bc011c..cefd2520c 100644
      usePhoneView(tester);
      mockClipboard(tester);
      final ui = ChatHarness();
-@@ -65,6 +68,7 @@ class _CreationHarness {
+@@ -65,6 +81,7 @@ class _CreationHarness {
              override.origin != sessionsProvider)
            override,
        sessionsProvider.overrideWith(() => sessions),
@@ -147897,7 +148078,7 @@ index 795bc011c..cefd2520c 100644
      ];
      late SyncHarness h;
      await tester.runAsync(
-@@ -148,7 +152,43 @@ void _expectPrompt(_CreationHarness c, String sessionId, String text) {
+@@ -148,7 +165,119 @@ void _expectPrompt(_CreationHarness c, String sessionId, String text) {
  }
  
  void main() {
@@ -147923,7 +148104,9 @@ index 795bc011c..cefd2520c 100644
 +      return row['op'] == 'claim' ? claim.future : true;
 +    });
 +    addTearDown(() => messenger.setMockMethodCallHandler(speech, null));
-+    final c = await _CreationHarness.start(tester, extra: [operatingSystemProvider.overrideWithValue('android')]);
++    final reader = _TurnReader();
++    final c = await _CreationHarness.start(tester, extra: [operatingSystemProvider.overrideWithValue('android'),
++      readAloudProvider.overrideWith(() => reader)]);
 +    try {
 +      await c.typeAndSend(tester, 'first RPC');
 +      c.sessions.finish(0);
@@ -147934,8 +148117,82 @@ index 795bc011c..cefd2520c 100644
 +      await fixture.settleIo(tester, () => fixture.writes(c.h).isNotEmpty);
 +      _expectPrompt(c, 'S', 'first RPC');
 +      expect(writes.where((w) => w['op'] == 'renew'), isNotEmpty);
++      final owner = writes.singleWhere((w) => w['op'] == 'claim')['ownerId'];
++      final requestId = (c.h.boundary.single['request']! as Map)['requestId'];
++      final follower = c.h.follows.last;
++      Future<void> event(int seq, String type, Map<String, Object?> data) async {
++        await tester.runAsync(() async => follower.socket.item(follower.id, {
++          'type': 'event', 'event': {'seq': seq, 'time': 1792700000000 + seq, 'type': type, 'data': data}
++        }));
++        await fixture.settleIo(tester, () => c.h.container.read(chatProvider('S').notifier).events.any((e) => e.seq == seq));
++        await pumpFrames(tester, 1);
++      }
++      Map<String,Object?> assistant(int step, String text) => {'turn': 2, 'step': step, 'message': {
++        'role': 'assistant', 'source': {'kind':'assistant'}, 'content':[{'type':'text','text':text}]
++      }};
++      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
++      await tester.pump(const Duration(seconds: 9)); // no audio, no turn yet
++      expect(writes.where((w) => w['op'] == 'release'), isEmpty);
++      await event(1,'turn/end',{'turn':1,'reason':{'kind':'completed'}});
++      await event(2,'turn/start',{'turn':2});
++      await event(3,'user/message',{'role':'user','source':{'kind':'user','rpcId':requestId},
++        'content':[{'type':'text','text':'first RPC'}]});
++      await tester.pump(const Duration(seconds: 10)); // thinking
++      await event(4,'assistant/message',assistant(1,'first row'));
++      await event(5,'tool/call',{'turn':2,'step':1,'callId':'c','name':'ordinary','arguments':'{}'});
++      await tester.pump(const Duration(seconds: 14)); // no wait_spoken, queue empty
++      await event(6,'assistant/message',assistant(2,'second row'));
++      await fixture.settleIo(tester, () => reader.spoken.length == 2);
++      expect(reader.spoken, ['first row','second row']);
++      final done = writes.where((w) => w['op'] == 'receipt').toList();
++      expect(done.map((w) => [w['ownerId'],w['seq'],w['outcome']]), [[owner,4,'done'],[owner,6,'done']]);
++      expect(writes.where((w) => w['op'] == 'release'), isEmpty);
++      await event(7,'turn/end',{'turn':2,'reason':{'kind':'completed'}});
++      await fixture.settleIo(tester, () => c.h.container.read(chatProvider('S')).turns.any((t) => t.turn == 2 && t.endSeq == 7));
++      await tester.pump();
++      await tester.pump(const Duration(seconds: 8));
++      // Socket callbacks run in the real IO zone, widget callbacks in fake
++      // time; the idle timer may have been armed in either one.
++      if (!writes.any((w) => w['op'] == 'release')) {
++        await tester.runAsync(() => Future<void>.delayed(const Duration(seconds: 7)));
++        await tester.pump();
++      }
++      expect(writes.where((w) => w['op'] == 'release'), hasLength(1));
++      expect(writes.where((w) => w['op'] == 'claim'), hasLength(1));
++      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
 +    } finally {
 +      if (!claim.isCompleted) claim.complete(false);
++      await c.close(tester);
++    }
++  });
++
++  testWidgets('a rejected foreground RPC leaves no owner hold while the draft is restored', (tester) async {
++    SharedPreferences.setMockInitialValues({speechStreamingKey: true, speechAutoReadKey: true});
++    const channel = MethodChannel('dsh/speech');
++    final messenger = tester.binding.defaultBinaryMessenger;
++    final writes = <Map>[];
++    messenger.setMockMethodCallHandler(channel, (call) async {
++      if (call.method == 'speechGate') writes.add(call.arguments as Map);
++      return true;
++    });
++    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
++    final c = await _CreationHarness.start(tester, extra: [operatingSystemProvider.overrideWithValue('android')]);
++    var attempted = false;
++    c.h.host.handlers['session/prompt'] = (_) {
++      attempted = true;
++      return {'ok':false,'error':{'code':'gateway/bad-request','message':'rejected'}};
++    };
++    try {
++      await c.typeAndSend(tester,'not delivered');
++      c.sessions.finish(0);
++      await c.baseline(tester,'S');
++      await fixture.settleIo(tester, () => attempted && c.input(tester) == 'not delivered');
++      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
++      await tester.pump(const Duration(seconds: 9));
++      expect(writes.where((w) => w['op'] == 'release'), hasLength(1));
++      expect(writes.where((w) => w['op'] == 'receipt'), isEmpty);
++    } finally {
++      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
 +      await c.close(tester);
 +    }
 +  });
@@ -152667,10 +152924,10 @@ index 3a769505e..d88562b34 100644
  }
 diff --git a/runtime/tests/bridge-speech-gate.test.mjs b/runtime/tests/bridge-speech-gate.test.mjs
 new file mode 100644
-index 000000000..23a9d8c2f
+index 000000000..ec9a00f9b
 --- /dev/null
 +++ b/runtime/tests/bridge-speech-gate.test.mjs
-@@ -0,0 +1,272 @@
+@@ -0,0 +1,345 @@
 +import assert from 'node:assert/strict';
 +import { mkdtemp, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 +import { tmpdir } from 'node:os';
@@ -152876,12 +153133,12 @@ index 000000000..23a9d8c2f
 +  assert.equal((await f.explicit()).value.content[0].text, 'interrupted');
 +});
 +
-+function modelToolReply() {
++function modelToolReply(names = ['bash', 'bash', WAIT]) {
 +  const events = [{ type: 'message_start', message: { id: 'fixture', type: 'message', role: 'assistant', model: 'c750-fixture-model', content: [], stop_reason: null, usage: { input_tokens: 5, output_tokens: 0 } } },
 +    { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
 +    { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Before the tools.' } },
 +    { type: 'content_block_stop', index: 0 }];
-+  for (const [i, name] of ['bash', 'bash', WAIT].entries()) events.push(
++  for (const [i, name] of names.entries()) events.push(
 +    { type: 'content_block_start', index: i + 1, content_block: { type: 'tool_use', id: `c-${i}`, name, input: {} } },
 +    { type: 'content_block_delta', index: i + 1, delta: { type: 'input_json_delta', partial_json: '{}' } },
 +    { type: 'content_block_stop', index: i + 1 });
@@ -152943,6 +153200,79 @@ index 000000000..23a9d8c2f
 +      session.append('step/end', log); session.append('turn/end', { turn, reason: { kind: 'completed' } });
 +    }
 +  });
++
++// A real first POST can spend time awaiting generation before there is a
++// committed row to enqueue. Use barriers at the POST, explicit dispatch and
++// next pre-step instead of guessing those three boundaries from UI timestamps.
++// This also checks which tool actually emits the before-dispatch error.
++for (const mode of ['held', 'release-before-commit', 'release-after-commit']) {
++  test(`slow first POST → explicit wait first → ordinary tool → next pre-step: ${mode}`,
++    { skip: !process.env.DSH_PREFIX, timeout: 15000 }, async t => {
++      const posted = Promise.withResolvers(), answer = Promise.withResolvers();
++      const f = await createFixture({ withRecall: false, transport: async (_req, n) => {
++        if (n !== 1) return textResponse('Final.');
++        posted.resolve(); await answer.promise; return modelToolReply([WAIT, 'probe']);
++      } });
++      t.after(() => f.dispose());
++      const { agent } = await f.createAgent('first-wait', { preset: 'ordinary' });
++      const root = join(f.home, 'dsh-app', 'speech-gate', 'v1'), io = await protocol(root, agent.id);
++      const dispatch = Promise.withResolvers(), proceed = Promise.withResolvers();
++      const nextStep = Promise.withResolvers(), allowStep = Promise.withResolvers();
++      // Actual tool execution, after registry pre-execute/approval, but before
++      // bridge tools/execute. This fixture controls only the interleaving.
++      f.ctx.on('tools/execute', async (e, next) => {
++        if (e.agent === agent && e.name === WAIT) { dispatch.resolve(); await proceed.promise; }
++        return next();
++      });
++      installSpeechGate(f.ctx, { root, pollMs: 5, maxWaitMs: 2000 });
++      f.ctx.on('agent/pre-step', async (e, next) => {
++        if (e.agent === agent && e.step === 2) { nextStep.resolve(); await allowStep.promise; }
++        return next();
++      }, { prepend: true });
++      const timeline = [], bodies = [];
++      f.ctx.on('session/event', (s, e) => { if (s === agent.session) timeline.push(e); });
++      const messages = () => timeline.filter(e => e.type === 'assistant/message');
++      for (const name of [WAIT, 'probe']) f.ctx.tools.register({ name, description: 'Fixture',
++        parameters: { type: 'object', properties: {}, additionalProperties: false },
++        output: { schema: { type: 'object', properties: { content: { type: 'array', items: {} } }, required: ['content'] }, render: (_a, v) => v.content },
++        execute: async () => { bodies.push(name); return { content: [text(name === WAIT ? 'skipped' : 'OK')] }; },
++      });
++      await io.owner(); const run = f.send(agent, 'fixture'); await posted.promise;
++      assert.equal(messages().length, 0, 'pre-step and first POST precede first durable response');
++      if (mode === 'release-before-commit') { await io.owner({ released: 'interrupted' }); await delay(15); }
++      answer.resolve(); await dispatch.promise;
++      const first = messages()[0]; assert(first && first.data.turn === 1 && first.data.step === 1);
++      if (mode === 'release-after-commit') { await delay(15); await io.owner({ released: 'interrupted' }); }
++      proceed.resolve();
++      if (mode === 'held') {
++        await io.receipt(first.seq, 'done', { ownerId: 'other-generation' }); await delay(40);
++        assert.equal(timeline.filter(e => e.type === 'tool/result').length, 0);
++        assert.equal(f.requests.length, 1); assert.deepEqual(bodies, []);
++        await io.receipt(first.seq, 'done');
++      }
++      await nextStep.promise;
++      const results = timeline.filter(e => e.type === 'tool/result').map(e => e.data.message);
++      assert.deepEqual(results.map(r => r.toolCallId), ['c-0', 'c-1']);
++      assert.equal(results[0].isError, false);
++      assert.equal(results[0].content[0].text, mode === 'held' ? 'spoken' : mode === 'release-before-commit' ? 'skipped' : 'interrupted');
++      assert.equal(results[1].isError, mode === 'release-after-commit');
++      if (mode === 'release-after-commit') assert.match(results[1].content[0].text, /aborted before dispatch/i);
++      assert.deepEqual(bodies, mode === 'held' ? ['probe'] : mode === 'release-before-commit' ? [WAIT, 'probe'] : []);
++      if (mode !== 'held') {
++        await delay(5); const startedAt = Date.now(); assert(startedAt > first.time);
++        await io.owner({ ownerId: 'replacement', startedAt }); await io.receipt(first.seq, 'done', { ownerId: 'replacement' });
++      }
++      allowStep.resolve();
++      if (mode !== 'release-after-commit') {
++        const end = performance.now() + 3000;
++        while (messages().length < 2) { assert(performance.now() < end); await delay(5); }
++        await io.receipt(messages()[1].seq, 'done', mode === 'held' ? {} : { ownerId: 'replacement' });
++      }
++      await run;
++      assert.equal(f.requests.length, mode === 'release-after-commit' ? 1 : 2);
++      assert.equal(timeline.find(e => e.type === 'turn/end').data.reason.kind, mode === 'release-after-commit' ? 'blocked' : 'completed');
++    });
++}
 diff --git a/tooling/build-wake-apk.sh b/tooling/build-wake-apk.sh
 new file mode 100644
 index 000000000..1d7f139d4
