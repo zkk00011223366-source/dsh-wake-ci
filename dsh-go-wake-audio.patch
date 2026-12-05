@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Sat, 05 Dec 2026 08:19:40 +0800
+Date: Sat, 05 Dec 2026 08:41:34 +0800
 Subject: [PATCH] kongkong private build
 
  packages/dsh_client/test/word_codec_test.dart      |   15 +
  tooling/build-wake-apk.sh                          |   68 +
- 554 files changed, 45164 insertions(+), 2854 deletions(-)
+ 554 files changed, 45182 insertions(+), 2854 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a0..3e877c7ee 100644
@@ -135879,7 +135879,7 @@ index 0702d0aed..bde4c2c38 100644
    }
    return rows;
 diff --git a/app/lib/ui/chat/chat_screen.dart b/app/lib/ui/chat/chat_screen.dart
-index 46d2fd320..a9a696dba 100644
+index 46d2fd320..4f23a28c4 100644
 --- a/app/lib/ui/chat/chat_screen.dart
 +++ b/app/lib/ui/chat/chat_screen.dart
 @@ -19,6 +19,7 @@ import '../../runtime/local_footprint.dart' show RuntimeMissing;
@@ -135976,7 +135976,7 @@ index 46d2fd320..a9a696dba 100644
        _switchDraft(next);
      });
      ref.listenManual(activeConnectionProvider.select((c) => c.value?.client), (_, _) {
-@@ -530,8 +574,207 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -530,8 +574,225 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      return size.width < WindowClass.mediumMin && size.height >= WindowClass.compactHeight;
    }
  
@@ -136005,6 +136005,10 @@ index 46d2fd320..a9a696dba 100644
 +  /// wait_spoken 正在等的那一段（key）；只认它念完，别被上一段放走。
 +  String? _spokenWaitKey;
 +
++  /// 打开/切换会话那一刻，已有的最后一条消息序号。比它旧的一律不念——
++  /// 历史分页再加载多少条都挡得住，也不会因为页面重建把旧内容念出来。
++  int _autoReadBaselineSeq = 0;
++
 +  /// 开关关着时，先把这一轮的段落攒起来，等整轮结束再从头念。
 +  final _autoReadDeferred = <({String key, String text})>[];
 +  bool _callWasLive = false;
@@ -136019,16 +136023,27 @@ index 46d2fd320..a9a696dba 100644
 +    _autoReadStateSub = null;
 +    ActiveCall.instance.removeListener(_onCallStateChanged);
 +    _autoReadPending.clear();
++    // 换了会话：去重集合按会话算，别拿上一个会话的 key 挡这一个会话的段落。
++    _autoReadSeen.clear();
 +    _autoReading = null;
 +    _autoReadSid = sid;
 +    _autoReadDeferred.clear();
 +    if (sid == null) return;
 +    // 打开会话时已有的内容不念：只念这之后新来的。
 +    final open = ref.read(chatProvider(sid));
++    var baseline = 0;
 +    for (final item in open.items) {
-+      if (item is AssistantChatItem) _autoReadSeen.add(item.key);
-+      if (item is UserChatItem) _autoReadUserCount++;
++      if (item is AssistantChatItem) {
++        _autoReadSeen.add(item.key);
++        final seq = item.seq;
++        if (seq != null && seq > baseline) baseline = seq;
++      }
++      if (item is UserChatItem) {
++        _autoReadUserCount++;
++        if (item.seq > baseline) baseline = item.seq;
++      }
 +    }
++    _autoReadBaselineSeq = baseline;
 +    _autoReadSub = ref.listenManual(chatProvider(sid), (prev, next) => _collectAutoRead(next));
 +    ActiveCall.instance.addListener(_onCallStateChanged);
 +    _callWasLive = ActiveCall.instance.live;
@@ -136069,7 +136084,10 @@ index 46d2fd320..a9a696dba 100644
 +    for (var i = 0; i < items.length; i++) {
 +      final item = items[i];
 +      if (item is! AssistantChatItem) continue;
-+      // 已经排过队、念过，或属于进页面之前的历史：不再念。
++      // 比打开会话那一刻更旧的消息：历史，永远不念。
++      final seq = item.seq;
++      if (seq != null && seq <= _autoReadBaselineSeq) continue;
++      // 已经排过队、念过的：不再念。
 +      if (_autoReadSeen.contains(item.key)) continue;
 +      // 最后一段还在写：等它写稳（下一个段落出现或整轮结束）再念。
 +      final complete = i != lastAssistant || !state.running;
@@ -136184,7 +136202,7 @@ index 46d2fd320..a9a696dba 100644
      _toTop?.dispose();
      _dropPreparedPhoneSkill();
      WidgetsBinding.instance.removeObserver(this);
-@@ -1072,6 +1315,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1072,6 +1333,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
          if (ownsDraft() && mounted) await _startCall(ownsDraft);
          return;
        }
@@ -136195,7 +136213,7 @@ index 46d2fd320..a9a696dba 100644
        if (choice is GenerateChoice) {
          if (ownsDraft()) _enterGenerate();
          return;
-@@ -1474,33 +1721,94 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1474,33 +1739,94 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      showUsageSheet(context, sessionId: sessionId, model: model);
    }
  
@@ -136298,7 +136316,7 @@ index 46d2fd320..a9a696dba 100644
      );
    }
  
-@@ -2176,6 +2484,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -2176,6 +2502,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                                        strip: false,
                                      ),
                                    ),
