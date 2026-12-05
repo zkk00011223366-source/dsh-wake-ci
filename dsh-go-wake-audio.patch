@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Sat, 05 Dec 2026 08:56:29 +0800
+Date: Sat, 05 Dec 2026 10:10:49 +0800
 Subject: [PATCH] kongkong private build
 
- packages/dsh_client/test/word_codec_test.dart      |   15 +
+ ...zzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-speech-gate.diff |   46 +
  tooling/build-wake-apk.sh                          |   68 +
- 554 files changed, 45207 insertions(+), 2854 deletions(-)
+ 556 files changed, 45387 insertions(+), 2946 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a0..3e877c7ee 100644
@@ -7845,7 +7845,7 @@ index 6c701851c..327fa8bc4 100644
          }
      }
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
-index 4a76535f0..1b6ea9cd5 100644
+index 4a76535f0..9879b1f06 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 @@ -1,8 +1,25 @@
@@ -8678,7 +8678,7 @@ index 4a76535f0..1b6ea9cd5 100644
              "acknowledgeTaskInterruption" -> async(result) {
                  (call.argument<Any?>("batchToken") as? String)?.let(control::acknowledgeTaskInterruption) == true
              }
-@@ -237,9 +967,230 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -237,9 +967,235 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  if (enabled == null) result.success(false)
                  else async(result, shortControl = true) { control.setSkillSavePrompt(enabled) }
              }
@@ -8836,6 +8836,11 @@ index 4a76535f0..1b6ea9cd5 100644
 +                }
 +                result.success(ok)
 +            }
++            // 引擎闸门回执：这一段念完了，放行下一段。
++            "kkGateAck" -> {
++                RuntimeController.get(appContext).kkGateAck()
++                result.success(true)
++            }
 +            "streamingRepliesSet" -> {
 +                val on = (call.arguments as? Map<*, *>)?.get("on") as? Boolean
 +                result.success(
@@ -8909,7 +8914,7 @@ index 4a76535f0..1b6ea9cd5 100644
              "discardSkillReplay" -> {
                  val args = call.arguments as? Map<*, *>
                  val id = args?.get("invocation") as? String
-@@ -249,6 +1200,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -249,6 +1205,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  result.success(if (removed) mapOf("kind" to "discarded") else replayRejected("stale"))
              }
              "setBackgroundPreview" -> result.success(control.preview.setEnabled(call.argument<Boolean>("enabled") == true))
@@ -9013,7 +9018,7 @@ index 4a76535f0..1b6ea9cd5 100644
              "setBackgroundKeep" -> {
                  val selected = call.argument<String>("mode").orEmpty()
                  val enabled = call.argument<Boolean>("enabled") == true
-@@ -388,6 +1436,165 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -388,6 +1441,165 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          control.skillDrafts.clientCurrent(value.client) && control.skillDrafts.currentEpoch() == value.epoch &&
          value.origin.runtime.phoneSkillOriginCurrent(value.origin)
  
@@ -23497,10 +23502,10 @@ index e1d313bf9..2684a7f4a 100644
      private var phase = Phase.STAGING
      private var outcome: PhoneSkillInstallResult? = null
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
-index 57e1916e0..7adf10ef6 100644
+index 57e1916e0..d6df610d6 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
-@@ -358,6 +358,125 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+@@ -358,6 +358,143 @@ class RuntimeController private constructor(private val app: Context) : DshProce
          internal val root: File,
      )
  
@@ -23533,6 +23538,8 @@ index 57e1916e0..7adf10ef6 100644
 +    internal fun applyAgentsMd(
 +        rootfs: java.io.File, storage: Boolean, phone: Boolean, visual: Boolean, direct: Boolean, locale: String,
 +    ) {
++        // 语音闸门的握手目录：引擎看到它，才会在每段文字后等 App 回一句「念完了」。
++        runCatching { java.io.File(rootfs, "root/.dsh/kk-gate").mkdirs() }
 +        if (agentsMdUserEdited()) {
 +            setStreamingReplies(streamingReplies())
 +            return
@@ -23543,6 +23550,22 @@ index 57e1916e0..7adf10ef6 100644
 +            streaming = streamingReplies(),
 +            streamingText = streamingRulesText(),
 +        )
++    }
++
++    /**
++     * 把「这一段念完了」交给引擎的闸门：读 pending 里的令牌，原样写进 ack。
++     * 引擎轮询到同一个令牌才放行下一段；没有 pending 就什么都不做。
++     */
++    internal fun kkGateAck() {
++        val root = settingsRoot() ?: return
++        runCatching {
++            val dir = java.io.File(root, "root/.dsh/kk-gate")
++            val pending = java.io.File(dir, "pending")
++            if (!pending.isFile) return
++            val token = pending.readText().trim()
++            if (token.isEmpty()) return
++            java.io.File(dir, "ack").writeText(token)
++        }
 +    }
 +
 +    /** 用户在设置里改过的流式规则正文；空＝用内置默认。 */
@@ -23626,7 +23649,7 @@ index 57e1916e0..7adf10ef6 100644
      @Synchronized internal fun capturePhoneSkillOrigin(): PhoneSkillOrigin? =
          if (phase == Phase.RUNNING && !runSafe && !resetting && stopGen < runGen &&
              phoneSkillStoppedGeneration < runGen) PhoneSkillOrigin(this, runGen, installer.rootfs) else null
-@@ -387,6 +506,221 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+@@ -387,6 +524,221 @@ class RuntimeController private constructor(private val app: Context) : DshProce
          }
      }
  
@@ -23848,7 +23871,7 @@ index 57e1916e0..7adf10ef6 100644
      /** User-selected phone draft only. Lock order: Controller -> write; no IO under either. */
      internal fun savePhoneSkill(write: PhoneSkillWrite, onDone: (PhoneSkillInstallResult) -> Unit) {
          val origin = capturePhoneSkillOrigin()?.let(write::bindSaveOrigin)
-@@ -416,6 +750,19 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+@@ -416,6 +768,19 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                      PhoneSkillBundleInstaller.Result.Refused.CONFLICT -> PhoneSkillInstallResult.Refused.CONFLICT
                      PhoneSkillBundleInstaller.Result.Refused.IO, PhoneSkillBundleInstaller.Result.Refused.INVALID -> PhoneSkillInstallResult.Refused.IO
                  }
@@ -23868,7 +23891,7 @@ index 57e1916e0..7adf10ef6 100644
              } finally {
                  // Physical completion precedes any UI callback. A permit already consumed is
                  // not proof of zero publication when the operation fails without a result.
-@@ -581,10 +928,15 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+@@ -581,10 +946,15 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                  p.start(env, if (storage) PhoneStorage.binds() else emptyList(), safe, phone, direct.requested, direct.failed, searchOverlay, authOverlay, speechOverlay,
                      tawcEngine = tawc.saved == true, tawcFailed = tawc.failed) { actualDirect ->
                      // SafeMode.prepare writes its own briefing; leave the original home untouched.
@@ -130935,7 +130958,7 @@ index 000000000..c7435eed1
 +  }
 +}
 diff --git a/app/lib/phone/phone_channel.dart b/app/lib/phone/phone_channel.dart
-index 61789e5dc..721f9526a 100644
+index 61789e5dc..79159961b 100644
 --- a/app/lib/phone/phone_channel.dart
 +++ b/app/lib/phone/phone_channel.dart
 @@ -8,6 +8,8 @@ import 'dart:async';
@@ -131107,7 +131130,7 @@ index 61789e5dc..721f9526a 100644
  
    final MethodChannel _methods;
    final EventChannel _events;
-@@ -1355,8 +1423,199 @@ class PhoneChannel {
+@@ -1355,8 +1423,202 @@ class PhoneChannel {
      return controller.stream.map(PhonePreviewFrame.parse);
    }
  
@@ -131247,6 +131270,9 @@ index 61789e5dc..721f9526a 100644
 +      }) ??
 +      false;
 +
++  /// 引擎闸门回执：这一段真的念完了，让引擎放行下一段。
++  Future<void> kkGateAck() async => await _methods.invokeMethod<void>('kkGateAck');
++
 +  /// 「流式回复」开关：写入偏好并让 App 重写 AGENTS.md 里的规则段。
 +  Future<bool> streamingRepliesSet(bool on) async =>
 +      await _methods.invokeMethod<bool>('streamingRepliesSet', {'on': on}) ?? false;
@@ -131307,7 +131333,7 @@ index 61789e5dc..721f9526a 100644
    Future<PhoneSkillReply> openSkillDraft(PhoneSkillCandidate candidate, {required bool confirmed}) =>
        _skillReply('skillDraft', {'action': 'open', 'taskId': candidate.taskId,
          'generation': candidate.generation, 'confirmed': confirmed});
-@@ -1391,6 +1650,87 @@ class PhoneChannel {
+@@ -1391,6 +1653,87 @@ class PhoneChannel {
      }
    }
  
@@ -135879,10 +135905,16 @@ index 0702d0aed..bde4c2c38 100644
    }
    return rows;
 diff --git a/app/lib/ui/chat/chat_screen.dart b/app/lib/ui/chat/chat_screen.dart
-index 46d2fd320..b8727e333 100644
+index 46d2fd320..4afca0e3a 100644
 --- a/app/lib/ui/chat/chat_screen.dart
 +++ b/app/lib/ui/chat/chat_screen.dart
-@@ -19,6 +19,7 @@ import '../../runtime/local_footprint.dart' show RuntimeMissing;
+@@ -14,11 +14,13 @@ import 'package:flutter/services.dart';
+ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ 
+ import '../../l10n/l10n.dart';
++import '../../phone/phone_channel.dart';
+ import '../../notify/chat_alerts.dart' show approvalText, questionText;
+ import '../../runtime/local_footprint.dart' show RuntimeMissing;
  import '../../runtime/runtime_bridge.dart' show RuntimePhase;
  import '../../runtime/runtime_state.dart' show localRuntimeProvider;
  import '../../speech/read_aloud.dart';
@@ -135890,7 +135922,7 @@ index 46d2fd320..b8727e333 100644
  import '../../speech/voice_cloud.dart';
  import '../../state/android_features.dart';
  import '../../state/account_state.dart';
-@@ -28,11 +29,15 @@ import '../../state/streaming_pcm_state.dart';
+@@ -28,11 +30,15 @@ import '../../state/streaming_pcm_state.dart';
  import '../../voice/live_words.dart';
  import '../../voice/live_words_model.dart';
  import '../../voice/streaming_pcm.dart';
@@ -135906,7 +135938,7 @@ index 46d2fd320..b8727e333 100644
  import '../../state/commands_state.dart';
  import '../../state/compose_inbox.dart';
  import '../../state/composer_insert.dart';
-@@ -117,6 +122,7 @@ import 'widgets/plus_panel.dart';
+@@ -117,6 +123,7 @@ import 'widgets/plus_panel.dart';
  import 'widgets/quote_chip.dart';
  import 'widgets/read_only_bar.dart';
  import 'widgets/unknown_results_banner.dart';
@@ -135914,7 +135946,7 @@ index 46d2fd320..b8727e333 100644
  
  /// 聊天页:玻璃顶栏 + 消息列表 + 玻璃输入条。
  ///
-@@ -178,6 +184,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -178,6 +185,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
  
    @override
    void didChangeAppLifecycleState(AppLifecycleState state) {
@@ -135929,7 +135961,7 @@ index 46d2fd320..b8727e333 100644
      if (state == AppLifecycleState.resumed) _scheduleInteraction();
    }
  
-@@ -366,6 +380,32 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -366,6 +381,32 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      WidgetsBinding.instance.addObserver(this);
      _scheduleInteraction();
      ref.listenManual(currentSessionProvider, (_, _) => _scheduleInteraction());
@@ -135962,7 +135994,7 @@ index 46d2fd320..b8727e333 100644
      _voice = VoiceInputController(
        input: _input,
        bridge: ref.read(voiceBridgeProvider),
-@@ -418,9 +458,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -418,9 +459,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      _showDraft(ref.read(draftStoreProvider).drafts[_draftKey]);
      _input.addListener(_resetSlashDismissal);
      _input.addListener(_saveDraft);
@@ -135976,7 +136008,7 @@ index 46d2fd320..b8727e333 100644
        _switchDraft(next);
      });
      ref.listenManual(activeConnectionProvider.select((c) => c.value?.client), (_, _) {
-@@ -530,8 +574,250 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -530,8 +575,256 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      return size.width < WindowClass.mediumMin && size.height >= WindowClass.compactHeight;
    }
  
@@ -136028,6 +136060,7 @@ index 46d2fd320..b8727e333 100644
 +    ActiveCall.instance.removeListener(_onCallStateChanged);
 +    // 换会话前先把正在等的那一段放走：旧闸门关掉没人回执，模型会干等到超时。
 +    _completeSpokenWait('interrupted');
++    unawaited(PhoneChannel().kkGateAck());
 +    _autoReadPending.clear();
 +    // 换了会话：去重集合按会话算，别拿上一个会话的 key 挡这一个会话的段落。
 +    _autoReadSeen.clear();
@@ -136064,6 +136097,9 @@ index 46d2fd320..b8727e333 100644
 +        final finished = prev!.id;
 +        if (_autoReading != finished) return;
 +        _autoReading = null;
++        // 引擎闸门：这一段结束了就放行——念完、失败、被掐断都一样，
++        // 不然引擎会在那里干等，整轮停住。
++        unawaited(PhoneChannel().kkGateAck());
 +        final reason = ref.read(readAloudProvider.notifier).endedReason;
 +        if (reason == 'done') {
 +          if (_spokenWaitKey == null || _spokenWaitKey == finished) {
@@ -136219,6 +136255,8 @@ index 46d2fd320..b8727e333 100644
 +    // 离开这个页面时，别让正在等的 wait_spoken 干耗到超时：
 +    // 叫醒它，按「被打断」回给模型（用户走开了，本来也该停下来）。
 +    _completeSpokenWait('interrupted');
++    // 引擎闸门同理：页面没了，没人念，立刻放行，别让它挂在引擎里。
++    unawaited(PhoneChannel().kkGateAck());
 +    // 只清自己设的那个：切会话时新页面可能已经先设好，别把它的闸门清掉。
 +    if (identical(ChatSpeechGate.wait, _spokenGate)) ChatSpeechGate.wait = null;
 +    ActiveCall.instance.removeListener(_onCallStateChanged);
@@ -136227,7 +136265,7 @@ index 46d2fd320..b8727e333 100644
      _toTop?.dispose();
      _dropPreparedPhoneSkill();
      WidgetsBinding.instance.removeObserver(this);
-@@ -1072,6 +1358,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1072,6 +1365,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
          if (ownsDraft() && mounted) await _startCall(ownsDraft);
          return;
        }
@@ -136238,7 +136276,7 @@ index 46d2fd320..b8727e333 100644
        if (choice is GenerateChoice) {
          if (ownsDraft()) _enterGenerate();
          return;
-@@ -1474,33 +1764,94 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1474,33 +1771,94 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      showUsageSheet(context, sessionId: sessionId, model: model);
    }
  
@@ -136341,7 +136379,7 @@ index 46d2fd320..b8727e333 100644
      );
    }
  
-@@ -2176,6 +2527,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -2176,6 +2534,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                                        strip: false,
                                      ),
                                    ),
@@ -150235,6 +150273,386 @@ index 000000000..6ed9ad691
 +    expect(WordCodec.decode('普通文本'), '普通文本');
 +  });
 +}
+diff --git a/runtime/patches/pins.json b/runtime/patches/pins.json
+index 3a769505e..31b2d5492 100644
+--- a/runtime/patches/pins.json
++++ b/runtime/patches/pins.json
+@@ -2302,6 +2302,14 @@
+         }
+       }
+     },
++    "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-speech-gate.diff": {
++      "0.2.2-rc.1": {
++        "node_modules/@deepseek-ai/dsh-agent-loop/lib/index.js": {
++          "after": "ae6ca7a36e0b7a15e42d637dcf98c8df4ca58d2a3e4c3910c517d5b29258bdb3",
++          "before": "bd6312f32ed51becac225e349061817c4c27ca0cf587124f923ce0fa860e94b1"
++        }
++      }
++    },
+     "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-phone-run-end-schema.diff": {
+       "0.2.2-rc.1": {
+         "node_modules/@deepseek-ai/dsh-mcp-client/lib/index.js": {
+@@ -2330,21 +2338,44 @@
+   "schema": 2,
+   "targetSets": {
+     "android": [
++      "attachment-direct-boundary.diff",
++      "attachment-link-fallback.diff",
++      "client-hmr-closed-response.diff",
++      "config-editor-lock-order.diff",
+       "cordis-effect-dispose-completion.diff",
+       "credentials-decimal-refs.diff",
++      "deepseek-attachment-error.diff",
++      "fork-default-effort.diff",
+       "fs-create-exclusive.diff",
++      "fs-create-link-denial.diff",
++      "fs-publication-short-names.diff",
++      "input-trigger-source-recovery.diff",
+       "install-log-redaction.diff",
++      "jsonl-materialize-rename.diff",
++      "jsonl-migration-link-fallback.diff",
+       "piai-anthropic-opus55-thinking.diff",
++      "piai-discovery-response-cancel.diff",
+       "piai-google-openai-store.diff",
++      "piai-overflow-output-limit.diff",
+       "plugin-manager-active-run-guard.diff",
+       "plugin-manager-cancel-tree-confirmation.diff",
+       "preset-legacy-delegation.diff",
++      "provider-discovery-headers.diff",
+       "route-guard.diff",
+-      "client-hmr-closed-response.diff",
++      "rrule-mixed-byday.diff",
++      "rrule-negative-position-range.diff",
++      "rrule-weekly-first-period.diff",
++      "schedule-authorization-availability.diff",
+       "schemastery-json-context.diff",
++      "session-format-error.diff",
++      "session-queue-steer-deletion.diff",
+       "session-title-word-prefix.diff",
+       "str-editor-view-prefix.diff",
++      "terminal-job-cancel.diff",
+       "web-composer-mobile-newline.diff",
++      "web-preset-save-freshness.diff",
++      "web-search-key-write-result.diff",
++      "webserver-resource-abort.diff",
+       "z-plugin-install-log-utf8.diff",
+       "zz-direct-runtime.diff",
+       "zzz-config-editor-path.diff",
+@@ -2437,16 +2468,11 @@
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-workspace-capture-recovery.diff",
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-fs-parent-kind.diff",
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-fs-line-style.diff",
+-      "fs-create-link-denial.diff",
+-      "fs-publication-short-names.diff",
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-fs-patch-equal-width.diff",
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-instruction-encoding-reuse.diff",
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-str-editor-bom.diff",
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-sqlite-document-count.diff",
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-session-lifecycle-enumeration.diff",
+-      "jsonl-materialize-rename.diff",
+-      "jsonl-migration-link-fallback.diff",
+-      "attachment-link-fallback.diff",
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-session-cold-hint-stat.diff",
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-session-preset-resume-errors.diff",
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-loader-entry-lifecycle.diff",
+@@ -2455,48 +2481,85 @@
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-storage-json-postpublish.diff",
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-credentials-record-own-key.diff",
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-piai-credential-wait-cancel.diff",
+-      "piai-discovery-response-cancel.diff",
+-      "attachment-direct-boundary.diff",
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-companion-recall-gates.diff",
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-phone-caller.diff",
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-companion-signals.diff",
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-phone-run-end.diff",
++      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-speech-gate.diff",
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-phone-run-end-schema.diff",
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-phone-run-end-retry.diff",
+-      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-phone-run-end-live-retry.diff",
+-      "terminal-job-cancel.diff",
+-      "provider-discovery-headers.diff",
+-      "session-format-error.diff",
+-      "session-queue-steer-deletion.diff",
+-      "webserver-resource-abort.diff",
+-      "rrule-negative-position-range.diff",
+-      "rrule-weekly-first-period.diff",
+-      "rrule-mixed-byday.diff",
+-      "input-trigger-source-recovery.diff",
+-      "web-preset-save-freshness.diff",
+-      "web-search-key-write-result.diff",
+-      "deepseek-attachment-error.diff",
+-      "fork-default-effort.diff",
+-      "config-editor-lock-order.diff",
+-      "piai-overflow-output-limit.diff",
+-      "schedule-authorization-availability.diff"
++      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-phone-run-end-live-retry.diff"
+     ],
+     "ohos": [
++      "attachment-direct-boundary.diff",
++      "attachment-link-fallback.diff",
++      "client-hmr-closed-response.diff",
++      "config-editor-lock-order.diff",
+       "cordis-effect-dispose-completion.diff",
+       "credentials-decimal-refs.diff",
++      "deepseek-attachment-error.diff",
++      "fork-default-effort.diff",
+       "fs-create-exclusive.diff",
++      "fs-create-link-denial.diff",
++      "fs-publication-short-names.diff",
++      "input-trigger-source-recovery.diff",
+       "install-log-redaction.diff",
++      "jsonl-materialize-rename.diff",
++      "jsonl-migration-link-fallback.diff",
++      "ohos-api-gateway-idle.diff",
++      "ohos-attachment-diagnostic.diff",
++      "ohos-attachment-publication.diff",
++      "ohos-client-hmr-idle.diff",
++      "ohos-cordis-catalog-lazy.diff",
++      "ohos-forge-github-unavailable.diff",
++      "ohos-hap-native-libraries.diff",
++      "ohos-image-codec.diff",
++      "ohos-jobs-active.diff",
++      "ohos-liveshare-owner-unavailable.diff",
++      "ohos-market-git-unavailable.diff",
++      "ohos-mcp-command-router.diff",
++      "ohos-mcp-start-close.diff",
++      "ohos-mcp-stdio-unavailable.diff",
++      "ohos-network-transport.diff",
++      "ohos-output-utf8.diff",
++      "ohos-piai-empty-models.diff",
++      "ohos-piai-text-preabort.diff",
++      "ohos-plugin-hmr-transaction.diff",
++      "ohos-plugin-linkless.diff",
++      "ohos-plugin-locale-bom.diff",
++      "ohos-plugin-manifest-bom.diff",
++      "ohos-plugin-remove-rollback.diff",
++      "ohos-provider-body-timeout.diff",
++      "ohos-provider-stream-body-timeout.diff",
++      "ohos-skill-root-events.diff",
++      "ohos-virtual-process.diff",
++      "ohos-web-converter-lazy.diff",
++      "ohos-workspace-changes.diff",
++      "ohos-workspace-edit.diff",
++      "ohos-workspace-grant-paths.diff",
+       "piai-anthropic-opus55-thinking.diff",
++      "piai-discovery-response-cancel.diff",
+       "piai-google-openai-store.diff",
++      "piai-overflow-output-limit.diff",
+       "plugin-manager-active-run-guard.diff",
+       "plugin-manager-cancel-tree-confirmation.diff",
+       "preset-legacy-delegation.diff",
++      "provider-discovery-headers.diff",
+       "route-guard.diff",
+-      "client-hmr-closed-response.diff",
++      "rrule-mixed-byday.diff",
++      "rrule-negative-position-range.diff",
++      "rrule-weekly-first-period.diff",
++      "schedule-authorization-availability.diff",
+       "schemastery-json-context.diff",
++      "session-format-error.diff",
++      "session-queue-steer-deletion.diff",
+       "session-title-word-prefix.diff",
+       "str-editor-view-prefix.diff",
++      "terminal-job-cancel.diff",
+       "web-composer-mobile-newline.diff",
++      "web-preset-save-freshness.diff",
++      "web-search-key-write-result.diff",
++      "webserver-resource-abort.diff",
+       "z-plugin-install-log-utf8.diff",
+       "zz-direct-runtime.diff",
+       "zzz-config-editor-path.diff",
+@@ -2517,6 +2580,7 @@
+       "zzzzzzz-job-ring-trim.diff",
+       "zzzzzzz-jsonl-root-check-retry.diff",
+       "zzzzzzz-mcp-resource-lookup.diff",
++      "zzzzzzz-ohos-session-publication.diff",
+       "zzzzzzz-piai-developer-tools.diff",
+       "zzzzzzz-plugin-list-index.diff",
+       "zzzzzzz-preset-owner-dispose.diff",
+@@ -2533,11 +2597,13 @@
+       "zzzzzzz-web-fetch-redirect-cleanup.diff",
+       "zzzzzzz-workspace-observation-queue.diff",
+       "zzzzzzzz-model-defaults.diff",
++      "zzzzzzzz-ohos-atomic-publication.diff",
+       "zzzzzzzz-schedule-authorization.diff",
+       "zzzzzzzzz-credentials-disposal.diff",
+       "zzzzzzzzz-developer-header-lookup.diff",
+       "zzzzzzzzz-job-result-bytes.diff",
+       "zzzzzzzzz-materialize-temp.diff",
++      "zzzzzzzzz-ohos-search-confinement.diff",
+       "zzzzzzzzz-plugin-detail-body-cancel.diff",
+       "zzzzzzzzz-plugin-manager-metadata-inventory.diff",
+       "zzzzzzzzz-prompt-admission.diff",
+@@ -2555,17 +2621,25 @@
+       "zzzzzzzzz-tool-history-lookup.diff",
+       "zzzzzzzzz-workspace-domain-close.diff",
+       "zzzzzzzzzz-agent-team-input-recovery.diff",
++      "zzzzzzzzzz-ohos-shell-limit-description.diff",
+       "zzzzzzzzzz-plugin-manager-log-write-all.diff",
+       "zzzzzzzzzz-plugin-update-selection.diff",
+       "zzzzzzzzzz-session-export-descendant-refs.diff",
+       "zzzzzzzzzz-terminal-readiness-clock.diff",
+       "zzzzzzzzzz-workspace-watch-error.diff",
++      "zzzzzzzzzzz-ohos-search-ignore-description.diff",
+       "zzzzzzzzzzz-plugin-operations-log-utf8.diff",
+       "zzzzzzzzzzz-plugin-update-precondition.diff",
++      "zzzzzzzzzzzz-ohos-composition.diff",
++      "zzzzzzzzzzzz-ohos-runtime-capabilities.diff",
+       "zzzzzzzzzzzz-plan-pending-restore.diff",
+       "zzzzzzzzzzzz-plugin-update-hmr-selection.diff",
++      "zzzzzzzzzzzzz-ohos-lifecycle.diff",
++      "zzzzzzzzzzzzz-ohos-plugin-install-refusal.diff",
+       "zzzzzzzzzzzzz-plan-failed-command-pending.diff",
+       "zzzzzzzzzzzzz-plugin-update-hmr-precondition.diff",
++      "zzzzzzzzzzzzzz-ohos-composition-imports.diff",
++      "zzzzzzzzzzzzzz-ohos-plugin-packages.diff",
+       "zzzzzzzzzzzzzz-plugin-manager-lock-lifetime.diff",
+       "zzzzzzzzzzzzzzz-read-line-surrogate.diff",
+       "zzzzzzzzzzzzzzz-workflow-result-unicode.diff",
+@@ -2589,16 +2663,11 @@
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-workspace-capture-recovery.diff",
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-fs-parent-kind.diff",
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-fs-line-style.diff",
+-      "fs-create-link-denial.diff",
+-      "fs-publication-short-names.diff",
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-fs-patch-equal-width.diff",
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-instruction-encoding-reuse.diff",
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-str-editor-bom.diff",
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-sqlite-document-count.diff",
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-session-lifecycle-enumeration.diff",
+-      "jsonl-materialize-rename.diff",
+-      "jsonl-migration-link-fallback.diff",
+-      "attachment-link-fallback.diff",
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-session-cold-hint-stat.diff",
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-session-preset-resume-errors.diff",
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-loader-entry-lifecycle.diff",
+@@ -2607,73 +2676,13 @@
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-storage-json-postpublish.diff",
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-credentials-record-own-key.diff",
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-piai-credential-wait-cancel.diff",
+-      "piai-discovery-response-cancel.diff",
+-      "attachment-direct-boundary.diff",
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-companion-recall-gates.diff",
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-phone-caller.diff",
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-companion-signals.diff",
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-phone-run-end.diff",
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-phone-run-end-schema.diff",
+       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-phone-run-end-retry.diff",
+-      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-phone-run-end-live-retry.diff",
+-      "terminal-job-cancel.diff",
+-      "provider-discovery-headers.diff",
+-      "session-format-error.diff",
+-      "session-queue-steer-deletion.diff",
+-      "webserver-resource-abort.diff",
+-      "rrule-negative-position-range.diff",
+-      "rrule-weekly-first-period.diff",
+-      "rrule-mixed-byday.diff",
+-      "input-trigger-source-recovery.diff",
+-      "web-preset-save-freshness.diff",
+-      "web-search-key-write-result.diff",
+-      "deepseek-attachment-error.diff",
+-      "fork-default-effort.diff",
+-      "config-editor-lock-order.diff",
+-      "piai-overflow-output-limit.diff",
+-      "schedule-authorization-availability.diff",
+-      "ohos-attachment-publication.diff",
+-      "ohos-attachment-diagnostic.diff",
+-      "ohos-hap-native-libraries.diff",
+-      "ohos-mcp-stdio-unavailable.diff",
+-      "ohos-network-transport.diff",
+-      "ohos-output-utf8.diff",
+-      "ohos-provider-body-timeout.diff",
+-      "ohos-provider-stream-body-timeout.diff",
+-      "ohos-virtual-process.diff",
+-      "ohos-workspace-changes.diff",
+-      "zzzzzzz-ohos-session-publication.diff",
+-      "zzzzzzzz-ohos-atomic-publication.diff",
+-      "zzzzzzzzz-ohos-search-confinement.diff",
+-      "zzzzzzzzzz-ohos-shell-limit-description.diff",
+-      "zzzzzzzzzzz-ohos-search-ignore-description.diff",
+-      "zzzzzzzzzzzz-ohos-composition.diff",
+-      "zzzzzzzzzzzz-ohos-runtime-capabilities.diff",
+-      "zzzzzzzzzzzzz-ohos-lifecycle.diff",
+-      "zzzzzzzzzzzzz-ohos-plugin-install-refusal.diff",
+-      "zzzzzzzzzzzzzz-ohos-composition-imports.diff",
+-      "ohos-forge-github-unavailable.diff",
+-      "ohos-liveshare-owner-unavailable.diff",
+-      "ohos-market-git-unavailable.diff",
+-      "zzzzzzzzzzzzzz-ohos-plugin-packages.diff",
+-      "ohos-plugin-hmr-transaction.diff",
+-      "ohos-plugin-remove-rollback.diff",
+-      "ohos-plugin-manifest-bom.diff",
+-      "ohos-plugin-locale-bom.diff",
+-      "ohos-plugin-linkless.diff",
+-      "ohos-mcp-command-router.diff",
+-      "ohos-workspace-grant-paths.diff",
+-      "ohos-workspace-edit.diff",
+-      "ohos-client-hmr-idle.diff",
+-      "ohos-api-gateway-idle.diff",
+-      "ohos-image-codec.diff",
+-      "ohos-web-converter-lazy.diff",
+-      "ohos-cordis-catalog-lazy.diff",
+-      "ohos-skill-root-events.diff",
+-      "ohos-piai-empty-models.diff",
+-      "ohos-mcp-start-close.diff",
+-      "ohos-jobs-active.diff",
+-      "ohos-piai-text-preabort.diff"
++      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-phone-run-end-live-retry.diff"
+     ]
+   }
+ }
+diff --git a/runtime/patches/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-speech-gate.diff b/runtime/patches/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-speech-gate.diff
+new file mode 100644
+index 000000000..3ccecce9d
+--- /dev/null
++++ b/runtime/patches/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-speech-gate.diff
+@@ -0,0 +1,46 @@
++# dsh-go: hold the loop at each spoken text block until the phone says it finished reading it.
++--- a/node_modules/@deepseek-ai/dsh-agent-loop/lib/index.js
+++++ b/node_modules/@deepseek-ai/dsh-agent-loop/lib/index.js
++@@ -237,6 +237,34 @@
++ */
++ const SOURCE = "runtime-context";
++ const CLEARED = "Current runtime context: none. Earlier runtime-context snapshots no longer apply.";
+++/**
+++* dsh-go: wait for the phone to finish speaking one text block before the loop
+++* reads on. The app drops a marker file when the block has been spoken; without
+++* the marker directory (app built without the gate) this returns at once.
+++*/
+++async function dshGoSpeechGate(signal) {
+++	const base = `${process.env.DSH_HOME || `${process.env.HOME || "/root"}/.dsh`}/kk-gate`;
+++	try {
+++		const fs = await import("node:fs");
+++		if (!fs.existsSync(base)) return;
+++		fs.mkdirSync(base, { recursive: true });
+++		const token = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+++		fs.writeFileSync(`${base}/pending`, token);
+++		const deadline = Date.now() + 120000;
+++		while (Date.now() < deadline) {
+++			if (signal?.aborted) break;
+++			if (fs.existsSync(`${base}/ack`)) {
+++				try {
+++					if (fs.readFileSync(`${base}/ack`, "utf8").trim() === token) break;
+++				} catch {}
+++			}
+++			await new Promise((resolve) => setTimeout(resolve, 40));
+++		}
+++		try { fs.unlinkSync(`${base}/ack`); } catch {}
+++		try { fs.unlinkSync(`${base}/pending`); } catch {}
+++	} catch {}
+++}
+++
++ function isOwned(message) {
++ 	return message.source.kind === SOURCE;
++ }
++@@ -953,6 +981,7 @@
++ 				for await (const chunk of stream) {
++ 					signal.throwIfAborted();
++ 					live.push(chunk);
+++					if (chunk.type === "block-end" && chunk.block && chunk.block.type === "text" && typeof chunk.block.text === "string" && chunk.block.text.trim() !== "") await dshGoSpeechGate(signal);
++ 				}
++ 				signal.throwIfAborted();
++ 			} catch (error) {
 diff --git a/tooling/build-wake-apk.sh b/tooling/build-wake-apk.sh
 new file mode 100644
 index 000000000..1d7f139d4
