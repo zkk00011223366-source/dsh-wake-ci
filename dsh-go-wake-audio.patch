@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Sat, 05 Dec 2026 21:50:34 +0800
+Date: Sat, 05 Dec 2026 22:41:33 +0800
 Subject: [PATCH] kongkong private build
 
  runtime/tests/bridge-speech-gate.test.mjs          |  625 ++++
  tooling/build-wake-apk.sh                          |   68 +
- 577 files changed, 49742 insertions(+), 3197 deletions(-)
+ 579 files changed, 49810 insertions(+), 3210 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a0..3e877c7ee 100644
@@ -145293,6 +145293,54 @@ index 2e0fe1bba..7609f39bb 100644
    SettingsPageId.about => const AboutPage(),
  };
  
+diff --git a/app/lib/ui/settings/index/spot_anchor.dart b/app/lib/ui/settings/index/spot_anchor.dart
+index 4d077456c..c458eee53 100644
+--- a/app/lib/ui/settings/index/spot_anchor.dart
++++ b/app/lib/ui/settings/index/spot_anchor.dart
+@@ -21,7 +21,11 @@ class SpotKey extends ValueKey<String> {
+ /// Which row a page was opened for. One per pushed page; the anchor that
+ /// matches [target] reports itself, and the page brings it into view once.
+ class SpotFocus extends StatefulWidget {
+-  const SpotFocus({super.key, required this.target, required this.child});
++  const SpotFocus({super.key, required this.target, required this.child}) : heading = null;
++
++  SpotFocus.heading({super.key, required SettingSpot spot, required this.child}) : target = spot.id, heading = spot;
++
++  final SettingSpot? heading;
+ 
+   /// The [SettingSpot.id] to bring into view.
+   final String target;
+@@ -36,7 +40,7 @@ class SpotFocus extends StatefulWidget {
+ 
+ class _SpotFocusState extends State<SpotFocus> {
+   // Once per page: a rebuild of the route doesn't show the row again.
+-  late final _controller = SpotFocusController(widget.target);
++  late final _controller = SpotFocusController(widget.target, heading: widget.heading);
+ 
+   @override
+   Widget build(BuildContext context) => _SpotFocusScope(controller: _controller, child: widget.child);
+@@ -54,7 +58,9 @@ class _SpotFocusScope extends InheritedWidget {
+ /// The one-shot state of a [SpotFocus]: the target anchor once it is built,
+ /// and whether it has been shown.
+ class SpotFocusController {
+-  SpotFocusController(this.target);
++  SpotFocusController(this.target, {this.heading});
++
++  final SettingSpot? heading;
+ 
+   final String target;
+   _SpotAnchorState? _anchor;
+@@ -78,6 +84,10 @@ class SpotFocusController {
+     final state = _anchor;
+     if (_done || state == null || !state.mounted) return;
+     _done = true;
++    if (heading != null) {
++      state.flash(); // Already at the destination: do not scroll the page away from its title.
++      return;
++    }
+     final context = state.context;
+     await Scrollable.ensureVisible(
+       context,
 diff --git a/app/lib/ui/settings/index/spots.dart b/app/lib/ui/settings/index/spots.dart
 index 00195f805..b7ffd21d8 100644
 --- a/app/lib/ui/settings/index/spots.dart
@@ -145614,6 +145662,40 @@ index 5a82822c7..0a2aef856 100644
      if (!androidFeatures && SettingsIndex.androidOnly(spot) && !(ios && spot.iosToo)) continue;
      if ((androidFeatures || ios) && spot.ohosOnly) continue;
      if (ios && (spot.iosLacks || identical(spot, Spots.notifyLive))) continue;
+diff --git a/app/lib/ui/settings/search/settings_search_page.dart b/app/lib/ui/settings/search/settings_search_page.dart
+index 7412192f9..809bce17e 100644
+--- a/app/lib/ui/settings/search/settings_search_page.dart
++++ b/app/lib/ui/settings/search/settings_search_page.dart
+@@ -33,6 +33,7 @@ import '../../plugins/config/plugin_config_entries.dart';
+ import '../../shell/page_frame.dart';
+ import '../../theme/app_icons.dart';
+ import '../index/settings_pages.dart';
++import '../index/spot_anchor.dart';
+ import 'settings_search.dart';
+ 
+ /// The last searches that led somewhere, newest first ([limit] at most), kept
+@@ -132,7 +133,20 @@ class _SettingsSearchPageState extends ConsumerState<SettingsSearchPage> {
+     _remember();
+     final session = ref.read(currentSessionProvider);
+     if (available) {
+-      unawaited(openSpot(context, spot, sessionId: session));
++      if (spot.isEntry) {
++        unawaited(
++          Navigator.of(context).push(
++            MaterialPageRoute<void>(
++              builder: (_) => SpotFocus.heading(
++                spot: spot,
++                child: settingsPage(spot.opens!, sessionId: session),
++              ),
++            ),
++          ),
++        );
++      } else {
++        unawaited(openSpot(context, spot, sessionId: session));
++      }
+       return;
+     }
+     // Not there right now: the page it would be on, which says why.
 diff --git a/app/lib/ui/settings/settings_screen.dart b/app/lib/ui/settings/settings_screen.dart
 index f48b78e3a..5fab56adf 100644
 --- a/app/lib/ui/settings/settings_screen.dart
@@ -146622,19 +146704,27 @@ index 9a236c71f..ece365392 100644
                ),
              ),
 diff --git a/app/lib/ui/shell/page_frame.dart b/app/lib/ui/shell/page_frame.dart
-index 08e7db058..b4c280fd7 100644
+index 08e7db058..9b0814d3f 100644
 --- a/app/lib/ui/shell/page_frame.dart
 +++ b/app/lib/ui/shell/page_frame.dart
-@@ -10,6 +10,7 @@ import '../common/side_insets.dart';
- import '../settings/index/spot_anchor.dart' show seekSpot;
+@@ -7,9 +7,10 @@ import 'package:flutter/services.dart';
+ import '../../l10n/l10n.dart';
+ import '../common/ui_trace.dart';
+ import '../common/side_insets.dart';
+-import '../settings/index/spot_anchor.dart' show seekSpot;
++import '../settings/index/spot_anchor.dart' show SpotFocus, anchorSpot, seekSpot;
  import '../theme/app_icons.dart';
  import '../theme/theme.dart';
 +import '../wallpaper/wallpaper_backdrop.dart';
  
  /// Frame for every secondary page (settings, engine, remote, diagnostics…).
  ///
-@@ -176,7 +177,8 @@ class _AppPageState extends State<AppPage> {
+@@ -174,9 +175,12 @@ class _AppPageState extends State<AppPage> {
+         ),
+       );
      }
++    final headingSpot = SpotFocus.maybeOf(context)?.heading;
++    if (header != null && headingSpot != null) header = anchorSpot(headingSpot, header);
      final page = AnnotatedRegion<SystemUiOverlayStyle>(
        value: dshSystemOverlay(theme.brightness),
 -      child: AppBackdrop(
@@ -146643,6 +146733,32 @@ index 08e7db058..b4c280fd7 100644
          child: Scaffold(
            backgroundColor: Colors.transparent,
            body: Stack(
+@@ -253,14 +257,17 @@ class _AppPageState extends State<AppPage> {
+                             child: Transform.translate(offset: Offset(0, 6 * (1 - t)), child: child),
+                           );
+                         },
+-                        child: Semantics(
+-                          header: !_hasHeader,
+-                          child: Text(
+-                            widget.title,
+-                            textAlign: TextAlign.center,
+-                            maxLines: 1,
+-                            overflow: TextOverflow.ellipsis,
+-                            style: theme.textTheme.titleMedium,
++                        child: anchorSpot(
++                          _hasHeader ? null : headingSpot,
++                          Semantics(
++                            header: !_hasHeader,
++                            child: Text(
++                              widget.title,
++                              textAlign: TextAlign.center,
++                              maxLines: 1,
++                              overflow: TextOverflow.ellipsis,
++                              style: theme.textTheme.titleMedium,
++                            ),
+                           ),
+                         ),
+                       ),
 diff --git a/app/lib/ui/shell/root_gate.dart b/app/lib/ui/shell/root_gate.dart
 index d55e314fc..ec63357fd 100644
 --- a/app/lib/ui/shell/root_gate.dart
@@ -150350,7 +150466,7 @@ index 31ebb794f..c8bd15148 100644
    });
  }
 diff --git a/app/test/settings/search/settings_search_test.dart b/app/test/settings/search/settings_search_test.dart
-index ec052d20f..4606b2de5 100644
+index ec052d20f..6e4553509 100644
 --- a/app/test/settings/search/settings_search_test.dart
 +++ b/app/test/settings/search/settings_search_test.dart
 @@ -6,12 +6,17 @@
@@ -150456,10 +150572,36 @@ index ec052d20f..4606b2de5 100644
      test('iOS search keeps the available PiP setting and filters unsupported renderer controls', () {
        List<String?> ids(String query) => [
          for (final hit in searchSettings(
-@@ -181,6 +256,64 @@ void main() {
+@@ -181,6 +256,90 @@ void main() {
    });
  
    group('the page', () {
++    for (final page in [SettingsPageId.voice, SettingsPageId.streamingRules]) {
++      testWidgets('searching for ${page.name} flashes the destination heading, not a setting', (tester) async {
++        mockDeveloperReads();
++        await _pumpSearch(tester);
++        final entry = SettingsIndex.entry(page);
++        final title = entry.title(_zh);
++        await _type(tester, title);
++        await tester.tap(find.text(title).last);
++        await tester.pump();
++        await tester.pump(const Duration(milliseconds: 350));
++        await tester.pump(const Duration(milliseconds: 150));
++        final anchor = find.byKey(SpotKey(entry.id));
++        expect(anchor, findsOneWidget);
++        expect(find.descendant(of: anchor, matching: find.text(title)), findsWidgets);
++        Color? tint() =>
++            (tester
++                        .widget<DecoratedBox>(find.descendant(of: anchor, matching: find.byType(DecoratedBox)).first)
++                        .decoration
++                    as BoxDecoration)
++                .color;
++        expect(tint(), isNotNull);
++        await tester.pump(const Duration(seconds: 2));
++        expect(tint(), isNull);
++      });
++    }
++
 +    testWidgets('tool descriptions open from search without the phone control gate', (tester) async {
 +      mockDeveloperReads();
 +      await _pumpSearch(tester, overrides: [..._overrides(), operatingSystemProvider.overrideWithValue('ohos')]);
@@ -150521,7 +150663,7 @@ index ec052d20f..4606b2de5 100644
      testWidgets('before typing: common words fill the field', (tester) async {
        await _pumpSearch(tester);
        for (final word in SettingsSearchPage.suggestions(_zh)) {
-@@ -243,7 +376,7 @@ void main() {
+@@ -243,7 +402,7 @@ void main() {
        expect(find.text('没有找到相关设置'), findsOneWidget);
        await tester.tap(find.text('问 AI：「怎么把对话导出成 PDF」'));
        await tester.pumpAndSettle();
