@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Sat, 05 Dec 2026 17:11:05 +0800
+Date: Sat, 05 Dec 2026 17:29:22 +0800
 Subject: [PATCH] kongkong private build
 
  runtime/tests/bridge-speech-gate.test.mjs          |  272 ++
  tooling/build-wake-apk.sh                          |   68 +
- 569 files changed, 47098 insertions(+), 3036 deletions(-)
+ 569 files changed, 47192 insertions(+), 3049 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a0..3e877c7ee 100644
@@ -132980,10 +132980,10 @@ index 000000000..659e243e0
 +  }
 +}
 diff --git a/app/lib/speech/call/chat_call.dart b/app/lib/speech/call/chat_call.dart
-index b9b8ffab6..182e80143 100644
+index b9b8ffab6..5e2b46869 100644
 --- a/app/lib/speech/call/chat_call.dart
 +++ b/app/lib/speech/call/chat_call.dart
-@@ -4,18 +4,78 @@
+@@ -4,18 +4,90 @@
  // read in order (「我查一下」 before a tool call is said too).
  
  import 'dart:async';
@@ -133039,21 +133039,33 @@ index b9b8ffab6..182e80143 100644
 +        _endTimer = null;
 +        _idle?.cancel();
 +        _lease = SpeechLease(sid, 'call', requestId: _cursor!.requestId, turn: _cursor!.turn);
-+        _resetVoice();
++        _resetVoice(CallResetCause.claim);
 +      } else {
 +        _lease!.bindTurn(_cursor!.turn);
 +      }
 +    } else if (_lease != null) {
-+      _lease!.close(disabled: !_container.read(streamingRepliesProvider));
++      final disabled = !_container.read(streamingRepliesProvider);
++      final cause = switch (true) {
++        _ when _disposed => CallResetCause.disposed,
++        _ when disabled => CallResetCause.streamingOff,
++        _ when _suspended => CallResetCause.suspended,
++        _ when _container.read(activeHostProvider) != _host => CallResetCause.hostChanged,
++        _ when !identical(ActiveCall.instance.conversation, this) || !ActiveCall.hasLiveCall => CallResetCause.ownerChanged,
++        _ when _container.read(activeConnectionProvider).asData?.value?.isLocal != true => CallResetCause.linkLost,
++        _ => CallResetCause.outOfSync,
++      };
++      _lease!.close(disabled: disabled, reason: 'call-${cause.name}');
 +      _lease = null;
 +      // Prevent legacy path from replaying already committed gated rows.
 +      if (sid != null) _before = {..._before, ..._container.read(chatProvider(sid)).items.whereType<AssistantChatItem>().map((i) => i.key)};
-+      _resetVoice();
++      _resetVoice(cause);
 +    }
 +  }
 +
-+  void _resetVoice() {
-+    if (!_disposed && !_replies.isClosed) _replies.add(const CallReply('', done: false, interruptAudio: true));
++  void _resetVoice(CallResetCause cause) {
++    if (!_disposed && !_replies.isClosed) {
++      _replies.add(CallReply('', done: false, interruptAudio: true, resetCause: cause));
++    }
 +  }
 +
 +  @override
@@ -133064,7 +133076,7 @@ index b9b8ffab6..182e80143 100644
  
    final ProviderContainer _container;
    final Future<String?> Function() _session;
-@@ -29,7 +89,14 @@ class ChatCallConversation implements CallConversation {
+@@ -29,7 +101,14 @@ class ChatCallConversation implements CallConversation {
    bool _tracking = false;
    bool _sawRunning = false;
    String _last = '';
@@ -133079,7 +133091,7 @@ index b9b8ffab6..182e80143 100644
  
    @override
    Stream<CallReply> get replies => _replies.stream;
-@@ -55,17 +122,39 @@ class ChatCallConversation implements CallConversation {
+@@ -55,17 +134,39 @@ class ChatCallConversation implements CallConversation {
    }
  
    @override
@@ -133113,7 +133125,7 @@ index b9b8ffab6..182e80143 100644
 -    if (_disposed) return false;
 +    if (_disposed || epoch != _sendEpoch || _host != _container.read(activeHostProvider)) return false;
      state = _container.read(chatProvider(id));
-+    _lease?.close();
++    _lease?.close(reason: 'call-new-send');
 +    _lease = null;
 +    _legacyRows.clear();
 +    final activeTurn = state.runningTurn?.turn;
@@ -133123,7 +133135,7 @@ index b9b8ffab6..182e80143 100644
      _before = {
        for (final item in state.items)
          if (item is AssistantChatItem) item.key,
-@@ -73,13 +162,38 @@ class ChatCallConversation implements CallConversation {
+@@ -73,13 +174,38 @@ class ChatCallConversation implements CallConversation {
      _tracking = true;
      _sawRunning = state.running;
      _last = '';
@@ -133163,7 +133175,7 @@ index b9b8ffab6..182e80143 100644
        _tracking = false;
        return false;
      }
-@@ -87,38 +201,134 @@ class ChatCallConversation implements CallConversation {
+@@ -87,38 +213,134 @@ class ChatCallConversation implements CallConversation {
      // A turn that never starts (sent while another one wraps up): give up waiting after a while.
      _idle?.cancel();
      _idle = Timer(const Duration(seconds: 90), () {
@@ -133310,14 +133322,14 @@ index b9b8ffab6..182e80143 100644
      if (id == null) return;
      if (_container.read(chatProvider(id)).running) await _container.read(chatProvider(id).notifier).cancel();
    }
-@@ -126,7 +336,14 @@ class ChatCallConversation implements CallConversation {
+@@ -126,7 +348,14 @@ class ChatCallConversation implements CallConversation {
    @override
    void dispose() {
      _disposed = true;
 +    _sendEpoch++;
 +    ActiveCall.instance.removeListener(_syncLease);
 +    for (final sub in _ownershipSubs) { sub.close(); }
-+    _lease?.close();
++    _lease?.close(reason: 'call-disposed');
 +    _lease = null;
      _idle?.cancel();
 +    _endTimer?.cancel();
@@ -133342,7 +133354,7 @@ index a361bf559..a7f48c051 100644
    await audio.end(id);
  }
 diff --git a/app/lib/speech/call/voice_call.dart b/app/lib/speech/call/voice_call.dart
-index d97ef1a0b..f28bf04e8 100644
+index d97ef1a0b..64eeae062 100644
 --- a/app/lib/speech/call/voice_call.dart
 +++ b/app/lib/speech/call/voice_call.dart
 @@ -16,11 +16,18 @@
@@ -133364,18 +133376,19 @@ index d97ef1a0b..f28bf04e8 100644
  import '../speech_out.dart';
  import '../voice_cloud.dart';
  import 'turn_words.dart';
-@@ -48,19 +55,34 @@ enum CallEnd { hungUp, permission, microphone, noRecognizer, background, failed
+@@ -48,19 +55,37 @@ enum CallEnd { hungUp, permission, microphone, noRecognizer, background, failed
  
  /// The reply to what was last sent, so far.
  class CallReply {
 -  const CallReply(this.text, {required this.done});
 +  const CallReply(this.text, {required this.done, this.fresh = false, this.interruptAudio = false,
-+    this.durableEnd = false, this.seq, this.turn, this.ownerId, this.onOutcome});
++    this.durableEnd = false, this.seq, this.turn, this.ownerId, this.onOutcome, this.resetCause});
 +
 +  final bool interruptAudio, durableEnd;
 +  final int? seq, turn;
 +  final String? ownerId;
 +  final void Function(String)? onOutcome;
++  final CallResetCause? resetCause;
  
    /// Everything said so far (it only grows while [done] is false).
    final String text;
@@ -133387,6 +133400,8 @@ index d97ef1a0b..f28bf04e8 100644
 +  /// 上一条没念完的直接作废，不接着念（用户 16:4x：朗读次序要跟进度，不许攒）。
 +  final bool fresh;
 +}
++
++enum CallResetCause { claim, suspended, ownerChanged, hostChanged, linkLost, streamingOff, outOfSync, disposed }
 +
 +abstract interface class CallGateLifecycle {
 +  void suspendSpeechGate();
@@ -133401,7 +133416,7 @@ index d97ef1a0b..f28bf04e8 100644
  
    /// The reply to the last [send], as it grows.
    Stream<CallReply> get replies;
-@@ -89,18 +111,49 @@ class CallTurn {
+@@ -89,18 +114,49 @@ class CallTurn {
    final bool cut;
  }
  
@@ -133451,7 +133466,7 @@ index d97ef1a0b..f28bf04e8 100644
    });
  
    /// Talking on over her this long is taking the turn, whatever the words.
-@@ -109,6 +162,9 @@ class VoiceCallController extends ChangeNotifier {
+@@ -109,6 +165,9 @@ class VoiceCallController extends ChangeNotifier {
    /// No reply yet this long after the person finished: the thinking cue, once a turn.
    final Duration cueAfter;
  
@@ -133461,7 +133476,7 @@ index d97ef1a0b..f28bf04e8 100644
    /// The line telling the model where the person cut its reply off ([heard]:
    /// the end of what they heard, '' when they cut in before a word).
    final String Function(String heard)? cutNote;
-@@ -116,9 +172,15 @@ class VoiceCallController extends ChangeNotifier {
+@@ -116,9 +175,15 @@ class VoiceCallController extends ChangeNotifier {
    /// Plays the soft "still thinking" sound.
    final Future<void> Function()? thinkingCue;
  
@@ -133477,7 +133492,7 @@ index d97ef1a0b..f28bf04e8 100644
    /// The recognizer for this call; null when none can be had (the call ends).
    final Future<VoiceCloud?> Function() recognizer;
  
-@@ -179,8 +241,23 @@ class VoiceCallController extends ChangeNotifier {
+@@ -179,8 +244,23 @@ class VoiceCallController extends ChangeNotifier {
    VoiceCloud? _cloud;
    StreamSubscription<SpeechAudioEvent>? _audioSub;
    StreamSubscription<CallReply>? _replySub;
@@ -133501,7 +133516,7 @@ index d97ef1a0b..f28bf04e8 100644
    int _spoken = 0;
    bool _replyDone = true;
    int _turn = 0;
-@@ -188,6 +265,8 @@ class VoiceCallController extends ChangeNotifier {
+@@ -188,6 +268,8 @@ class VoiceCallController extends ChangeNotifier {
  
    /// The recognition under way when she was skipped before speaking.
    int _hushed = 0;
@@ -133510,7 +133525,16 @@ index d97ef1a0b..f28bf04e8 100644
    bool _disposed = false;
  
    final _turns = <CallTurn>[];
-@@ -290,6 +369,8 @@ class VoiceCallController extends ChangeNotifier {
+@@ -210,7 +292,7 @@ class VoiceCallController extends ChangeNotifier {
+   void live(String text) {
+     if (_phase == CallPhase.ended) return;
+     _live = text.trim();
+-    if (_over && _live.runes.length >= 4 && overWords(_live) == OverWords.speech) _cutIn();
++    if (_over && _live.runes.length >= 4 && overWords(_live) == OverWords.speech) _cutIn('barge-live-asr');
+     notifyListeners();
+   }
+ 
+@@ -290,6 +372,8 @@ class VoiceCallController extends ChangeNotifier {
      switch (started) {
        case CallStart.ok:
          unawaited(const DiagnosticsChannel().recordVoiceStage('capture_started'));
@@ -133519,7 +133543,7 @@ index d97ef1a0b..f28bf04e8 100644
          if (audio.requiresSpeakerAck) {
            // A newer control can supersede this request while the call starts.
            // start() still waits for the current acknowledgement or call end.
-@@ -301,6 +382,11 @@ class VoiceCallController extends ChangeNotifier {
+@@ -301,6 +385,11 @@ class VoiceCallController extends ChangeNotifier {
            _speaker = await audio.speaker(_speaker);
          }
          _set(CallPhase.listening);
@@ -133531,7 +133555,22 @@ index d97ef1a0b..f28bf04e8 100644
        case CallStart.permission:
          _end(CallEnd.permission);
        case CallStart.microphone || CallStart.unavailable:
-@@ -338,6 +424,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -321,7 +410,7 @@ class VoiceCallController extends ChangeNotifier {
+           _over = true;
+           // The system voice cannot be turned down: she stops at once.
+           if (!out.canDuck) {
+-            _cutIn();
++            _cutIn('barge-nonduckable');
+             return;
+           }
+           // Over her voice: quieter (the native side already turned her down)
+@@ -333,18 +422,20 @@ class VoiceCallController extends ChangeNotifier {
+           _overFor
+             ..reset()
+             ..start();
+-          _overTimer = Timer(confirmAfter + _pause.longer, _cutIn);
++          _overTimer = Timer(confirmAfter + _pause.longer, () => _cutIn('barge-duration'));
+           return;
          }
          _set(CallPhase.hearing);
        case Utterance(:final wav, :final duration):
@@ -133539,7 +133578,26 @@ index d97ef1a0b..f28bf04e8 100644
          unawaited(const DiagnosticsChannel().recordVoiceStage('utterance_ready'));
          // Finished before [confirmAfter]: the words decide.
          _overTimer?.cancel();
-@@ -377,14 +464,21 @@ class VoiceCallController extends ChangeNotifier {
+         // The live words stand in until the recognizer's come back.
+-        if (_live.isNotEmpty) _heard = _live;
++        final caption = _live;
++        if (caption.isNotEmpty) _heard = caption;
+         _live = '';
+-        unawaited(_recognize(wav, duration));
++        unawaited(_recognize(wav, duration, caption));
+       case CallError():
+         _end(CallEnd.failed);
+       case PlayEvent() || PlayLevel():
+@@ -352,7 +443,7 @@ class VoiceCallController extends ChangeNotifier {
+     }
+   }
+ 
+-  Future<void> _recognize(Uint8List wav, Duration duration) async {
++  Future<void> _recognize(Uint8List wav, Duration duration, String caption) async {
+     final cloud = _cloud;
+     if (cloud == null || _muted) return;
+     // Said over her (she may already have stopped, if they talked on).
+@@ -377,14 +468,21 @@ class VoiceCallController extends ChangeNotifier {
      } catch (error) {
        unawaited(const DiagnosticsChannel().recordVoiceStage('failed', backend: 'cloud'));
        if (_phase == CallPhase.ended || mine != _recognizing) return;
@@ -133547,7 +133605,7 @@ index d97ef1a0b..f28bf04e8 100644
 -        // Could not make it out: she carries on.
 -        _carryOn();
 +      // 云端识别失败，但实时字幕已经听到字了：用实时字幕兜底，不打断通话。
-+      final fallback = _heard.trim();
++      final fallback = caption.trim(); // Only this recording's caption, never a previous turn.
 +      if (fallback.isNotEmpty) {
 +        unawaited(const DiagnosticsChannel().recordVoiceStage('recognized', backend: 'live'));
 +        text = fallback;
@@ -133567,7 +133625,16 @@ index d97ef1a0b..f28bf04e8 100644
      }
      if (_phase == CallPhase.ended || mine != _recognizing) return;
      final taken = over ? overWords(text) : OverWords.speech;
-@@ -400,11 +494,21 @@ class VoiceCallController extends ChangeNotifier {
+@@ -392,7 +490,7 @@ class VoiceCallController extends ChangeNotifier {
+       _carryOn();
+       return;
+     }
+-    if (_over) _cutIn();
++    if (_over) _cutIn('barge-recognized');
+     if (taken != OverWords.speech || text.trim().isEmpty) {
+       // 停, agreement after she stopped, or nothing at all: nothing to send (where
+       // she was cut off still goes with the next message).
+@@ -400,11 +498,21 @@ class VoiceCallController extends ChangeNotifier {
        return;
      }
      _heard = text.trim();
@@ -133580,7 +133647,7 @@ index d97ef1a0b..f28bf04e8 100644
 +    // 新一轮开口 = 上一轮不念了：必须把还在播的那一段停掉。
 +    // 以前只重置文本计数、不停语音，新回复会被追加到旧队列后面，
 +    // 表现就是"她一大段还没念完，我插话后的回复要等它念完才出声"。
-+    _stopVoice();
++    _stopVoice('recognized-user-turn');
      _reply = '';
      _said = '';
      _voiced = false;
@@ -133589,7 +133656,7 @@ index d97ef1a0b..f28bf04e8 100644
      _turn++;
      // Skipped while this was being made out: it still goes, its reply is not read.
      final hushed = mine == _hushed;
-@@ -423,7 +527,12 @@ class VoiceCallController extends ChangeNotifier {
+@@ -423,7 +531,12 @@ class VoiceCallController extends ChangeNotifier {
        _cueTimer = Timer(cueAfter, _cue);
        _set(CallPhase.thinking);
      }
@@ -133603,7 +133670,7 @@ index d97ef1a0b..f28bf04e8 100644
      if (_phase == CallPhase.ended) return;
      if (!sent) {
        _replyDone = true;
-@@ -432,15 +541,261 @@ class VoiceCallController extends ChangeNotifier {
+@@ -432,15 +545,273 @@ class VoiceCallController extends ChangeNotifier {
      }
    }
  
@@ -133694,7 +133761,7 @@ index d97ef1a0b..f28bf04e8 100644
 +
 +  void expectReply() {
 +    if (_phase == CallPhase.ended) return;
-+    if (_activeRow != null || _queued.isNotEmpty) _stopVoice();
++    if (_activeRow != null || _queued.isNotEmpty) _stopVoice('expect-new-turn');
 +    _reply = '';
 +    _said = '';
 +    _voiced = false;
@@ -133783,20 +133850,25 @@ index d97ef1a0b..f28bf04e8 100644
 +    } catch (e) {
 +      final out = _out;
 +      if (out != null) { _clearVoice(out); out.stop(); }
-+      _settleRow('skipped');
++      _settleRow('skipped', 'player-open-error');
 +    }
 +  }
 +
-+  void _settleRow(String outcome) {
++  void _reportRow(CallReply row, String outcome, String reason, {String? player}) {
++    diagWake('call-row turn=${row.turn} seq=${row.seq} outcome=$outcome reason=$reason player=${player ?? '-'}');
++    row.onOutcome?.call(outcome);
++  }
++
++  void _settleRow(String outcome, String reason, {String? player}) {
 +    final row = _activeRow;
 +    _activeRow = null;
-+    row?.onOutcome?.call(outcome);
++    if (row != null) _reportRow(row, outcome, reason, player: player);
 +    if (_queued.isNotEmpty) _pumpRow();
 +  }
 +
    void _onReply(CallReply reply) {
 +    if (reply.interruptAudio) {
-+      _stopVoice();
++      _stopVoice('reset-${reply.resetCause?.name ?? 'unclassified'}');
 +      _scope = null;
 +      _lastSeq = -1;
 +      _reply = '';
@@ -133808,17 +133880,21 @@ index d97ef1a0b..f28bf04e8 100644
 +      return;
 +    }
 +    if (reply.seq case final seq?) {
++      // Input may have ended while already-admitted audio is still playing.
++      if (_scope == (reply.ownerId, reply.turn) && seq <= _lastSeq) {
++        diagWake('call-row turn=${reply.turn} seq=$seq event=duplicate');
++        return;
++      }
 +      if (_phase == CallPhase.ended || _replyDone || reply.turn == null || reply.ownerId == null) {
-+        reply.onOutcome?.call('interrupted');
++        _reportRow(reply, 'interrupted', _phase == CallPhase.ended ? 'call-ended' : _replyDone ? 'turn-closed' : 'missing-identity');
 +        return;
 +      }
 +      final scope = (reply.ownerId!, reply.turn!);
 +      if (_scope != scope) {
-+        _stopVoice();
++        _stopVoice('scope-changed');
 +        _scope = scope;
 +        _lastSeq = -1;
 +      }
-+      if (seq <= _lastSeq) return;
 +      _lastSeq = seq;
 +      _queued.add(reply);
 +      _pumpRow();
@@ -133831,9 +133907,12 @@ index d97ef1a0b..f28bf04e8 100644
 -      final out = _out ??= _newVoice();
 -      out.add(text.substring(_spoken));
 -      _spoken = text.length;
-+    // A phone greeting or fallback stream is not part of a durable segment.
-+    // Retire the segment before creating its replacement player.
-+    if (_activeRow != null || _queued.isNotEmpty) _stopVoice();
++    // A projection (including an empty refresh or a duplicate) cannot cancel
++    // the durable player's audio. Genuine replacements use explicit controls.
++    if (_scope != null) {
++      diagWake('call-row seq=${_activeRow?.seq ?? '-'} event=unscoped-ignored');
++      return;
++    }
 +    var text = reply.text;
 +    if (reply.fresh) {
 +      // 新的一步：**不掐上一句**。上一段还念着就把这一段的文字接在它后面排队，
@@ -133846,7 +133925,7 @@ index d97ef1a0b..f28bf04e8 100644
 +      final extendsReply = text.startsWith(_reply);
 +      if (!extendsReply) {
 +        // 同一段里内容被改写（不是续写）：以新的为准，旧的作废。
-+        _stopVoice();
++        _stopVoice('legacy-rewrite');
 +        _said = '';
 +        _voiced = false;
 +        _reply = '';
@@ -133871,7 +133950,7 @@ index d97ef1a0b..f28bf04e8 100644
        if (_turns.isNotEmpty) _turns.last = CallTurn(_turns.last.you, her: text);
        notifyListeners();
      }
-@@ -452,10 +807,57 @@ class VoiceCallController extends ChangeNotifier {
+@@ -452,13 +823,60 @@ class VoiceCallController extends ChangeNotifier {
          if (_phase == CallPhase.thinking) _set(CallPhase.listening);
        } else {
          out.finish();
@@ -133928,16 +134007,23 @@ index d97ef1a0b..f28bf04e8 100644
 +
    /// The person takes the turn over her: she stops where they cut in, and so
    /// does the turn behind her.
-   void _cutIn() {
-@@ -471,6 +873,7 @@ class VoiceCallController extends ChangeNotifier {
+-  void _cutIn() {
++  void _cutIn(String reason) {
+     _overTimer?.cancel();
+     if (!_over) return;
+     unawaited(const DiagnosticsChannel().recordVoiceStage('interrupted'));
+@@ -469,8 +887,9 @@ class VoiceCallController extends ChangeNotifier {
+       if (_turns.isNotEmpty && _turns.last.her.isNotEmpty) {
+         _turns.last = CallTurn(_turns.last.you, her: out.heard, cut: true);
        }
-       _stopVoice();
+-      _stopVoice();
++      _stopVoice(reason);
      }
 +    _suspendGate();
      if (!_replyDone) unawaited(conversation.interrupt());
      _replyDone = true;
      _set(CallPhase.hearing);
-@@ -496,28 +899,55 @@ class VoiceCallController extends ChangeNotifier {
+@@ -496,28 +915,55 @@ class VoiceCallController extends ChangeNotifier {
      unawaited(thinkingCue?.call());
    }
  
@@ -133955,14 +134041,14 @@ index d97ef1a0b..f28bf04e8 100644
 +          started = true;
 +          if (_over) {
 +            if (!out.canDuck) {
-+              _cutIn();
++              _cutIn('barge-on-start');
 +              return;
 +            }
 +            out.duck(true);
 +          }
            _voiced = true;
            _cueTimer?.cancel();
-+          diagWake('call#$id: TTS started playing');
++          diagWake('call#$id: TTS started playing seq=${_activeRow?.seq ?? '-'} player=${out.runtimeType}');
            if (_phase == CallPhase.thinking || _phase == CallPhase.listening) _set(CallPhase.speaking);
          case SpeechOutLevel(:final value):
            _voiceLevel = value;
@@ -133974,34 +134060,36 @@ index d97ef1a0b..f28bf04e8 100644
 +          _said = out.heard;
 +          _completeWaitSpoken('interrupted');
 +          _clearVoice(out);
-+          _settleRow('interrupted');
++          _settleRow('interrupted', 'player-stopped', player: out.runtimeType.toString());
          case SpeechOutDone():
            _said = out.heard;
 +          _completeWaitSpoken(!started ? 'skipped' : _replyDone ? 'turn_done' : 'said');
            _clearVoice(out);
 -          if (_phase == CallPhase.speaking || (_phase == CallPhase.thinking && turn == _turn && _replyDone)) {
-+          _settleRow(started ? 'spoken' : 'skipped');
++          _settleRow(started ? 'spoken' : 'skipped', started ? 'player-done' : 'silent-done', player: out.runtimeType.toString());
 +          if (_out == null && (_phase == CallPhase.speaking || (_phase == CallPhase.thinking && turn == _turn && _replyDone))) {
              _set(CallPhase.listening);
            }
          case SpeechOutFailed(:final error):
 +          // 偶发失败（合成限流、网络抖动、音频流被别的应用占住）只哑这一句，
 +          // 以前连原因都不记，机主看到字却没声音也不知道为什么。
-+          diagWake('call#$id: voice failed: $error');
++          diagWake('call#$id: voice failed type=${error.runtimeType}');
            _clearVoice(out);
 +          _completeWaitSpoken('skipped');
-+          _settleRow('skipped');
++          _settleRow('skipped', 'player-failed', player: out.runtimeType.toString());
            _voiced = false;
            _error = error;
            if (_phase == CallPhase.speaking || _phase == CallPhase.thinking) _set(CallPhase.listening);
-@@ -535,8 +965,16 @@ class VoiceCallController extends ChangeNotifier {
+@@ -534,9 +980,17 @@ class VoiceCallController extends ChangeNotifier {
+     _voiceLevel = 0;
    }
  
-   void _stopVoice() {
+-  void _stopVoice() {
++  void _stopVoice(String reason) {
 +    final active = _activeRow;
 +    _activeRow = null;
-+    active?.onOutcome?.call('interrupted');
-+    while (_queued.isNotEmpty) { _queued.removeFirst().onOutcome?.call('interrupted'); }
++    if (active != null) _reportRow(active, 'interrupted', reason, player: _out?.runtimeType.toString());
++    while (_queued.isNotEmpty) { _reportRow(_queued.removeFirst(), 'interrupted', reason); }
 +    _flushTimer?.cancel();
 +    _flushTimer = null;
 +    _completeWaitSpoken(_ended == null ? 'interrupted' : 'no_call');
@@ -134011,7 +134099,16 @@ index d97ef1a0b..f28bf04e8 100644
      _clearVoice(out);
      out.stop();
    }
-@@ -587,6 +1025,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -559,7 +1013,7 @@ class VoiceCallController extends ChangeNotifier {
+     if (_overTimer?.isActive ?? false) {
+       _overTimer!.cancel();
+       final left = confirmAfter + pause.longer - _overFor.elapsed;
+-      _overTimer = Timer(left.isNegative ? Duration.zero : left, _cutIn);
++      _overTimer = Timer(left.isNegative ? Duration.zero : left, () => _cutIn('barge-duration'));
+     }
+     // Before the microphone is open this changes nothing there; startCall takes [_pause].
+     unawaited(audio.callPause(pause));
+@@ -587,6 +1041,7 @@ class VoiceCallController extends ChangeNotifier {
        if (ready != null) {
          _initialSpeaker = null;
          _set(CallPhase.listening);
@@ -134019,10 +134116,12 @@ index d97ef1a0b..f28bf04e8 100644
          ready.complete();
          return;
        }
-@@ -613,12 +1052,25 @@ class VoiceCallController extends ChangeNotifier {
+@@ -612,13 +1067,27 @@ class VoiceCallController extends ChangeNotifier {
+     // Thinking may still be making out what was said: that reply stays quiet too.
      if (_phase == CallPhase.thinking) _hushed = _recognizing;
      _cueTimer?.cancel();
-     _stopVoice();
+-    _stopVoice();
++    _stopVoice('user-skip');
 +    _suspendGate();
      // The rest is there to read.
      _voiced = false;
@@ -134034,6 +134133,7 @@ index d97ef1a0b..f28bf04e8 100644
 +  void speakVerbatim(String text) {
 +    final t = text.trim();
 +    if (t.isEmpty || _phase == CallPhase.ended) return;
++    if (_scope != null) { _stopVoice('explicit-greeting'); _scope = null; }
 +    _replyDone = false;
 +    _reply = '';
 +    _said = '';
@@ -134045,7 +134145,7 @@ index d97ef1a0b..f28bf04e8 100644
    void hangUp() => _end(CallEnd.hungUp);
  
    /// The app went to the background: Android gives a backgrounded app no
-@@ -628,13 +1080,26 @@ class VoiceCallController extends ChangeNotifier {
+@@ -628,13 +1097,26 @@ class VoiceCallController extends ChangeNotifier {
    }
  
    void _end(CallEnd why) {
@@ -134057,6 +134157,7 @@ index d97ef1a0b..f28bf04e8 100644
      _ended = why;
      _overTimer?.cancel();
      _cueTimer?.cancel();
+-    _stopVoice();
 +    _silenceTimer?.cancel();
 +    _silenceTimer = null;
 +    _camWatch?.cancel();
@@ -134065,14 +134166,14 @@ index d97ef1a0b..f28bf04e8 100644
 +    // 通话结束就把摄像头小窗一起收掉：它是独立悬浮窗，不跟着通话消失，
 +    // 不然挂了电话摄像头还亮着，模型会以为没挂掉、反复挂/开。
 +    unawaited(CameraSelf().hide());
-     _stopVoice();
++    _stopVoice('end-${why.name}');
 +    _suspendGate();
 +    unawaited(_keepCallAlive(false));
 +    unawaited(_reportCallLive(false));
      unawaited(audio.stopCall());
      unawaited(_replySub?.cancel());
      unawaited(_audioSub?.cancel());
-@@ -644,11 +1109,42 @@ class VoiceCallController extends ChangeNotifier {
+@@ -644,11 +1126,42 @@ class VoiceCallController extends ChangeNotifier {
      ready?.complete();
    }
  
@@ -134115,7 +134216,7 @@ index d97ef1a0b..f28bf04e8 100644
      if (!_disposed) notifyListeners();
    }
  
-@@ -659,6 +1155,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -659,6 +1172,7 @@ class VoiceCallController extends ChangeNotifier {
  
    @override
    void dispose() {
@@ -148108,7 +148209,7 @@ index 000000000..0a7c355e0
 +  });
 +}
 diff --git a/app/test/speech/voice_call_test.dart b/app/test/speech/voice_call_test.dart
-index b56e125db..7fe998bc2 100644
+index b56e125db..09fdc9ce0 100644
 --- a/app/test/speech/voice_call_test.dart
 +++ b/app/test/speech/voice_call_test.dart
 @@ -21,6 +21,7 @@ class _Rig {
@@ -148127,7 +148228,7 @@ index b56e125db..7fe998bc2 100644
    final outs = <FakeOut>[];
    int cues = 0;
    late final VoiceCallController call;
-@@ -60,8 +62,42 @@ class _Rig {
+@@ -60,8 +62,94 @@ class _Rig {
    }
  }
  
@@ -148141,6 +148242,58 @@ index b56e125db..7fe998bc2 100644
  void main() {
    TestWidgetsFlutterBinding.ensureInitialized();
 +  setUp(_stubPhoneChannel);
++
++  test('unscoped projection cannot interrupt an already-started durable row', () async {
++    final rig = _Rig();
++    await rig.call.start();
++    await rig.say();
++    final outcomes = <String>[];
++    final row = CallReply('step', done: false, seq: 132, turn: 8, ownerId: 'owner', onOutcome: outcomes.add);
++    rig.conversation.event(row);
++    final out = rig.outs.single;
++    out.emit(const SpeechOutStarted());
++    rig.conversation.reply('', fresh: true);
++    rig.conversation.reply('step', done: true);
++    rig.conversation.event(const CallReply('', done: true, durableEnd: true));
++    rig.conversation.event(row);
++    expect(out.stopped, isFalse);
++    expect(outcomes, isEmpty);
++    out.emit(const SpeechOutDone());
++    expect(outcomes, ['spoken']);
++  });
++
++  test('failed ASR without a current caption cannot replay a previous utterance over a durable row', () async {
++    final rig = _Rig();
++    await rig.call.start();
++    await rig.say();
++    final outcomes = <String>[];
++    rig.conversation.event(CallReply('step', done: false, seq: 132, turn: 8, ownerId: 'owner', onOutcome: outcomes.add));
++    final out = rig.outs.single;
++    out.emit(const SpeechOutStarted());
++    rig.cloud.fail = StateError('unavailable');
++    rig.audio.emit(const SpeechStart(over: true));
++    rig.audio.emit(Utterance(_Rig.second, const Duration(milliseconds: 600)));
++    await pumpEventQueue();
++    expect(out.stopped, isFalse);
++    expect(rig.humanMessages, hasLength(1));
++    expect(outcomes, isEmpty);
++    out.emit(const SpeechOutDone());
++    expect(outcomes, ['spoken']);
++  });
++
++  test('an actual player stop on the exact started row is interrupted, never spoken', () async {
++    final rig = _Rig();
++    await rig.call.start();
++    await rig.say();
++    final outcomes = <String>[];
++    rig.conversation.event(CallReply('step', done: false, seq: 132, turn: 8, ownerId: 'owner', onOutcome: outcomes.add));
++    final out = rig.outs.single;
++    out.emit(const SpeechOutStarted());
++    out.emit(const SpeechOutStopped());
++    out.emit(const SpeechOutDone());
++    expect(outcomes, ['interrupted']);
++    expect(rig.conversation.interrupts, 0);
++  });
 +
 +  test('durable FIFO owns each player; late callbacks and silent done cannot ACK its successor', () async {
 +    final rig = _Rig();
@@ -148170,7 +148323,7 @@ index b56e125db..7fe998bc2 100644
  
    test('persistent call stages contain no transcript, reply or audio content', () async {
      const channel = MethodChannel('dsh/diagnostics');
-@@ -118,7 +154,7 @@ void main() {
+@@ -118,7 +206,7 @@ void main() {
      await pumpEventQueue();
      expect(rig.call.phase, CallPhase.thinking);
      expect(rig.call.heard, '今天天气怎么样');
@@ -148179,7 +148332,7 @@ index b56e125db..7fe998bc2 100644
  
      rig.conversation.reply('北京晴，');
      expect(rig.outs, hasLength(1));
-@@ -165,7 +201,7 @@ void main() {
+@@ -165,7 +253,7 @@ void main() {
      expect(rig.outs.single.ducks, [true, false]);
      expect(rig.outs.single.stopped, isFalse);
      expect(rig.conversation.interrupts, 0);
@@ -148188,7 +148341,7 @@ index b56e125db..7fe998bc2 100644
      expect(rig.call.phase, CallPhase.speaking);
    });
  
-@@ -257,7 +293,7 @@ void main() {
+@@ -257,7 +345,7 @@ void main() {
      await over(rig, '等一下！');
      expect(rig.outs.single.stopped, isTrue);
      expect(rig.conversation.interrupts, 1);
@@ -148197,7 +148350,7 @@ index b56e125db..7fe998bc2 100644
      expect(rig.call.phase, CallPhase.listening);
      // What she was still writing is no longer read.
      rig.conversation.reply('好的，我来详细说一说。第一点', done: true);
-@@ -312,7 +348,7 @@ void main() {
+@@ -312,7 +400,7 @@ void main() {
      rig.audio.emit(Utterance(_Rig.second, const Duration(seconds: 1)));
      expect(rig.call.heard, '今天天气怎么样');
      await pumpEventQueue();
@@ -148206,7 +148359,7 @@ index b56e125db..7fe998bc2 100644
    });
  
    test('over her, a few live words take the turn at once; agreement does not', () async {
-@@ -349,17 +385,18 @@ void main() {
+@@ -349,17 +437,18 @@ void main() {
      final rig = _Rig(cloud: FakeCloud(''));
      await rig.call.start();
      await rig.say();
@@ -148228,7 +148381,7 @@ index b56e125db..7fe998bc2 100644
    });
  
    test('a reply with nothing to say (tools only) returns to listening', () async {
-@@ -482,7 +519,7 @@ void main() {
+@@ -482,7 +571,7 @@ void main() {
      rig.call.skip();
      gate.complete();
      await pumpEventQueue();
@@ -148237,7 +148390,7 @@ index b56e125db..7fe998bc2 100644
      expect(rig.call.phase, CallPhase.listening);
      rig.conversation.reply('晴。', done: true);
      expect(rig.outs, isEmpty);
-@@ -495,4 +532,91 @@ void main() {
+@@ -495,4 +584,91 @@ void main() {
      expect(rig.outs, hasLength(1));
      rig.call.hangUp();
    });
