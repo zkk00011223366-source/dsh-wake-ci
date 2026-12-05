@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Sat, 05 Dec 2026 10:10:49 +0800
+Date: Sat, 05 Dec 2026 10:12:43 +0800
 Subject: [PATCH] kongkong private build
 
  ...zzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-speech-gate.diff |   46 +
  tooling/build-wake-apk.sh                          |   68 +
- 556 files changed, 45387 insertions(+), 2946 deletions(-)
+ 556 files changed, 45418 insertions(+), 2946 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a0..3e877c7ee 100644
@@ -7845,7 +7845,7 @@ index 6c701851c..327fa8bc4 100644
          }
      }
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
-index 4a76535f0..9879b1f06 100644
+index 4a76535f0..e015fabe9 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhonePlugin.kt
 @@ -1,8 +1,25 @@
@@ -8678,7 +8678,7 @@ index 4a76535f0..9879b1f06 100644
              "acknowledgeTaskInterruption" -> async(result) {
                  (call.argument<Any?>("batchToken") as? String)?.let(control::acknowledgeTaskInterruption) == true
              }
-@@ -237,9 +967,235 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -237,9 +967,239 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  if (enabled == null) result.success(false)
                  else async(result, shortControl = true) { control.setSkillSavePrompt(enabled) }
              }
@@ -8841,6 +8841,10 @@ index 4a76535f0..9879b1f06 100644
 +                RuntimeController.get(appContext).kkGateAck()
 +                result.success(true)
 +            }
++            "kkGateAckIfIdle" -> {
++                RuntimeController.get(appContext).kkGateAckIfIdle()
++                result.success(true)
++            }
 +            "streamingRepliesSet" -> {
 +                val on = (call.arguments as? Map<*, *>)?.get("on") as? Boolean
 +                result.success(
@@ -8914,7 +8918,7 @@ index 4a76535f0..9879b1f06 100644
              "discardSkillReplay" -> {
                  val args = call.arguments as? Map<*, *>
                  val id = args?.get("invocation") as? String
-@@ -249,6 +1205,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -249,6 +1209,103 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
                  result.success(if (removed) mapOf("kind" to "discarded") else replayRejected("stale"))
              }
              "setBackgroundPreview" -> result.success(control.preview.setEnabled(call.argument<Boolean>("enabled") == true))
@@ -9018,7 +9022,7 @@ index 4a76535f0..9879b1f06 100644
              "setBackgroundKeep" -> {
                  val selected = call.argument<String>("mode").orEmpty()
                  val enabled = call.argument<Boolean>("enabled") == true
-@@ -388,6 +1441,165 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
+@@ -388,6 +1445,165 @@ class PhonePlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandle
          control.skillDrafts.clientCurrent(value.client) && control.skillDrafts.currentEpoch() == value.epoch &&
          value.origin.runtime.phoneSkillOriginCurrent(value.origin)
  
@@ -23502,10 +23506,10 @@ index e1d313bf9..2684a7f4a 100644
      private var phase = Phase.STAGING
      private var outcome: PhoneSkillInstallResult? = null
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
-index 57e1916e0..d6df610d6 100644
+index 57e1916e0..76a60a4ca 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
-@@ -358,6 +358,143 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+@@ -358,6 +358,157 @@ class RuntimeController private constructor(private val app: Context) : DshProce
          internal val root: File,
      )
  
@@ -23550,6 +23554,20 @@ index 57e1916e0..d6df610d6 100644
 +            streaming = streamingReplies(),
 +            streamingText = streamingRulesText(),
 +        )
++    }
++
++    /**
++     * 闸门的兜底：引擎在等、但这一小会儿没人开始念（通话中、页面不在、朗读失败），
++     * 就放行。宽限一秒多，够聊天页把这段交给 TTS。
++     */
++    internal fun kkGateAckIfIdle() {
++        val root = settingsRoot() ?: return
++        runCatching {
++            val pending = java.io.File(java.io.File(root, "root/.dsh/kk-gate"), "pending")
++            if (!pending.isFile) return
++            if (System.currentTimeMillis() - pending.lastModified() < 1200) return
++            kkGateAck()
++        }
 +    }
 +
 +    /**
@@ -23649,7 +23667,7 @@ index 57e1916e0..d6df610d6 100644
      @Synchronized internal fun capturePhoneSkillOrigin(): PhoneSkillOrigin? =
          if (phase == Phase.RUNNING && !runSafe && !resetting && stopGen < runGen &&
              phoneSkillStoppedGeneration < runGen) PhoneSkillOrigin(this, runGen, installer.rootfs) else null
-@@ -387,6 +524,221 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+@@ -387,6 +538,221 @@ class RuntimeController private constructor(private val app: Context) : DshProce
          }
      }
  
@@ -23871,7 +23889,7 @@ index 57e1916e0..d6df610d6 100644
      /** User-selected phone draft only. Lock order: Controller -> write; no IO under either. */
      internal fun savePhoneSkill(write: PhoneSkillWrite, onDone: (PhoneSkillInstallResult) -> Unit) {
          val origin = capturePhoneSkillOrigin()?.let(write::bindSaveOrigin)
-@@ -416,6 +768,19 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+@@ -416,6 +782,19 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                      PhoneSkillBundleInstaller.Result.Refused.CONFLICT -> PhoneSkillInstallResult.Refused.CONFLICT
                      PhoneSkillBundleInstaller.Result.Refused.IO, PhoneSkillBundleInstaller.Result.Refused.INVALID -> PhoneSkillInstallResult.Refused.IO
                  }
@@ -23891,7 +23909,7 @@ index 57e1916e0..d6df610d6 100644
              } finally {
                  // Physical completion precedes any UI callback. A permit already consumed is
                  // not proof of zero publication when the operation fails without a result.
-@@ -581,10 +946,15 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+@@ -581,10 +960,15 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                  p.start(env, if (storage) PhoneStorage.binds() else emptyList(), safe, phone, direct.requested, direct.failed, searchOverlay, authOverlay, speechOverlay,
                      tawcEngine = tawc.saved == true, tawcFailed = tawc.failed) { actualDirect ->
                      // SafeMode.prepare writes its own briefing; leave the original home untouched.
@@ -130958,7 +130976,7 @@ index 000000000..c7435eed1
 +  }
 +}
 diff --git a/app/lib/phone/phone_channel.dart b/app/lib/phone/phone_channel.dart
-index 61789e5dc..79159961b 100644
+index 61789e5dc..712a6570c 100644
 --- a/app/lib/phone/phone_channel.dart
 +++ b/app/lib/phone/phone_channel.dart
 @@ -8,6 +8,8 @@ import 'dart:async';
@@ -131130,7 +131148,7 @@ index 61789e5dc..79159961b 100644
  
    final MethodChannel _methods;
    final EventChannel _events;
-@@ -1355,8 +1423,202 @@ class PhoneChannel {
+@@ -1355,8 +1423,205 @@ class PhoneChannel {
      return controller.stream.map(PhonePreviewFrame.parse);
    }
  
@@ -131273,6 +131291,9 @@ index 61789e5dc..79159961b 100644
 +  /// 引擎闸门回执：这一段真的念完了，让引擎放行下一段。
 +  Future<void> kkGateAck() async => await _methods.invokeMethod<void>('kkGateAck');
 +
++  /// 闸门兜底：引擎在等、但没人开始念（通话中/页面不在/朗读失败）就放行。
++  Future<void> kkGateAckIfIdle() async => await _methods.invokeMethod<void>('kkGateAckIfIdle');
++
 +  /// 「流式回复」开关：写入偏好并让 App 重写 AGENTS.md 里的规则段。
 +  Future<bool> streamingRepliesSet(bool on) async =>
 +      await _methods.invokeMethod<bool>('streamingRepliesSet', {'on': on}) ?? false;
@@ -131333,7 +131354,7 @@ index 61789e5dc..79159961b 100644
    Future<PhoneSkillReply> openSkillDraft(PhoneSkillCandidate candidate, {required bool confirmed}) =>
        _skillReply('skillDraft', {'action': 'open', 'taskId': candidate.taskId,
          'generation': candidate.generation, 'confirmed': confirmed});
-@@ -1391,6 +1653,87 @@ class PhoneChannel {
+@@ -1391,6 +1656,87 @@ class PhoneChannel {
      }
    }
  
@@ -133795,10 +133816,16 @@ index 2b839a953..4552215a7 100644
    void _close(SpeechOutEvent event) {
      if (_ended) return;
 diff --git a/app/lib/speech/read_aloud.dart b/app/lib/speech/read_aloud.dart
-index 580c9dc24..850b84dc7 100644
+index 580c9dc24..f04c13624 100644
 --- a/app/lib/speech/read_aloud.dart
 +++ b/app/lib/speech/read_aloud.dart
-@@ -12,6 +12,7 @@ import 'deepseek_speech.dart';
+@@ -7,11 +7,13 @@ import 'dart:async';
+ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ 
+ import '../companion/companion_voice.dart';
++import '../phone/phone_channel.dart';
+ import '../companion/companion_voice_source.dart';
+ import 'deepseek_speech.dart';
  import 'speech_audio.dart';
  import 'speech_out.dart';
  import 'speech_settings.dart';
@@ -133806,7 +133833,26 @@ index 580c9dc24..850b84dc7 100644
  
  enum ReadAloudPhase { idle, loading, playing }
  
-@@ -50,6 +51,11 @@ class ReadAloudController extends Notifier<ReadAloudState> {
+@@ -32,9 +34,18 @@ class ReadAloudController extends Notifier<ReadAloudState> {
+   int _run = 0;
+   StreamSubscription<SpeechOutEvent>? _sub;
+ 
++  Timer? _gate;
++
+   @override
+   ReadAloudState build() {
++    // 引擎闸门的兜底：不停问一次「有没有人在等、但没人念」。
++    // 通话中、页面不在、朗读失败时，靠它放行，不然引擎会干等。
++    _gate ??= Timer.periodic(const Duration(milliseconds: 200), (_) {
++      unawaited(PhoneChannel().kkGateAckIfIdle());
++    });
+     ref.onDispose(() {
++      _gate?.cancel();
++      _gate = null;
+       _out?.stop();
+       unawaited(_sub?.cancel());
+     });
+@@ -50,6 +61,11 @@ class ReadAloudController extends Notifier<ReadAloudState> {
      // Keys and tokens were masked by the caller (readAloudReply).
      final text = speakable(markdown);
      if (text.isEmpty) {
@@ -133818,7 +133864,7 @@ index 580c9dc24..850b84dc7 100644
        onError?.call(const DeepSeekSpeechError(DeepSeekSpeechFailure.rejected));
        return;
      }
-@@ -58,6 +64,7 @@ class ReadAloudController extends Notifier<ReadAloudState> {
+@@ -58,6 +74,7 @@ class ReadAloudController extends Notifier<ReadAloudState> {
      // The chosen voice, once the settings have been read (never a guess).
      final settings = await ref.read(speechVoiceSettingsProvider.notifier).ready();
      if (run != _run || !ref.mounted) return;
@@ -133826,7 +133872,7 @@ index 580c9dc24..850b84dc7 100644
      final speaker = ref.read(speechSpeakerProvider);
      if (settings.source != CompanionVoiceSource.deepseek && !await speaker.ready(settings)) {
        if (run != _run || !ref.mounted) return;
-@@ -78,11 +85,16 @@ class ReadAloudController extends Notifier<ReadAloudState> {
+@@ -78,11 +95,16 @@ class ReadAloudController extends Notifier<ReadAloudState> {
        if (!identical(_out, out)) return;
        switch (event) {
          case SpeechOutStarted():
@@ -133845,7 +133891,7 @@ index 580c9dc24..850b84dc7 100644
            onError?.call(error);
          case SpeechOutLevel():
            break;
-@@ -93,11 +105,18 @@ class ReadAloudController extends Notifier<ReadAloudState> {
+@@ -93,11 +115,18 @@ class ReadAloudController extends Notifier<ReadAloudState> {
        ..finish();
    }
  
@@ -133865,7 +133911,7 @@ index 580c9dc24..850b84dc7 100644
      state = const ReadAloudState();
    }
  
-@@ -117,7 +136,10 @@ class ReadAloudController extends Notifier<ReadAloudState> {
+@@ -117,7 +146,10 @@ class ReadAloudController extends Notifier<ReadAloudState> {
      unawaited(_sub?.cancel());
      _sub = null;
      out?.stop();
