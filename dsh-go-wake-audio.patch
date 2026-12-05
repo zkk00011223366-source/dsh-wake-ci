@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Sat, 05 Dec 2026 15:06:33 +0800
+Date: Sat, 05 Dec 2026 16:14:37 +0800
 Subject: [PATCH] kongkong private build
 
- runtime/tests/bridge-speech-gate.test.mjs          |  213 ++
+ runtime/tests/bridge-speech-gate.test.mjs          |  272 ++
  tooling/build-wake-apk.sh                          |   68 +
- 567 files changed, 46546 insertions(+), 3027 deletions(-)
+ 569 files changed, 46979 insertions(+), 3034 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a0..3e877c7ee 100644
@@ -24109,6 +24109,25 @@ index ed18339af..a705bf448 100644
  
          fun wav(pcm: ByteArray): ByteArray {
              val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/speech/PcmStream.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/speech/PcmStream.kt
+index 4cdda089c..dfa7dec8f 100644
+--- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/speech/PcmStream.kt
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/speech/PcmStream.kt
+@@ -191,9 +191,13 @@ class PcmStream(
+                 }
+                 // Ended: wait until the last written sample has played (head position counts frames).
+                 val deadline = System.nanoTime() + (frames * 1000 / rate + 1500) * 1_000_000
+-                while (!stopped && t.playbackHeadPosition.toLong() and 0xFFFFFFFFL < frames && System.nanoTime() < deadline) {
++                fun drained() = (t.playbackHeadPosition.toLong() and 0xFFFFFFFFL) >= frames
++                while (!stopped && !drained() && System.nanoTime() < deadline) {
+                     Thread.sleep(20)
+                 }
++                if (!stopped && !drained()) failed = "playback drain timed out"
++            } else if (!stopped && failed == null) {
++                failed = "no audio frames"
+             }
+         } catch (_: InterruptedException) {
+             stopped = true
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/speech/SpeechPlugin.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/speech/SpeechPlugin.kt
 index f5a0b8ad0..6419bc99d 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/speech/SpeechPlugin.kt
@@ -24207,10 +24226,10 @@ index f5a0b8ad0..6419bc99d 100644
          val request = focus ?: return
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/speech/SpeechReceiptStore.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/speech/SpeechReceiptStore.kt
 new file mode 100644
-index 000000000..4defc46ce
+index 000000000..57c1e14c9
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/speech/SpeechReceiptStore.kt
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,94 @@
 +package io.github.ccch1mneyyy.dsh_app.speech
 +
 +import android.content.Context
@@ -24235,7 +24254,7 @@ index 000000000..4defc46ce
 +        val id = call.argument<String>("ownerId")?.takeIf { ids.matches(it) } ?: return false
 +        val session = call.argument<String>("sessionId")?.takeIf { ids.matches(it) } ?: return false
 +        val runtime = RuntimeController.get(context)
-+        if (op == "claim") {
++        val o = if (op == "claim") {
 +            val mode = call.argument<String>("mode")?.takeIf { it == "call" || it == "chat" } ?: return false
 +            val origin = runtime.capturePhoneSkillOrigin() ?: return false
 +            val root = origin.root.canonicalFile
@@ -24244,10 +24263,8 @@ index 000000000..4defc46ce
 +            val request = call.argument<String>("requestId")?.takeIf { it.isNotBlank() && it.length <= 256 }
 +            val turn = call.argument<Number>("turn")?.toInt()
 +            if (mode == "call" && request == null && turn == null) return false
-+            currentId = id
-+            owner = Owner(session, id, mode, System.currentTimeMillis(), origin, dir, request, turn)
-+        }
-+        val o = owner?.takeIf { currentId == id && it.id == id && it.session == session } ?: return false
++            Owner(session, id, mode, System.currentTimeMillis(), origin, dir, request, turn)
++        } else owner?.takeIf { currentId == id && it.id == id && it.session == session } ?: return false
 +        if (op == "release") {
 +            release(if (call.argument<String>("released") == "disabled") "disabled" else "interrupted")
 +            return true
@@ -24274,6 +24291,12 @@ index 000000000..4defc46ce
 +            else -> return false
 +        }
 +        SafeMode.writeAtomic(target, SafeMode.json(fields))
++        if (op == "claim") {
++            // Until the rename succeeds the old owner is still authoritative.
++            // Its renewal/receipt must survive a failed replacement claim.
++            currentId = id
++            owner = o
++        }
 +        return true
 +    }
 +
@@ -134629,14 +134652,16 @@ index b8918b40e..a6630f90c 100644
    void _close(SpeechOutEvent last) {
 diff --git a/app/lib/speech/speech_receipt.dart b/app/lib/speech/speech_receipt.dart
 new file mode 100644
-index 000000000..33aa51636
+index 000000000..7b1a7d81f
 --- /dev/null
 +++ b/app/lib/speech/speech_receipt.dart
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,98 @@
 +import 'dart:async';
 +import 'dart:math';
 +
 +import 'package:flutter/services.dart';
++
++import '../voice/wake_word.dart' show diagWake;
 +
 +/// One owner generation, never reused after a settings/session/lifecycle switch.
 +/// An unowned or stale result is never reassigned to whichever segment is playing now.
@@ -134645,13 +134670,22 @@ index 000000000..33aa51636
 +    ready = _send('claim').timeout(const Duration(seconds: 1), onTimeout: () => false);
 +    unawaited(
 +      ready.then((published) {
-+        if (!published) close(disabled: true);
++        if (!published) close(); // Failure is not consent to disable gating.
 +      }),
 +    );
 +    _heartbeat = Timer.periodic(const Duration(seconds: 4), (_) => unawaited(_send('renew')));
 +  }
 +
 +  late final Future<bool> ready;
++
++  /// A cached initial claim isn't proof that this generation still owns the
++  /// native store (engine restart, another reader). Check beside each send.
++  Future<bool> confirm() async {
++    if (_closed || !await ready || _closed) return false;
++    final ok = await _send('renew').timeout(const Duration(seconds: 1), onTimeout: () => false);
++    if (!ok) close();
++    return ok && !_closed;
++  }
 +  final String sessionId, mode;
 +  final String? requestId;
 +  int? turn;
@@ -134668,8 +134702,9 @@ index 000000000..33aa51636
 +  final _reported = <int>{};
 +
 +  Future<bool> _send(String op, {int? seq, String? outcome, String? released}) async {
++    bool ok = false;
 +    try {
-+      return await _channel.invokeMethod<bool>('speechGate', {
++      ok = await _channel.invokeMethod<bool>('speechGate', {
 +            'op': op,
 +            'sessionId': sessionId,
 +            'ownerId': ownerId,
@@ -134681,10 +134716,15 @@ index 000000000..33aa51636
 +            'turn': ?turn,
 +          }) ??
 +          false;
++      return ok;
 +    } on PlatformException {
 +      return false;
 +    } on MissingPluginException {
 +      return false;
++    } finally {
++      if (op != 'renew' || !ok) {
++        diagWake('speech-gate $mode $op ok=$ok seq=${seq ?? '-'} state=${outcome ?? released ?? '-'}');
++      }
 +    }
 +  }
 +
@@ -134692,17 +134732,19 @@ index 000000000..33aa51636
 +
 +  void record(int seq, String outcome) {
 +    if (_closed || seq <= 0 || !_reported.add(seq)) return;
-+    unawaited(
-+      _send(
-+        'receipt',
-+        seq: seq,
-+        outcome: switch (outcome) {
-+          'spoken' => 'done',
-+          'interrupted' => 'interrupted',
-+          _ => 'skipped',
-+        },
-+      ).then((_) {}),
-+    );
++    unawaited(_publishReceipt(seq, switch (outcome) {
++      'spoken' => 'done', 'interrupted' => 'interrupted', _ => 'skipped',
++    }));
++  }
++
++  Future<void> _publishReceipt(int seq, String outcome) async {
++    // Same captured generation, seq and outcome on every attempt. Never
++    // replay speech, reclaim the owner, or substitute a different result.
++    for (final delay in [0, 100, 400]) {
++      if (delay != 0) await Future<void>.delayed(Duration(milliseconds: delay));
++      if (_closed) return;
++      if (await _send('receipt', seq: seq, outcome: outcome)) return;
++    }
 +  }
 +
 +  void close({bool disabled = false}) {
@@ -134713,7 +134755,7 @@ index 000000000..33aa51636
 +  }
 +}
 diff --git a/app/lib/speech/speech_settings.dart b/app/lib/speech/speech_settings.dart
-index 7dfbb157b..aa2e0c90c 100644
+index 7dfbb157b..3db5ab11b 100644
 --- a/app/lib/speech/speech_settings.dart
 +++ b/app/lib/speech/speech_settings.dart
 @@ -8,6 +8,9 @@ import 'dart:convert';
@@ -134726,7 +134768,7 @@ index 7dfbb157b..aa2e0c90c 100644
  import '../companion/companion_voice_source.dart';
  import '../secrets/secure_storage.dart';
  import '../state/android_features.dart';
-@@ -31,6 +34,99 @@ class SpeechVoiceSettingsController extends VoiceOutputSettingsController {
+@@ -31,6 +34,111 @@ class SpeechVoiceSettingsController extends VoiceOutputSettingsController {
    CompanionVoiceSettings get defaults => const CompanionVoiceSettings(source: CompanionVoiceSource.deepseek);
  }
  
@@ -134737,9 +134779,13 @@ index 7dfbb157b..aa2e0c90c 100644
 +const speechAutoReadOverrideKey = 'speech_auto_read_override';
 +
 +class AutoReadRepliesController extends Notifier<bool> {
++  Future<void>? _restoring;
++  Future<void> get restored => _restoring ?? Future<void>.value();
++  int _revision = 0;
++
 +  @override
 +  bool build() {
-+    unawaited(_restore());
++    _restoring = _restore();
 +    watchExternalChanges();
 +    return false;
 +  }
@@ -134751,9 +134797,10 @@ index 7dfbb157b..aa2e0c90c 100644
 +  bool _writing = false;
 +
 +  Future<void> _restore() async {
++    final revision = _revision;
 +    final prefs = await SharedPreferences.getInstance();
 +    await prefs.reload();
-+    state = _effective(prefs);
++    if (ref.mounted && revision == _revision) state = _effective(prefs);
 +  }
 +
 +  /// 机主设的是默认值；模型可以用覆盖临时改。
@@ -134780,6 +134827,7 @@ index 7dfbb157b..aa2e0c90c 100644
 +  }
 +
 +  Future<void> set(bool on) async {
++    _revision++;
 +    state = on;
 +    _writing = true;
 +    try {
@@ -134801,19 +134849,25 @@ index 7dfbb157b..aa2e0c90c 100644
 +    NotifierProvider<StreamingRepliesController, bool>(StreamingRepliesController.new);
 +
 +class StreamingRepliesController extends Notifier<bool> {
++  Future<void>? _restoring;
++  Future<void> get restored => _restoring ?? Future<void>.value();
++  int _revision = 0;
++
 +  @override
 +  bool build() {
-+    unawaited(_restore());
++    _restoring = _restore();
 +    return false;
 +  }
 +
 +  Future<void> _restore() async {
++    final revision = _revision;
 +    final prefs = await SharedPreferences.getInstance();
 +    await prefs.reload();
-+    if (ref.mounted) state = prefs.getBool(speechStreamingKey) ?? false;
++    if (ref.mounted && revision == _revision) state = prefs.getBool(speechStreamingKey) ?? false;
 +  }
 +
 +  Future<void> set(bool on) async {
++    _revision++;
 +    state = on;
 +    final prefs = await SharedPreferences.getInstance();
 +    await prefs.setBool(speechStreamingKey, on);
@@ -134826,7 +134880,7 @@ index 7dfbb157b..aa2e0c90c 100644
  final speechVoiceSettingsProvider = NotifierProvider<SpeechVoiceSettingsController, CompanionVoiceSettings?>(
    SpeechVoiceSettingsController.new,
  );
-@@ -143,6 +239,7 @@ class CallSettings {
+@@ -143,6 +251,7 @@ class CallSettings {
      this.cue = true,
      this.visual = CallVisual.glass,
      this.pause = CallPause.normal,
@@ -134834,7 +134888,7 @@ index 7dfbb157b..aa2e0c90c 100644
    });
  
    /// Speaking over her stops her (else what is said while she talks is ignored).
-@@ -167,6 +264,10 @@ class CallSettings {
+@@ -167,6 +276,10 @@ class CallSettings {
    /// How long a pause ends what the person says.
    final CallPause pause;
  
@@ -134845,7 +134899,7 @@ index 7dfbb157b..aa2e0c90c 100644
    CallSettings copyWith({
      bool? bargeIn,
      bool? spoken,
-@@ -176,6 +277,7 @@ class CallSettings {
+@@ -176,6 +289,7 @@ class CallSettings {
      bool? cue,
      CallVisual? visual,
      CallPause? pause,
@@ -134853,7 +134907,7 @@ index 7dfbb157b..aa2e0c90c 100644
    }) => CallSettings(
      bargeIn: bargeIn ?? this.bargeIn,
      spoken: spoken ?? this.spoken,
-@@ -185,6 +287,7 @@ class CallSettings {
+@@ -185,6 +299,7 @@ class CallSettings {
      cue: cue ?? this.cue,
      visual: visual ?? this.visual,
      pause: pause ?? this.pause,
@@ -134861,7 +134915,7 @@ index 7dfbb157b..aa2e0c90c 100644
    );
  }
  
-@@ -213,6 +316,7 @@ class CallSettingsController extends Notifier<CallSettings> {
+@@ -213,6 +328,7 @@ class CallSettingsController extends Notifier<CallSettings> {
          cue: json['cue'] != false,
          visual: CallVisual.values.asNameMap()[json['visual']] ?? CallVisual.glass,
          pause: CallPause.values.asNameMap()[json['pause']] ?? CallPause.normal,
@@ -134869,7 +134923,7 @@ index 7dfbb157b..aa2e0c90c 100644
        );
      } on Object {
        // Defaults for this run.
-@@ -253,6 +357,7 @@ class CallSettingsController extends Notifier<CallSettings> {
+@@ -253,6 +369,7 @@ class CallSettingsController extends Notifier<CallSettings> {
          'cue': next.cue,
          'visual': next.visual.name,
          'pause': next.pause.name,
@@ -136675,7 +136729,7 @@ index 0702d0aed..bde4c2c38 100644
    }
    return rows;
 diff --git a/app/lib/ui/chat/chat_screen.dart b/app/lib/ui/chat/chat_screen.dart
-index 46d2fd320..fae692f7e 100644
+index 46d2fd320..0a38b6c5a 100644
 --- a/app/lib/ui/chat/chat_screen.dart
 +++ b/app/lib/ui/chat/chat_screen.dart
 @@ -14,11 +14,14 @@ import 'package:flutter/services.dart';
@@ -136741,7 +136795,20 @@ index 46d2fd320..fae692f7e 100644
      if (state == AppLifecycleState.resumed) _scheduleInteraction();
    }
  
-@@ -366,6 +384,32 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -311,7 +329,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+     try {
+       // No ordinary input, quote or attachments are consumed. Queue rather than
+       // steer an existing turn; the final predicate runs beside client.prompt.
+-      ok = await chat.send(prepared.text, mode: SendMode.queue, deliveryAllowed: () => _phoneSkillCurrent(prepared));
++      if (await _admitChatSend(prepared.origin.sessionId) && _phoneSkillCurrent(prepared)) {
++        final gate = _deliveryFence(prepared.origin.sessionId);
++        ok = await chat.send(prepared.text, mode: SendMode.queue,
++            deliveryAllowed: () => _phoneSkillCurrent(prepared) && gate());
++      }
+     } finally {
+       if (!ok) unawaited(prepared.discard());
+       if (mounted) {
+@@ -366,6 +388,32 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      WidgetsBinding.instance.addObserver(this);
      _scheduleInteraction();
      ref.listenManual(currentSessionProvider, (_, _) => _scheduleInteraction());
@@ -136774,7 +136841,7 @@ index 46d2fd320..fae692f7e 100644
      _voice = VoiceInputController(
        input: _input,
        bridge: ref.read(voiceBridgeProvider),
-@@ -418,12 +462,24 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -418,12 +466,26 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      _showDraft(ref.read(draftStoreProvider).drafts[_draftKey]);
      _input.addListener(_resetSlashDismissal);
      _input.addListener(_saveDraft);
@@ -136795,11 +136862,13 @@ index 46d2fd320..fae692f7e 100644
        _switchDraft(next);
      });
      ref.listenManual(activeConnectionProvider.select((c) => c.value?.client), (_, _) {
-+      _watchAutoRead(ref.read(currentSessionProvider));
++      // Reconnecting this host is not a switch to a different conversation.
++      // Keep the FIFO, live row keys and last durable seq across resync.
++      _syncChatLease();
        _dropPreparedPhoneSkill();
        _draftScope = Object();
        if (_creating != null || _syncWait != null) {
-@@ -530,8 +586,117 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -530,8 +592,197 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      return size.width < WindowClass.mediumMin && size.height >= WindowClass.compactHeight;
    }
  
@@ -136811,6 +136880,7 @@ index 46d2fd320..fae692f7e 100644
 +  SpokenWait? _spokenGate;
 +  int _baselineSeq = 0;
 +  bool _haveSnapshot = false;
++  Completer<bool> _snapshotReady = Completer<bool>();
 +  final _ignored = <String>{};
 +
 +  SpeechLease? _lease;
@@ -136819,26 +136889,105 @@ index 46d2fd320..fae692f7e 100644
 +    _syncChatLease();
 +  }
 +
-+  void _syncChatLease() {
++  Timer? _leaseGrace;
++  static const _transientGrace = Duration(seconds: 6);
++
++  bool get _readerRequested => ref.read(streamingRepliesProvider) && ref.read(autoReadRepliesProvider) &&
++      !ref.read(localRuntimeProvider).status.inSafeMode;
++
++  void _closeChatLease({bool disabled = false}) {
++    _leaseGrace?.cancel();
++    _leaseGrace = null;
++    _lease?.close(disabled: disabled);
++    _lease = null;
++  }
++
++  void _syncChatLease({bool retry = false}) {
 +    final sid = _autoReadSid;
 +    final lifecycle = WidgetsBinding.instance.lifecycleState;
-+    final eligible = _haveSnapshot && sid != null && ref.read(currentSessionProvider) == sid &&
-+        _routeCurrent && (lifecycle == null || lifecycle == AppLifecycleState.resumed) &&
-+        ref.read(activeHostProvider).isLocal && ref.read(activeConnectionProvider).asData?.value?.isLocal == true &&
-+        ref.read(chatProvider(sid)).controlReady && ref.read(streamingRepliesProvider) &&
-+        ref.read(autoReadRepliesProvider) && !ActiveCall.hasLiveCall &&
-+        ref.read(operatingSystemProvider) == 'android';
-+    if (!eligible) {
-+      _lease?.close(disabled: !ref.read(streamingRepliesProvider) || !ref.read(autoReadRepliesProvider));
-+      _lease = null;
-+    } else {
-+      _lease ??= SpeechLease(sid, 'chat');
++    final link = ref.read(activeConnectionProvider).asData?.value;
++    if (sid == null || ref.read(currentSessionProvider) != sid || !ref.read(activeHostProvider).isLocal ||
++        link?.isLocal == false || !_readerRequested || ActiveCall.hasLiveCall ||
++        ref.read(operatingSystemProvider) != 'android' || lifecycle == AppLifecycleState.detached) {
++      _closeChatLease(disabled: !_readerRequested);
++      return;
 +    }
++    final state = ref.read(chatProvider(sid));
++    final steady = _routeCurrent && (lifecycle == null || lifecycle == AppLifecycleState.resumed) &&
++        link != null && state.controlReady && !state.loading && _haveSnapshot;
++    if (!steady) {
++      final owner = _lease;
++      if (owner != null && !owner.closed) {
++        _leaseGrace ??= Timer(_transientGrace, () {
++          _leaseGrace = null;
++          if (identical(_lease, owner)) _closeChatLease();
++        });
++      }
++      return;
++    }
++    _leaseGrace?.cancel();
++    _leaseGrace = null;
++    if (_lease == null || (retry && _lease!.closed)) _lease = SpeechLease(sid, 'chat');
++  }
++
++  /// ChatController checks this beside client.prompt, after any attachment
++  /// staging or stop RPC. A new owner never inherits the old send permit.
++  bool Function() _deliveryFence(String sid) {
++    final owner = _lease;
++    final host = ref.read(activeHostProvider);
++    final wasInCall = ActiveCall.hasLiveCall;
++    return () {
++      if (!mounted || ref.read(currentSessionProvider) != sid || sid != _autoReadSid ||
++          ref.read(activeHostProvider) != host || wasInCall != ActiveCall.hasLiveCall) return false;
++      if (ref.read(operatingSystemProvider) != 'android' || !host.isLocal || !_readerRequested || wasInCall) {
++        return true;
++      }
++      return owner != null && !owner.closed && identical(_lease, owner);
++    };
++  }
++
++  Future<bool> _admitChatSend(String sid) async {
++    if (!mounted) return false;
++    final host = ref.read(activeHostProvider);
++    final queue = _textQueue;
++    final wasInCall = ActiveCall.hasLiveCall;
++    bool current() => mounted && ref.read(currentSessionProvider) == sid && sid == _autoReadSid &&
++        ref.read(activeHostProvider) == host && identical(queue, _textQueue) && wasInCall == ActiveCall.hasLiveCall;
++    if (!current()) return false;
++    if (ref.read(operatingSystemProvider) != 'android' || !host.isLocal || wasInCall ||
++        ref.read(localRuntimeProvider).status.inSafeMode) return true;
++    try {
++      await Future.wait([ref.read(streamingRepliesProvider.notifier).restored,
++          ref.read(autoReadRepliesProvider.notifier).restored]).timeout(const Duration(seconds: 2));
++    } catch (_) {
++      if (current()) _composerToast(appL10n.stateSendFailed);
++      return false;
++    }
++    if (!current()) return false;
++    if (!_readerRequested || ActiveCall.hasLiveCall) return true;
++    var state = ref.read(chatProvider(sid));
++    if (!_haveSnapshot && !state.loading && state.controlReady) _collectAutoRead(state);
++    if (!_haveSnapshot) {
++      await _snapshotReady.future.timeout(const Duration(seconds: 4), onTimeout: () => false);
++      if (!current()) return false;
++      if (!_readerRequested) return true;
++      state = ref.read(chatProvider(sid));
++    }
++    _syncChatLease(retry: true);
++    final owner = _lease;
++    final ok = owner != null && !state.loading && state.controlReady && await owner.confirm();
++    if (!current()) return false;
++    if (!_readerRequested) return true;
++    if (ok && identical(owner, _lease) && !owner.closed) return true;
++    diagWake('speech-gate chat send-held snapshot=$_haveSnapshot published=$ok');
++    _composerToast('${appL10n.stateSendFailed} · ${appL10n.speechReadFailed}');
++    return false;
 +  }
 +
 +  void _watchAutoRead(String? sid) {
-+    _lease?.close();
-+    _lease = null;
++    if (!_snapshotReady.isCompleted) _snapshotReady.complete(false);
++    _snapshotReady = Completer<bool>();
++    _closeChatLease();
 +    _autoReadSub?.close();
 +    final old = _textQueue;
 +    if (old != null) _reader?.closeTextSession(old);
@@ -136858,12 +137007,12 @@ index 46d2fd320..fae692f7e 100644
 +    final queue = _textQueue;
 +    if (queue == null) return;
 +    if (state.loading || !state.controlReady) {
-+      _lease?.close();
-+      _lease = null;
++      _syncChatLease();
 +      return;
 +    }
 +    final initial = !_haveSnapshot;
 +    _haveSnapshot = true;
++    if (!_snapshotReady.isCompleted) _snapshotReady.complete(true);
 +    _syncChatLease();
 +    final enabled = ref.read(autoReadRepliesProvider) && !ActiveCall.hasLiveCall;
 +    // Ordered durable seqs distinguish a newly appended row from older pagination.
@@ -136906,8 +137055,8 @@ index 46d2fd320..fae692f7e 100644
    @override
    void dispose() {
 +    ActiveCall.instance.removeListener(_onCallOwnership);
-+    _lease?.close();
-+    _lease = null;
++    if (!_snapshotReady.isCompleted) _snapshotReady.complete(false);
++    _closeChatLease();
 +    final queue = _textQueue;
 +    if (queue != null) _reader?.closeTextSession(queue);
 +    // 只清自己设的那个：切会话时新页面可能已经先设好，别把它的闸门清掉。
@@ -136917,17 +137066,36 @@ index 46d2fd320..fae692f7e 100644
      _toTop?.dispose();
      _dropPreparedPhoneSkill();
      WidgetsBinding.instance.removeObserver(this);
-@@ -758,6 +923,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -758,6 +1009,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
          if (mounted && identical(_syncWait, wait)) setState(() => _syncWait = null);
        }
      }
-+    // A newly created chat can send immediately. Publish its eligible lease
-+    // before dispatch, without making ordinary replies depend on storage.
-+    await _lease?.ready;
++    if (!await _admitChatSend(sessionId)) return;
      // Creation/model application can also await while the composer is edited,
      // even when the session's baseline is already available on return.
      if (!ownsDraft() ||
-@@ -1072,6 +1240,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -785,7 +1037,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+             current.openApproval == null) {
+       ok = await chat.answer(request, [QuestionAnswer(request.questions.single.id, custom: text)]);
+     } else {
+-      ok = await chat.send(text, attachments: drafts, mode: mode);
++      ok = await chat.send(text, attachments: drafts, mode: mode,
++          deliveryAllowed: _deliveryFence(sessionId));
+       // A generation request, counted on top of its turn.
+       if (ok && generate != null && mounted) ref.read(usageStatsProvider.notifier).count(UsageCount.gen);
+     }
+@@ -832,7 +1085,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+   Future<void> _resend(String sessionId, String text, List<DraftAttachment> images) async {
+     final client = ref.read(activeConnectionProvider).value?.client;
+     if (client == null) return;
+-    final ok = await ref.read(chatProvider(sessionId).notifier).send(text, attachments: images);
++    final ok = await _admitChatSend(sessionId) && _sameHost(client) &&
++        await ref.read(chatProvider(sessionId).notifier).send(text, attachments: images,
++            deliveryAllowed: _deliveryFence(sessionId));
+     if (ok || !_sameHost(client)) return;
+     final (:quote, :body) = splitQuote(text);
+     _giveBack(sessionId, quote == null ? text : body, images, quote: quote);
+@@ -1072,6 +1327,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
          if (ownsDraft() && mounted) await _startCall(ownsDraft);
          return;
        }
@@ -136938,7 +137106,18 @@ index 46d2fd320..fae692f7e 100644
        if (choice is GenerateChoice) {
          if (ownsDraft()) _enterGenerate();
          return;
-@@ -1474,33 +1646,94 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1309,7 +1568,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+       final text = catalog.resolve(params.model, params.kind) == null ? null : params.tryMessage(prompt).text;
+       if (text != null) {
+         HapticFeedback.selectionClick();
+-        await ref.read(chatProvider(sessionId).notifier).send(text);
++        if (await _admitChatSend(sessionId)) {
++          await ref.read(chatProvider(sessionId).notifier).send(text, deliveryAllowed: _deliveryFence(sessionId));
++        }
+         return;
+       }
+     }
+@@ -1474,33 +1735,94 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      showUsageSheet(context, sessionId: sessionId, model: model);
    }
  
@@ -137041,7 +137220,7 @@ index 46d2fd320..fae692f7e 100644
      );
    }
  
-@@ -2176,6 +2409,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -2176,6 +2498,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                                        strip: false,
                                      ),
                                    ),
@@ -147172,25 +147351,37 @@ index 000000000..bb2746dfd
 +}
 diff --git a/app/test/chat/auto_read_history_test.dart b/app/test/chat/auto_read_history_test.dart
 new file mode 100644
-index 000000000..84825653e
+index 000000000..a14637fed
 --- /dev/null
 +++ b/app/test/chat/auto_read_history_test.dart
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,275 @@
 +import 'dart:async';
 +
 +import 'package:dsh_app/speech/chat_speech_gate.dart';
++import 'package:shared_preferences/shared_preferences.dart';
 +import 'package:dsh_app/speech/read_aloud.dart';
 +import 'package:dsh_app/speech/speech_settings.dart';
 +import 'package:dsh_app/speech/text_playback_queue.dart';
 +import 'package:dsh_app/state/chat_state.dart';
++import 'package:dsh_app/state/connection_state.dart';
 +import 'package:dsh_app/state/android_features.dart';
-+import 'package:flutter/material.dart' show SizedBox;
++import 'package:flutter/material.dart' show AppLifecycleState, SizedBox, TextField;
++import 'package:flutter_riverpod/flutter_riverpod.dart';
++import 'package:dsh_app/state/sessions_state.dart';
 +import 'package:dsh_app/ui/chat/chat_screen.dart';
 +import 'package:flutter/services.dart';
 +import 'package:flutter_test/flutter_test.dart';
 +
 +import 'support/harness.dart';
 +import 'support/sample_chat.dart';
++
++final _link = NotifierProvider<_Link, HostConnection?>(_Link.new);
++
++class _Link extends Notifier<HostConnection?> {
++  @override
++  HostConnection? build() => fakeConnection;
++  void update(HostConnection? next) => state = next;
++}
 +
 +class _AutoReadOn extends AutoReadRepliesController {
 +  @override
@@ -147219,6 +147410,130 @@ index 000000000..84825653e
 +}
 +
 +void main() {
++  test('saved gate settings finish restoring, but cannot undo a rapid explicit off', () async {
++    TestWidgetsFlutterBinding.ensureInitialized();
++    SharedPreferences.setMockInitialValues({speechStreamingKey: true, speechAutoReadKey: true});
++    const phone = MethodChannel('dsh/phone');
++    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
++    const secure = MethodChannel('plugins.it_nomads.com/flutter_secure_storage');
++    messenger.setMockMethodCallHandler(secure, (_) async => null);
++    addTearDown(() => messenger.setMockMethodCallHandler(secure, null));
++    messenger.setMockMethodCallHandler(phone, (_) async => true);
++    addTearDown(() => messenger.setMockMethodCallHandler(phone, null));
++    final first = ProviderContainer();
++    addTearDown(first.dispose);
++    await Future.wait([first.read(streamingRepliesProvider.notifier).restored,
++        first.read(autoReadRepliesProvider.notifier).restored]);
++    expect(first.read(streamingRepliesProvider), isTrue);
++    expect(first.read(autoReadRepliesProvider), isTrue);
++    final next = ProviderContainer();
++    addTearDown(next.dispose);
++    final stream = next.read(streamingRepliesProvider.notifier);
++    final auto = next.read(autoReadRepliesProvider.notifier);
++    await Future.wait([stream.set(false), auto.set(false), stream.restored, auto.restored]);
++    expect(next.read(streamingRepliesProvider), isFalse);
++    expect(next.read(autoReadRepliesProvider), isFalse);
++  });
++
++  testWidgets('a newly created chat keeps its unsent draft until a published claim', (tester) async {
++    usePhoneView(tester);
++    mockClipboard(tester);
++    final toggle = _StreamingSwitch();
++    final h = ChatHarness(created: 'fresh', states: {'fresh': const ChatState(loading: true)});
++    final messenger = tester.binding.defaultBinaryMessenger;
++    const channel = MethodChannel('dsh/speech');
++    var claims = 0;
++    var allow = false;
++    messenger.setMockMethodCallHandler(channel, (call) async {
++      if (call.method != 'speechGate') return null;
++      if (call.arguments['op'] == 'claim') { claims++; return allow; }
++      return true;
++    });
++    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
++    await tester.pumpWidget(testApp(const ChatScreen(), overrides: [...h.overrides,
++      operatingSystemProvider.overrideWithValue('android'),
++      autoReadRepliesProvider.overrideWith(_AutoReadOn.new),
++      streamingRepliesProvider.overrideWith(() => toggle),
++      readAloudProvider.overrideWith(_RecordingReader.new),
++    ]));
++    await pumpFrames(tester);
++    await toggle.set(true);
++    final input = find.byType(TextField);
++    await tester.enterText(input, 'first');
++    Future<void> send() async {
++      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
++      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
++      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
++      await pumpFrames(tester);
++    }
++    await send();
++    final chat = h.controllers['fresh']!;
++    expect(chat.sent, isEmpty);
++    expect(tester.widget<TextField>(input).controller!.text, 'first');
++    chat.emit(const ChatState(loading: false));
++    await pumpFrames(tester);
++    expect(claims, greaterThan(0));
++    expect(chat.sent, isEmpty);
++    allow = true;
++    await send();
++    expect(chat.sent, ['first']);
++    await tester.pumpWidget(const SizedBox.shrink());
++  });
++
++  testWidgets('consecutive sessions retain first committed paragraph across inactive focus and resync', (tester) async {
++    usePhoneView(tester);
++    mockClipboard(tester);
++    final toggle = _StreamingSwitch(), reader = _RecordingReader();
++    final h = ChatHarness(session: 'one');
++    final writes = <Map<dynamic, dynamic>>[];
++    const channel = MethodChannel('dsh/speech');
++    final messenger = tester.binding.defaultBinaryMessenger;
++    messenger.setMockMethodCallHandler(channel, (call) async {
++      if (call.method == 'speechGate') writes.add(call.arguments as Map);
++      return true;
++    });
++    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
++    await tester.pumpWidget(testApp(const ChatScreen(), overrides: [
++      ...h.overrides.where((o) => o.origin != activeConnectionProvider),
++      activeConnectionProvider.overrideWith((ref) => AsyncData(ref.watch(_link))),
++      operatingSystemProvider.overrideWithValue('android'),
++      autoReadRepliesProvider.overrideWith(_AutoReadOn.new),
++      streamingRepliesProvider.overrideWith(() => toggle),
++      readAloudProvider.overrideWith(() => reader),
++    ]));
++    await pumpFrames(tester);
++    final container = ProviderScope.containerOf(tester.element(find.byType(ChatScreen)));
++    await toggle.set(true);
++    for (final sid in ['one', 'two']) {
++      container.read(currentSessionProvider.notifier).select(sid);
++      await pumpFrames(tester);
++      final row = assistant(4, 'first-$sid');
++      final chat = h.controllers[sid]!;
++      await tester.enterText(find.byType(TextField), 'prompt-$sid');
++      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
++      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
++      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
++      await pumpFrames(tester);
++      expect(chat.sent, ['prompt-$sid']);
++      final done = reader.completions[row.key] = Completer<String>();
++      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
++      container.read(_link.notifier).update(null);
++      await tester.pump();
++      chat.emit(ChatState(items: [row], loading: false, syncing: true));
++      container.read(_link.notifier).update(fakeConnection);
++      await tester.pump();
++      chat.emit(ChatState(items: [row], loading: false));
++      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
++      done.complete('spoken');
++      await pumpFrames(tester);
++      final local = writes.where((w) => w['sessionId'] == sid);
++      expect(local.where((w) => w['op'] == 'claim'), hasLength(1));
++      expect(local.singleWhere((w) => w['op'] == 'receipt')['ownerId'], local.first['ownerId']);
++    }
++    expect(reader.played, ['first-one', 'first-two']);
++    await tester.pumpWidget(const SizedBox.shrink());
++  });
++
 +  testWidgets('only newly committed rows of this chat acknowledge the active lease', (tester) async {
 +    usePhoneView(tester);
 +    final messenger = tester.binding.defaultBinaryMessenger;
@@ -147315,6 +147630,82 @@ index 000000000..84825653e
 +    expect(outcome, 'spoken');
 +  });
 +}
+diff --git a/app/test/chat/session_creation_scope_test.dart b/app/test/chat/session_creation_scope_test.dart
+index 795bc011c..cefd2520c 100644
+--- a/app/test/chat/session_creation_scope_test.dart
++++ b/app/test/chat/session_creation_scope_test.dart
+@@ -6,6 +6,8 @@ import 'dart:io';
+ import 'package:dsh_app/l10n/l10n.dart';
+ import 'package:dsh_app/pets/pet_signals.dart';
+ import 'package:dsh_app/pets/pet_state.dart';
++import 'package:dsh_app/speech/speech_settings.dart';
++import 'package:dsh_app/state/android_features.dart';
+ import 'package:dsh_app/state/chat_state.dart';
+ import 'package:dsh_app/state/connection_state.dart';
+ import 'package:dsh_app/state/draft_store.dart';
+@@ -52,7 +54,8 @@ class _CreationHarness {
+   final _HeldSessions sessions;
+   final List<Override> overrides;
+ 
+-  static Future<_CreationHarness> start(WidgetTester tester, {ReplyHold? hold}) async {
++  static Future<_CreationHarness> start(WidgetTester tester, {ReplyHold? hold,
++      List<Override> extra = const []}) async {
+     usePhoneView(tester);
+     mockClipboard(tester);
+     final ui = ChatHarness();
+@@ -65,6 +68,7 @@ class _CreationHarness {
+             override.origin != sessionsProvider)
+           override,
+       sessionsProvider.overrideWith(() => sessions),
++      ...extra,
+     ];
+     late SyncHarness h;
+     await tester.runAsync(
+@@ -148,7 +152,43 @@ void _expectPrompt(_CreationHarness c, String sessionId, String text) {
+ }
+ 
+ void main() {
+-  setUp(() => SharedPreferences.setMockInitialValues({}));
++  setUp(() {
++    SharedPreferences.setMockInitialValues({});
++    const wake = MethodChannel('dsh/wake/events');
++    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
++    messenger.setMockMethodCallHandler(wake, (_) async => null);
++    addTearDown(() => messenger.setMockMethodCallHandler(wake, null));
++  });
++
++  testWidgets('restored streaming in a new local chat admits the first prompt RPC only after publication', (tester) async {
++    SharedPreferences.setMockInitialValues({speechStreamingKey: true, speechAutoReadKey: true});
++    const speech = MethodChannel('dsh/speech');
++    final messenger = tester.binding.defaultBinaryMessenger;
++    final claim = Completer<bool>();
++    final writes = <Map>[];
++    messenger.setMockMethodCallHandler(speech, (call) async {
++      if (call.method != 'speechGate') return null;
++      final row = call.arguments as Map;
++      writes.add(row);
++      return row['op'] == 'claim' ? claim.future : true;
++    });
++    addTearDown(() => messenger.setMockMethodCallHandler(speech, null));
++    final c = await _CreationHarness.start(tester, extra: [operatingSystemProvider.overrideWithValue('android')]);
++    try {
++      await c.typeAndSend(tester, 'first RPC');
++      c.sessions.finish(0);
++      await c.baseline(tester, 'S');
++      expect(writes.where((w) => w['op'] == 'claim'), hasLength(1));
++      expect(fixture.writes(c.h), isEmpty);
++      claim.complete(true);
++      await fixture.settleIo(tester, () => fixture.writes(c.h).isNotEmpty);
++      _expectPrompt(c, 'S', 'first RPC');
++      expect(writes.where((w) => w['op'] == 'renew'), isNotEmpty);
++    } finally {
++      if (!claim.isCompleted) claim.complete(false);
++      await c.close(tester);
++    }
++  });
+ 
+   testWidgets('a new chat is filed only after its own creation succeeds', (tester) async {
+     final c = await _CreationHarness.start(tester);
 diff --git a/app/test/speech/call_receipt_cursor_test.dart b/app/test/speech/call_receipt_cursor_test.dart
 new file mode 100644
 index 000000000..4ddaf11fe
@@ -151416,10 +151807,10 @@ index a14d55e0d..4e01a573f 100644
    ctx.effect(() => () => native.dispose(), "dsh-go-bridge: native core");
 diff --git a/runtime/bridge/dsh-go-bridge/lib/speech-gate.js b/runtime/bridge/dsh-go-bridge/lib/speech-gate.js
 new file mode 100644
-index 000000000..d3ef8db39
+index 000000000..fdb977bea
 --- /dev/null
 +++ b/runtime/bridge/dsh-go-bridge/lib/speech-gate.js
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,242 @@
 +// The Android reader owns these files. There is no global enable flag, network
 +// route, or dependence on a particular tool batch/parallel executor.
 +import { constants } from 'node:fs';
@@ -151446,23 +151837,36 @@ index 000000000..d3ef8db39
 +    .replace(/^\s{0,3}\d{1,3}[.)]\s+/gm, ''));
 +}
 +
-+async function record(path) {
++export async function readSpeechRecord(path, openFile = open) {
 +  let f;
 +  try {
-+    f = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
-+    const stat = await f.stat();
-+    if (!stat.isFile() || stat.size < 2 || stat.size > 4096) return;
-+    const bytes = Buffer.alloc(stat.size);
-+    if ((await f.read(bytes, 0, bytes.length, 0)).bytesRead === bytes.length) return JSON.parse(bytes.toString('utf8'));
-+  } catch { /* missing, partial, or incompatible file is not evidence */ }
++    f = await openFile(path, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
++    if (!(await f.stat()).isFile()) return { problem: 'not-file' };
++    // Read one pinned inode to EOF, not one read of the reported st_size.
++    // Guest FS metadata is not the protocol; short reads are legal.
++    const bytes = Buffer.allocUnsafe(4097);
++    let used = 0;
++    while (used < bytes.length) {
++      const { bytesRead } = await f.read(bytes, used, bytes.length - used, null);
++      if (!bytesRead) break;
++      used += bytesRead;
++    }
++    if (used === bytes.length) return { problem: 'too-large' };
++    try { return { data: JSON.parse(bytes.toString('utf8', 0, used)) }; }
++    catch { return { problem: 'invalid-json' }; }
++  } catch (e) {
++    return { problem: ['ENOENT', 'EACCES', 'ELOOP', 'EIO', 'ESTALE', 'EINVAL'].includes(e?.code) ? e.code : 'fs-error' };
++  }
 +  finally { await f?.close().catch(() => {}); }
 +}
 +
 +export function installSpeechGate(ctx, {
 +  root = join(process.env.DSH_HOME?.trim() || join(homedir(), '.dsh'), 'dsh-app', 'speech-gate', 'v1'),
-+  pollMs = 100, maxWaitMs = 240_000,
++  pollMs = 100, maxWaitMs = 240_000, ownerGapMs = 1500,
 +} = {}) {
 +  const turns = new WeakMap();
++  let serial = 0;
++  const newTurn = turn => ({ turn, trace: ++serial });
 +  const lifetime = new AbortController();
 +  ctx.effect(() => () => lifetime.abort(), 'dsh-go-bridge: speech pacing');
 +
@@ -151472,7 +151876,7 @@ index 000000000..d3ef8db39
 +  ctx.on('session/event', (session, event) => {
 +    const { type, data } = event;
 +    if (type === 'turn/start') {
-+      turns.set(session, { turn: data.turn });
++      turns.set(session, newTurn(data.turn));
 +    } else if (type === 'turn/end' || type === 'session/end-seed') {
 +      turns.delete(session);
 +    } else if (type === 'user/message' && data.source?.kind === 'user' && data.source.principal === undefined) {
@@ -151485,7 +151889,7 @@ index 000000000..d3ef8db39
 +      // missed turn/start. Do not reconstruct older settlements from a seed.
 +      let state = turns.get(session);
 +      if (!state && Number.isSafeInteger(data.turn) && data.turn > 0) {
-+        state = { turn: data.turn };
++        state = newTurn(data.turn);
 +        turns.set(session, state);
 +      }
 +      if (state && data.turn === state.turn && speakable(data.message)) {
@@ -151496,11 +151900,15 @@ index 000000000..d3ef8db39
 +  ctx.on('session/disposed', session => { turns.delete(session); });
 +
 +  async function owner(id) {
-+    const o = await record(join(root, 'owner.json'));
++    const { data: o, problem } = await readSpeechRecord(join(root, 'owner.json'));
++    if (problem) return { problem };
 +    const now = Date.now();
-+    if (o?.v === 1 && o.sessionId === id && safeId(id) && safeId(o.ownerId) &&
-+        (o.mode === 'chat' || o.mode === 'call') && stamp(o.startedAt) && stamp(o.updatedAt) && o.startedAt <= o.updatedAt &&
-+        o.updatedAt <= now + 1000 && o.updatedAt >= now - 15_000) return o;
++    if (o?.v !== 1 || !safeId(o.sessionId) || !safeId(o.ownerId) || !['chat', 'call'].includes(o.mode) ||
++        !stamp(o.startedAt) || !stamp(o.updatedAt) || o.startedAt > o.updatedAt) return { problem: 'owner-shape' };
++    if (o.sessionId !== id) return { problem: 'other-session', other: true };
++    if (o.updatedAt > now + 1000) return { problem: 'future-owner' };
++    if (o.updatedAt < now - 15_000) return { problem: 'lease-expired' };
++    return { data: o };
 +  }
 +
 +  function matchesScope(o, state) {
@@ -151515,23 +151923,49 @@ index 000000000..d3ef8db39
 +
 +  const owns = (o, state) => matchesScope(o, state) && o.released === undefined;
 +
-+  async function wait({ agent, turn, signal }, explicit = false) {
++  async function wait({ agent, turn, step, signal }, phase) {
++    const explicit = phase === 'explicit';
 +    const session = agent?.session, id = session?.id;
 +    if (!safeId(id)) return 'inactive';
 +    const state = turns.get(session);
 +    const seg = state?.segment;
 +    if (!state || (turn !== undefined && turn !== state.turn) || !seg) {
++      // Remember the live file at the first awaited request. This is only a
++      // hint for recovery: it cannot authorize a command or acknowledge text.
++      if (state && phase === 'step' && turn === state.turn && step === 1) {
++        const { data } = await owner(id);
++        if (data && !data.released) state.hint = data;
++      }
 +      // An explicit wait in an opted-in session with no committed target is
 +      // skipped, never delegated to a native "latest row" guess.
-+      return explicit && owns(await owner(id), state) ? 'skipped' : 'inactive';
++      return explicit && owns((await owner(id)).data, state) ? 'skipped' : 'inactive';
 +    }
 +    if (seg.result) return seg.result;
 +    const stop = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
 +    const live = () => !stop.aborted && turns.get(session) === state && state.segment === seg;
 +    const file = join(root, 'receipts', id, `${seg.seq}.json`);
++    const trace = (result, reason) => {
++      // No paths, stable identifiers, tool names, error messages or text.
++      const ms = seg.since === undefined ? 0 : Math.round(performance.now() - seg.since);
++      ctx.logger?.info?.(`[speech-gate] turnTrace=${state.trace} seq=${seg.seq} phase=${phase} result=${result} reason=${reason} waitMs=${ms}`);
++    };
++    const finish = (result, reason) => {
++      if (!seg.result) { seg.result = result; trace(result, reason); }
++      return seg.result;
++    };
++    const bind = o => {
++      seg.ownerId = o.ownerId;
++      seg.startedAt = o.startedAt;
++      seg.since = performance.now();
++      seg.deadline = seg.since + maxWaitMs;
++    };
++    const snooze = async left => {
++      try { await sleep(Math.min(pollMs, left), undefined, { signal: stop }); }
++      catch { /* live() rechecks signal and session identity on wake */ }
++    };
 +    for (;;) {
 +      if (!live()) return 'interrupted';
-+      const o = await owner(id);
++      const { data: o, problem, other } = await owner(id);
 +      if (!live()) return 'interrupted';
 +      if (seg.result) return seg.result;
 +      if (!seg.ownerId) {
@@ -151539,46 +151973,66 @@ index 000000000..d3ef8db39
 +        // Do not race past a published interruption for the generation that
 +        // actually owned this segment. Never apply it to a later message.
 +        if (matchesScope(o, seg) && seg.time >= o.startedAt && seg.time < o.updatedAt) {
-+          if (o.released === 'interrupted') return seg.result = 'interrupted';
-+          if (o.released === 'disabled') return seg.result = 'disabled';
++          if (o.released === 'interrupted') return finish('interrupted', 'released-before-gate');
++          if (o.released === 'disabled') return finish('disabled', 'disabled-before-gate');
 +        }
-+        if (!owns(o, seg)) return 'inactive';
-+        if (seg.time < o.startedAt) return explicit ? 'skipped' : 'inactive';
-+        seg.ownerId = o.ownerId;
-+        seg.startedAt = o.startedAt;
-+        seg.deadline = performance.now() + maxWaitMs;
++        const hint = state.hint;
++        const recover = !o && !other && owns(hint, seg) && seg.time >= hint.startedAt && seg.time <= hint.updatedAt + 15_000;
++        const candidate = recover ? hint : o;
++        if (!owns(candidate, seg) || seg.time < candidate.startedAt) {
++          if (!state.bypassReported) {
++            state.bypassReported = true;
++            trace('inactive', problem ?? (!owns(candidate, seg) ? 'out-of-scope' : 'pre-acquisition'));
++          }
++          return explicit && owns(candidate, seg) ? 'skipped' : 'inactive';
++        }
++        bind(candidate);
++        trace('admitted', recover ? 'recover-prior-owner' : 'active-owner');
 +      }
 +      // An intentional opt-out restores official pacing, not a spoken ACK.
 +      // If a new reader has already claimed owner.json, consult the old
 +      // generation's short-lived disable tombstone. No generic lease loss
 +      // (hangup, crash, switch, expiry) may release a pending command.
-+      if (o?.ownerId === seg.ownerId && o.startedAt === seg.startedAt && o.released === 'disabled') return seg.result = 'disabled';
++      if (o?.ownerId === seg.ownerId && o.startedAt === seg.startedAt && o.released === 'disabled') return finish('disabled', 'toggle-off');
 +      if (o?.ownerId !== seg.ownerId || o.startedAt !== seg.startedAt || !owns(o, seg)) {
-+        const r = await record(join(root, 'releases', `${seg.ownerId}.json`));
++        const { data: r } = await readSpeechRecord(join(root, 'releases', `${seg.ownerId}.json`));
 +        if (!live()) return 'interrupted';
 +        const disabled = r?.v === 1 && r.sessionId === id && r.ownerId === seg.ownerId && r.startedAt === seg.startedAt &&
 +          stamp(r.updatedAt) && r.updatedAt >= seg.startedAt && r.updatedAt <= Date.now() + 1000 && r.released === 'disabled';
-+        return seg.result ??= disabled ? 'disabled' : 'interrupted';
++        if (disabled) return finish('disabled', 'toggle-off-tombstone');
++        // A confirmed switch or release is terminal. A single missing,
++        // malformed or stale observation is not: wait boundedly for exactly
++        // the pinned owner; do NOT consult receipts while it is unverified.
++        if (o || other) return finish('interrupted', o?.released ? 'released' : 'owner-changed');
++        if (seg.gapUntil === undefined) {
++          seg.gapUntil = Math.min(seg.deadline, performance.now() + ownerGapMs);
++          trace('owner-gap', problem);
++        }
++        const remaining = seg.gapUntil - performance.now();
++        if (remaining <= 0) return finish('interrupted', `owner-gap-${problem}`);
++        await snooze(remaining);
++        continue;
 +      }
-+      const r = await record(file);
++      if (seg.gapUntil !== undefined) { delete seg.gapUntil; trace('owner-restored', 'exact-owner'); }
++      state.hint = o;
++      const { data: r, problem: receiptProblem } = await readSpeechRecord(file);
 +      if (!live()) return 'interrupted';
 +      if (seg.result) return seg.result;
 +      if (r?.v === 1 && r.sessionId === id && r.seq === seg.seq && r.ownerId === o.ownerId &&
-+          stamp(r.updatedAt) && r.updatedAt >= o.startedAt && r.updatedAt <= Date.now() + 1000 &&
-+          ['done', 'interrupted', 'skipped'].includes(r.outcome)) return seg.result = r.outcome;
++          stamp(r.updatedAt) && r.updatedAt >= Math.max(seg.time, o.startedAt) && r.updatedAt <= Date.now() + 1000 &&
++          ['done', 'interrupted', 'skipped'].includes(r.outcome)) return finish(r.outcome, 'exact-receipt');
 +      const left = seg.deadline - performance.now();
-+      if (left <= 0) return seg.result = 'timeout';
-+      try { await sleep(Math.min(pollMs, left), undefined, { signal: stop }); }
-+      catch { return 'interrupted'; }
++      if (left <= 0) return finish('timeout', receiptProblem ?? 'receipt-mismatch');
++      await snooze(left);
 +    }
 +  }
 +  const proceed = outcome => outcome === 'inactive' || outcome === 'done' || outcome === 'disabled';
 +  // Waterfalls MUST return next's decision intact (approval, deny, filtered
 +  // messages, etc). No tool bodies, including nested/parallel bash, exempted.
 +  ctx.on('tools/pre-execute', async (exec, next) =>
-+    isControl(exec) || proceed(await wait(exec)) ? next() : { kind: 'cancel' }, { prepend: true });
++    isControl(exec) || proceed(await wait(exec, 'tool')) ? next() : { kind: 'cancel' }, { prepend: true });
 +  ctx.on('agent/pre-step', async (event, next) => {
-+    const outcome = await wait(event);
++    const outcome = await wait(event, 'step');
 +    // Throw caller abort before ReactLoop consumes claimed inbox messages as
 +    // an intentional rejection; its own recovery/finally retains the input.
 +    event.signal.throwIfAborted();
@@ -151586,13 +152040,13 @@ index 000000000..d3ef8db39
 +  }, { prepend: true });
 +  // Serial, NOT a waterfall. Undefined continues other stopping listeners;
 +  // the final utterance can finish before turn/end without needing turn/end.
-+  ctx.on('agent/turn-stopping', async event => { await wait(event); }, { prepend: true });
++  ctx.on('agent/turn-stopping', async event => { await wait(event, 'stop'); }, { prepend: true });
 +  // Normal approval still runs first. For an opted-in reader the exact
 +  // existing MCP tool result is derived from the same receipt; never replay
 +  // the audio or ask an unscoped phone callback which row it meant.
 +  ctx.on('tools/execute', async (exec, next) => {
 +    if (exec.name !== WAIT) return next();
-+    const outcome = await wait(exec, true);
++    const outcome = await wait(exec, 'explicit');
 +    if (outcome === 'inactive') return next();
 +    const text = outcome === 'done' ? 'spoken' : ['skipped', 'disabled'].includes(outcome) ? 'skipped' : 'interrupted';
 +    const content = [{ type: 'text', text }];
@@ -151925,17 +152379,17 @@ index 3a769505e..d88562b34 100644
  }
 diff --git a/runtime/tests/bridge-speech-gate.test.mjs b/runtime/tests/bridge-speech-gate.test.mjs
 new file mode 100644
-index 000000000..36a1114e9
+index 000000000..23a9d8c2f
 --- /dev/null
 +++ b/runtime/tests/bridge-speech-gate.test.mjs
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,272 @@
 +import assert from 'node:assert/strict';
 +import { mkdtemp, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 +import { tmpdir } from 'node:os';
 +import { join } from 'node:path';
 +import { setTimeout as delay } from 'node:timers/promises';
 +import test from 'node:test';
-+import { installSpeechGate } from '../bridge/dsh-go-bridge/lib/speech-gate.js';
++import { installSpeechGate, readSpeechRecord } from '../bridge/dsh-go-bridge/lib/speech-gate.js';
 +import { createFixture, sseResponse, textResponse } from './fixtures/companion-recall-engine.mjs';
 +
 +import { createSignalsFixture } from './fixtures/companion-signals-engine.mjs';
@@ -151959,6 +152413,7 @@ index 000000000..36a1114e9
 +      await put(join(dir, fields.ownerId + '.json'), { ...fields, startedAt, mode: 'chat', updatedAt: Date.now(), released: 'disabled' });
 +    },
 +    receipt: (seq, outcome, extra = {}) => put(join(dir, seq + '.json'), { ...fields, seq, outcome, updatedAt: Date.now(), ...extra }),
++    gap: () => put(join(root, 'owner.json'), null),
 +  };
 +}
 +async function setup(t, opts) {
@@ -151966,8 +152421,8 @@ index 000000000..36a1114e9
 +  t.after(() => rm(root, { recursive: true, force: true }));
 +  const session = { id: 'session-A' }, agent = { session, id: session.id };
 +  const io = await protocol(root, session.id);
-+  const hooks = new Map();
-+  installSpeechGate({ on: (name, fn) => hooks.set(name, fn), effect(fn) { t.after(fn()); } }, { root, pollMs: 5, maxWaitMs: 1500, ...opts });
++  const hooks = new Map(), diagnostics = [];
++  installSpeechGate({ logger: { info: line => diagnostics.push(line) }, on: (name, fn) => hooks.set(name, fn), effect(fn) { t.after(fn()); } }, { root, pollMs: 5, maxWaitMs: 1500, ownerGapMs: 150, ...opts });
 +  let seq = 0, turn = 1;
 +  // Session.commit observer takes two positional args, NOT a payload wrapping
 +  // the session/event, and it does NOT run at all for constructor seed events.
@@ -151983,8 +152438,66 @@ index 000000000..36a1114e9
 +  const explicit = (next = () => 'native fallback') => hooks.get('tools/execute')(exec(WAIT), next);
 +  const step = (extra = {}) => hooks.get('agent/pre-step')({ agent, turn, step: 2, messages: [], signal: new AbortController().signal, ...extra }, () => ({ kind: 'enter', messages: [] }));
 +  const stop = () => hooks.get('agent/turn-stopping')({ agent, turn, signal: new AbortController().signal });
-+  return { ...io, session, agent, hooks, emit, start, msg, tool, explicit, step, stop };
++  return { ...io, root, diagnostics, session, agent, hooks, emit, start, msg, tool, explicit, step, stop };
 +}
++
++test('one descriptor read handles short reads and misleading size without following replacement metadata', async () => {
++  let cursor = 0, closed = 0;
++  const data = Buffer.from('{"v":1,"seq":12}');
++  const handle = {
++    stat: async () => ({ size: 0, isFile: () => true }),
++    read: async (target, offset, length) => {
++      const n = Math.min(3, length, data.length - cursor);
++      data.copy(target, offset, cursor, cursor + n); cursor += n; return { bytesRead: n };
++    },
++    close: async () => { closed++; },
++  };
++  assert.deepEqual(await readSpeechRecord('ignored', async () => handle), { data: { v: 1, seq: 12 } });
++  handle.read = async (_b, _p, n) => ({ bytesRead: n });
++  assert.deepEqual(await readSpeechRecord('ignored', async () => handle), { problem: 'too-large' });
++  handle.stat = async () => { throw Object.assign(new Error('PRIVATE-PATH'), { code: 'ESTALE' }); };
++  assert.deepEqual(await readSpeechRecord('ignored', async () => handle), { problem: 'ESTALE' });
++  assert.equal(closed, 3);
++});
++
++test('two sessions with equal seq, owner gap, resumed exact ACK and subsequent release', async t => {
++  const f = await setup(t, { ownerGapMs: 500 });
++  const b = { id: 'private-session-b' }, agent = { session: b, id: b.id }, signal = new AbortController().signal;
++  const io = await protocol(f.root, b.id), trace = label => f.diagnostics.some(s => s.includes(label));
++  const until = async predicate => {
++    const deadline = performance.now() + 1500;
++    while (!predicate()) { assert(performance.now() < deadline); await delay(4); }
++  };
++  const seq = 1;
++  await f.owner(); f.start(); f.msg(text('PRIVATE-A'));
++  const explicit = f.explicit();
++  await until(() => trace('phase=explicit result=admitted'));
++  await f.receipt(seq, 'done'); assert.equal((await explicit).value.content[0].text, 'spoken');
++  await io.owner({ ownerId: 'private-owner-b' });
++  const emit = (seq, type, data) => f.hooks.get('session/event')(b, { seq, time: Date.now(), type, data });
++  emit(0, 'turn/start', { turn: 1 });
++  const next = () => ({ kind: 'enter', messages: [] });
++  await f.hooks.get('agent/pre-step')({ turn: 1, step: 1, agent, signal, messages: [] }, next);
++  emit(seq, 'assistant/message', { turn: 1, step: 1, message: { role: 'assistant', content: [text('PRIVATE-B')] } });
++  // The protocol is unreadable right at the first routine tool gate; A's
++  // already-published receipt and B's not-yet-revalidated owner cannot admit it.
++  await io.gap(); let decisions = 0;
++  const tool = f.tool('PRIVATE-tool', { agent }, () => { decisions++; return { kind: 'ask', reason: 'downstream' }; });
++  await until(() => trace('reason=recover-prior-owner')); await until(() => trace('result=owner-gap'));
++  await io.receipt(seq, 'done', { ownerId: 'private-owner-b', sessionId: f.session.id });
++  assert.equal(decisions, 0); await io.owner({ ownerId: 'private-owner-b' });
++  await until(() => trace('result=owner-restored')); assert.equal(decisions, 0);
++  await delay(25); assert.equal(decisions, 0);
++  await io.receipt(seq, 'done', { ownerId: 'private-owner-b' });
++  assert.deepEqual(await tool, { kind: 'ask', reason: 'downstream' });
++  emit(2, 'assistant/message', { turn: 1, step: 2, message: { role: 'assistant', content: [text('PRIVATE-next')] } });
++  const step = f.hooks.get('agent/pre-step')({ agent, turn: 1, step: 3, signal, messages: [] }, next);
++  await until(() => trace('seq=2 phase=step result=admitted'));
++  await io.owner({ ownerId: 'private-owner-b', released: 'interrupted' });
++  assert.deepEqual(await step, { kind: 'reject' });
++  assert(trace('phase=step result=interrupted reason=released'));
++  assert.doesNotMatch(f.diagnostics.join('\n'), /private|active-reader|session-A|downstream/i);
++});
 +
 +test('record before gate, non-speakable messages, live turns and exact explicit/implicit agreement', async t => {
 +  const f = await setup(t); await f.owner();
