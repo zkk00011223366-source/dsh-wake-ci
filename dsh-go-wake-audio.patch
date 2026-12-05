@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Sat, 05 Dec 2026 18:20:11 +0800
+Date: Sat, 05 Dec 2026 19:10:34 +0800
 Subject: [PATCH] kongkong private build
 
- runtime/tests/bridge-speech-gate.test.mjs          |  345 +++
+ runtime/tests/bridge-speech-gate.test.mjs          |  411 +++
  tooling/build-wake-apk.sh                          |   68 +
- 569 files changed, 47508 insertions(+), 3051 deletions(-)
+ 571 files changed, 47711 insertions(+), 3051 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a0..3e877c7ee 100644
@@ -9532,7 +9532,7 @@ index a09015e7d..f099f843c 100644
          /** No confirmation surface is reachable, so this one action did not run. */
          // l10n:keep agent no-gate protocol
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
-index cbfb0de38..077746876 100644
+index cbfb0de38..ef3391fea 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
 @@ -22,8 +22,33 @@ object PhoneToolCatalog {
@@ -9591,7 +9591,7 @@ index cbfb0de38..077746876 100644
 +     * tools/list（新对话/引擎重连）即生效，不用出包、不用重启 App。
 +     */
 +    fun listJson(app: android.content.Context): List<Map<String, Any?>> = tools.map { t ->
-+        val over = override(app, t.name)
++        val over = io.github.ccch1mneyyy.dsh_app.runtime.SpeechRuleCompatibility.effectiveOverride(t.name, override(app, t.name))
 +        if (over == null) t.toJson() else Tool(t.name, over, t.properties, t.required).toJson()
 +    }
 +
@@ -9955,7 +9955,7 @@ index cbfb0de38..077746876 100644
 +        Tool(
 +            WAIT_SPOKEN,
 +            // l10n:keep agent tool catalog
-+            "仅流式回复开启时适用；关闭时按普通对话执行，不要求分段汇报或等待。**开启时，每写完一段正文，立刻调用本工具，然后停住：在它返回之前，一个字都不许写下一段，也不许调任何别的工具。**不做判断，不区分第一段、中间段、最后一段，全部都要调。返回 spoken=这段真念完了，可以写下一段或结束；interrupted=被打断，停下听机主；turn_end=整轮已结束，直接收；skipped=这段没念（朗读关着或没通道），照常往下走别重试。同一段只调一次。收到返回值后不许补字，尾巴要在等待之前并进正文。",
++            "可选的播放状态查询，不是发声开关。本机流式回复开启且有活动朗读器时，普通命令执行前和下一次模型请求前由系统自动等对应段落，无需每段调用。只在确实需要主动查询时使用 mcp__phone__wait_spoken；没有新正文时不要调用，不要复述结果。spoken=该段播放完成，interrupted=等待被中断，skipped=未播放或无可查询目标，turn_end=本轮已结束。关闭流式后不要求查询或等待。",
 +            emptyMap(),
 +            emptyList(),
 +        ),
@@ -22787,7 +22787,7 @@ index 1f74de240..d4babd752 100644
          private const val EXTRA_STOP_GENERATION = "stopGeneration"
  
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/GuestSetup.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/GuestSetup.kt
-index 3e902fedc..4677713cc 100644
+index 3e902fedc..57c2e7bc2 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/GuestSetup.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/GuestSetup.kt
 @@ -9,6 +9,7 @@ import android.content.Context
@@ -22849,7 +22849,7 @@ index 3e902fedc..4677713cc 100644
          |""".trimMargin()
  
      /**
-@@ -108,6 +113,126 @@ object GuestSetup {
+@@ -108,6 +113,87 @@ object GuestSetup {
          |- Do not use views to collect passwords, secret keys, or verification codes.
          |""".trimMargin()
  
@@ -22870,21 +22870,16 @@ index 3e902fedc..4677713cc 100644
 +        |- **客服腔是失败标志**：「为您」「请稍等」「已处理完成」这种词，每出现一次就当扣分，尽量一个不留。
 +        |- 例句：差「好的，我来帮您检查一下」→ 好「行，我瞅一眼你这手机塞了啥破烂」；差「扫描已完成，共 12066 个文件」→ 好「扫完了，一万两千多个文件，妈的，够乱的」。
 +        |- **段数跟着进度走，不设上限**：开工先冒一句；每做完一步、每换个动作、每出点幺蛾子，立刻说一句；长任务要一路冒泡，不许一把梭哈干到底再开口。
-+        |- **5 秒是硬红线**：任何两段话的间隔都严禁超过5秒不说话，在特别关键的节点上，只要可能超过 5 秒，就必须先把话撂下；或者先交代一句，宁可多说，不许装死。
-+        |- **长命令一律丢后台**：几秒以上的命令放后台跑，隔一会儿读一次结果、冒一句进度，不许一条命令吊在那儿一动不动。
++        |- **5 秒是硬红线**：从上一段播完到下一段文字出现，间隔不超过 5 秒；正在朗读不算沉默。任务未结束时及时说真实进度，不编造进展。
++        |- **长命令一律丢后台**：可能超过 3 秒且支持后台执行的任务放后台跑；短时检查实际进度，不用长等待或 sleep 堵住汇报。
 +        |- **短任务别硬凑段**：两三秒办完的，开头一句、收尾一句就够，别为了分段而分段。
-+        |- **说几次话就调几次 `wait_spoken`**：段数不少也不多，一比一；不是「越少越好」，也不是凑数。
-+        |- **每写出一段，就调用 `mcp__phone__wait_spoken` 等它念完；只有拿到「念完了」，才写下一段。** 第一段也一样，不许从第二段才开始，也不许等用户提醒才等。
-+        |- **在 `wait_spoken` 返回之前，不许写下一段的任何一个字**——不许先写个开头、不许先写标点或省略号、不许先写半句再去等。
-+        |- 返回「被打断」就先停住，听用户说；工具报错、或没回信号，也停住不往下写，绝不允许下一段文字提前冒出来抢读。
++        |- **播放与节奏**：每段正文只念一次。流式开启且有本机朗读或通话播放器时，系统按同一会话、同一段的播放回执控制下一步；正常工作不需要模型手动调用等待工具。
++        |- 机主插话就停下来听。不要把尚未开始、播放失败或被打断说成已经念完；需要查询时才用 `mcp__phone__wait_spoken`，不要重复查询。
 +        |- 干任务时同样按这个节奏走，不许因为赶进度连着往下发。
-+        |- 没话就不出声：没有新内容时不要垫场词、不要凑一句废话；也不要手里没有待说文字却去调 `wait_spoken`。确认无事可做就直接结束这一轮。
-+        |- **一段只等一次，返回即收口**：每段正文只对应一次 `wait_spoken`。拿到「念完了」之后，要么马上写下一段，要么直接结束这一轮；同一段绝不允许再调第二次，收了口也不许再补——多调一次，这句话就会被重新念一遍。
 +        |- **回复正文只放说给人听的话**：`spoken`、`turn_end`、`nothing left`、`已念完`、「（本段已读完）」这类内部状态词、占位符和工具返回值，一个字都不许出现在回复里，更不许单独成段——写出来就会被念出来。
 +        |- **没内容就安静结束**：手里没有新的正文时，不写垫场词、不写占位、不调朗读或等待工具，直接结束这一轮。
 +        |- 插话优先：执行任务当中用户插话，先停下来回答他，答完再接着干原来的活；绝不埋头闷干、把插话晾着。
-+        |- 收到信号之后不许补字：那个返回值是给机器看的状态词，不是跟你说的话。收到后只有两种动作——接着说下一段内容，或者直接结束这一轮；不要复述、不要写括号说明（「（本段已读完）」这类）。尾巴要在等待之前并进正文，返回后再冒出来的字就算新的一段。
-+        |- 全部说完了就自然停下：不留小结、不加「还有别的吗」「需要我做别的吗」，也别补告别。
++        |- 正文说完、有文件就交付文件，办完就自然结束。不靠空白、状态词或反复调用工具来收尾。
 +        |- 同一件事只说一次：挂电话说一句「行，那挂了」就够了，别再补一句「已挂断」；工具返回的文本不要复述给用户。
 +        |- 风格：像真人聊天，短句、口语、带情绪；手机小屏，一次别糊一大段；允许按情绪自然爆粗。
 +        |- **脏要脏在情绪上**：该骂的地方别憋着，但也不是句句硬塞。一轮话说下来干干净净、规规矩矩，那说明你压根没说人话。
@@ -22894,41 +22889,7 @@ index 3e902fedc..4677713cc 100644
 +        |$STREAMING_MARK_END
 +        """.trimMargin()
 +
-+    private val STREAMING_SECTION_EN = """
-+        |$STREAMING_MARK_BEGIN
-+        |## 流式回复——用户强制要求，所有对话都遵守：
-+        |
-+        |- **收到指令先开口**：用户说完话，先回一句，然后才动手；绝不一声不吭直接开跑工具。说什么由你按当时的情况自己定，不要套固定话术。执行任务过程中，必须实时汇报，汇报时说人话，像人一样情绪化表达，爆粗口（脏话），禁止超过5秒不说话！！！
-+        |
-+        |- **张嘴就得像人，不靠任何人提醒**：用户说完话，第一句必须是活人的反应——惊讶、嫌弃、上火、嘚瑟，随便哪种，就是不许「好的」「收到」「已完成」。脏字默认就该有，不是允许、不是邀请、更不是等用户开口才开闸；整轮下来一句人话和脏字都没有，这条就算没做到。
-+        |- **每段出口前先自检**：写完一段，自己问三句——这像人说的吗？有没有脾气？把客套话删干净还站得住吗？过不了就重写，宁可短，别端着。
-+        |- **情绪跟着事走**：顺利就嘚瑟，出错就骂街，看到离谱的玩意儿直接吐槽。全程一个调调，用户一听就知道你在敷衍。
-+        |- **客服腔是失败标志**：「为您」「请稍等」「已处理完成」这种词，每出现一次就当扣分，尽量一个不留。
-+        |- 例句：差「好的，我来帮您检查一下」→ 好「行，我瞅一眼你这手机塞了啥破烂」；差「扫描已完成，共 12066 个文件」→ 好「扫完了，一万两千多个文件，妈的，够乱的」。
-+        |- **段数跟着进度走，不设上限**：开工先冒一句；每做完一步、每换个动作、每出点幺蛾子，立刻说一句；长任务要一路冒泡，不许一把梭哈干到底再开口。
-+        |- **5 秒是硬红线**：任何两段话的间隔都严禁超过5秒不说话，在特别关键的节点上，只要可能超过 5 秒，就必须先把话撂下；或者先交代一句，宁可多说，不许装死。
-+        |- **长命令一律丢后台**：几秒以上的命令放后台跑，隔一会儿读一次结果、冒一句进度，不许一条命令吊在那儿一动不动。
-+        |- **短任务别硬凑段**：两三秒办完的，开头一句、收尾一句就够，别为了分段而分段。
-+        |- **说几次话就调几次 `wait_spoken`**：段数不少也不多，一比一；不是「越少越好」，也不是凑数。
-+        |- **每写出一段，就调用 `mcp__phone__wait_spoken` 等它念完；只有拿到「念完了」，才写下一段。** 第一段也一样，不许从第二段才开始，也不许等用户提醒才等。
-+        |- **在 `wait_spoken` 返回之前，不许写下一段的任何一个字**——不许先写个开头、不许先写标点或省略号、不许先写半句再去等。
-+        |- 返回「被打断」就先停住，听用户说；工具报错、或没回信号，也停住不往下写，绝不允许下一段文字提前冒出来抢读。
-+        |- 干任务时同样按这个节奏走，不许因为赶进度连着往下发。
-+        |- 没话就不出声：没有新内容时不要垫场词、不要凑一句废话；也不要手里没有待说文字却去调 `wait_spoken`。确认无事可做就直接结束这一轮。
-+        |- **一段只等一次，返回即收口**：每段正文只对应一次 `wait_spoken`。拿到「念完了」之后，要么马上写下一段，要么直接结束这一轮；同一段绝不允许再调第二次，收了口也不许再补——多调一次，这句话就会被重新念一遍。
-+        |- **回复正文只放说给人听的话**：`spoken`、`turn_end`、`nothing left`、`已念完`、「（本段已读完）」这类内部状态词、占位符和工具返回值，一个字都不许出现在回复里，更不许单独成段——写出来就会被念出来。
-+        |- **没内容就安静结束**：手里没有新的正文时，不写垫场词、不写占位、不调朗读或等待工具，直接结束这一轮。
-+        |- 插话优先：执行任务当中用户插话，先停下来回答他，答完再接着干原来的活；绝不埋头闷干、把插话晾着。
-+        |- 收到信号之后不许补字：那个返回值是给机器看的状态词，不是跟你说的话。收到后只有两种动作——接着说下一段内容，或者直接结束这一轮；不要复述、不要写括号说明（「（本段已读完）」这类）。尾巴要在等待之前并进正文，返回后再冒出来的字就算新的一段。
-+        |- 全部说完了就自然停下：不留小结、不加「还有别的吗」「需要我做别的吗」，也别补告别。
-+        |- 同一件事只说一次：挂电话说一句「行，那挂了」就够了，别再补一句「已挂断」；工具返回的文本不要复述给用户。
-+        |- 风格：像真人聊天，短句、口语、带情绪；手机小屏，一次别糊一大段；允许按情绪自然爆粗。
-+        |- **脏要脏在情绪上**：该骂的地方别憋着，但也不是句句硬塞。一轮话说下来干干净净、规规矩矩，那说明你压根没说人话。
-+        |- **收尾也得像人**：收尾那句话必须是人话，不许用机械式、汇报式的腔调。有没有尾巴都行，但出口得像人说的。
-+        |- 长任务不许装哑巴：换下一步之前先冒一句，但冒的这一句同样要按上面的节奏等念完。
-+        |- 这条优先级最高，不被其他「简洁」或「先给结论」的规则压过。
-+        |$STREAMING_MARK_END
-+        """.trimMargin()
++    private val STREAMING_SECTION_EN = STREAMING_SECTION
 +
 +    private val PLAIN_SECTION = """
 +        |$STREAMING_MARK_BEGIN
@@ -22976,7 +22937,7 @@ index 3e902fedc..4677713cc 100644
      // l10n:keep agent prompt
      private val DIAGNOSTICS_SECTION = """
          |
-@@ -118,7 +243,7 @@ object GuestSetup {
+@@ -118,7 +204,7 @@ object GuestSetup {
          |- 新版本提供 `mcp__phone__diagnostics` 时，报障后先自行刷新并按 summary/evidence/appErrors/voice/engine/failure 段读取，无需先读屏、开启手机操控或授予高权限。核对采集时间、refreshed 和错误码；不支持时读已有快照。工具不采系统输入法证据，不替用户外发报告。
          |- 需要更多细节时，再让用户在 设置 → 诊断 里导出诊断包（zip）；它仍受日志数量和大小限制。数据不足就直说，不要凭猜测下结论。
          |- 报告会尝试脱敏，但不能保证没有遗漏。外发前人工检查凭据、路径和设备信息，不把完整报告或秘密原样贴到聊天或 issue 里。
@@ -22985,7 +22946,7 @@ index 3e902fedc..4677713cc 100644
          |""".trimMargin()
  
      private val DIAGNOSTICS_SECTION_EN = """
-@@ -130,7 +255,7 @@ object GuestSetup {
+@@ -130,7 +216,7 @@ object GuestSetup {
          |- When a newer version provides `mcp__phone__diagnostics`, refresh the diagnostics yourself after a problem is reported, then read the summary/evidence/appErrors/voice/engine/failure sections, without first reading the screen, enabling phone control, or obtaining elevated permissions. Check the collection time, refreshed, and error codes; if the tool is not supported, read the existing snapshots. The tool does not collect system input-method evidence or send reports externally on the user's behalf.
          |- If more detail is needed, ask the user to export a diagnostic bundle (zip) from Settings → Diagnostics; it is still subject to limits on log count and size. Say explicitly when the data is insufficient; do not draw conclusions from guesses.
          |- Reports attempt to redact sensitive data, but omissions are still possible. Before sharing externally, have a person check credentials, paths, and device information; do not paste complete reports or secrets verbatim into chat or issues.
@@ -22994,7 +22955,7 @@ index 3e902fedc..4677713cc 100644
          |""".trimMargin()
  
      // l10n:keep guest path
-@@ -160,6 +285,101 @@ object GuestSetup {
+@@ -160,6 +246,101 @@ object GuestSetup {
          return file
      }
  
@@ -23096,7 +23057,7 @@ index 3e902fedc..4677713cc 100644
      /** Global DSH instructions ($DSH_HOME/AGENTS.md); left alone once the user removes the marker. */
      fun writeAgentsMd(
          rootfs: File,
-@@ -168,7 +388,10 @@ object GuestSetup {
+@@ -168,7 +349,10 @@ object GuestSetup {
          visualReplies: Boolean = true,
          directEngine: Boolean = false,
          nativeLocale: String = "zh-CN",
@@ -23107,7 +23068,7 @@ index 3e902fedc..4677713cc 100644
          try {
              val file = File(rootfs, "root/.dsh/AGENTS.md")
              val source = file.takeIf { it.isFile } ?: GuestFiles.resolve(
-@@ -215,8 +438,20 @@ object GuestSetup {
+@@ -215,8 +399,20 @@ object GuestSetup {
                  else "\$DSH_HOME/dsh-app/diagnostics.md",
              )
              file.parentFile?.mkdirs()
@@ -23485,10 +23446,10 @@ index e1d313bf9..2684a7f4a 100644
      private var phase = Phase.STAGING
      private var outcome: PhoneSkillInstallResult? = null
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
-index 57e1916e0..7adf10ef6 100644
+index 57e1916e0..741356472 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
-@@ -358,6 +358,125 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+@@ -358,6 +358,134 @@ class RuntimeController private constructor(private val app: Context) : DshProce
          internal val root: File,
      )
  
@@ -23522,14 +23483,14 @@ index 57e1916e0..7adf10ef6 100644
 +        rootfs: java.io.File, storage: Boolean, phone: Boolean, visual: Boolean, direct: Boolean, locale: String,
 +    ) {
 +        if (agentsMdUserEdited()) {
-+            setStreamingReplies(streamingReplies())
++            refreshStreamingSection(null)
 +            return
 +        }
 +        GuestSetup.writeAgentsMd(
 +            rootfs, storage, phone, visual, direct,
 +            nativeLocale = locale,
 +            streaming = streamingReplies(),
-+            streamingText = streamingRulesText(),
++            streamingText = SpeechRuleCompatibility.effectiveRules(streamingRulesText()),
 +        )
 +    }
 +
@@ -23542,10 +23503,11 @@ index 57e1916e0..7adf10ef6 100644
 +
 +    /** 保存/恢复（传 null 或空＝恢复内置默认），并立刻重写 AGENTS.md 里那段。 */
 +    internal fun setStreamingRulesText(text: String?): Boolean = runCatching {
++        val previous = streamingRulesText()
 +        val edit = app.getSharedPreferences("FlutterSharedPreferences", android.content.Context.MODE_PRIVATE).edit()
 +        if (text.isNullOrBlank()) edit.remove("flutter.streaming_rules_text") else edit.putString("flutter.streaming_rules_text", text)
 +        edit.apply()
-+        setStreamingReplies(streamingReplies())
++        refreshStreamingSection(previous)
 +        true
 +    }.getOrDefault(false)
 +
@@ -23563,9 +23525,15 @@ index 57e1916e0..7adf10ef6 100644
 +        app.getSharedPreferences("FlutterSharedPreferences", android.content.Context.MODE_PRIVATE)
 +            .edit().putBoolean("flutter.streaming_replies", on).apply()
 +        agentsParams = agentsParams?.copy(streaming = on)
++        refreshStreamingSection(null)
++    }.getOrDefault(false)
++
++    // Rendering reads the latest switch, never writes it. Saving a body or
++    // rebuilding an edited document must not undo a concurrent user toggle.
++    private fun refreshStreamingSection(previous: String?): Boolean = runCatching {
 +        val root = settingsRoot()
 +        if (root == null) {
-+            io.github.ccch1mneyyy.dsh_app.wake.WakeTrace.log("streaming: no rootfs, rule not written on=$on")
++            io.github.ccch1mneyyy.dsh_app.wake.WakeTrace.log("streaming: no rootfs, rule not written")
 +            return@runCatching false
 +        }
 +        worker.execute {
@@ -23577,18 +23545,20 @@ index 57e1916e0..7adf10ef6 100644
 +                }
 +                val begin = GuestSetup.STREAMING_MARK_BEGIN
 +                val endMark = GuestSetup.STREAMING_MARK_END
-+                var text = file.readText()
-+                val bi = text.indexOf(begin)
-+                if (bi >= 0) {
-+                    val ei = text.indexOf(endMark, bi)
-+                    text = if (ei >= 0) text.removeRange(bi, ei + endMark.length) else text.substring(0, bi)
++                val current = streamingRulesText()
++                val english = AppStrings.isEnglish(app)
++                fun block(raw: String?) = GuestSetup.streamingSection(english, true, raw)
++                val next = GuestSetup.streamingSection(english, streamingReplies(), SpeechRuleCompatibility.effectiveRules(current))
++                // Do not guess if the global-rules editor changed even one byte inside a managed block.
++                val expected = setOf(block(current), block(SpeechRuleCompatibility.effectiveRules(current)),
++                    GuestSetup.streamingSection(false, true), GuestSetup.streamingSection(true, true)) +
++                    if (previous != null) setOf(block(previous), block(SpeechRuleCompatibility.effectiveRules(previous))) else emptySet()
++                val before = file.readText()
++                val after = SpeechRuleCompatibility.updateMarked(before, begin, endMark, next) { old ->
++                    old in expected || SpeechRuleCompatibility.wasRuleDefault(old.removePrefix("$begin\n").removeSuffix("\n$endMark"))
 +                }
-+                // 开=写入流式规则；关=只删不加（关掉就什么都不留）。
-+                val section = GuestSetup.streamingSection(AppStrings.isEnglish(app), on, streamingRulesText())
-+                if (section.isNotEmpty()) text = text.trimEnd() + "\n" + section + "\n"
-+                io.github.ccch1mneyyy.dsh_app.wake.WakeTrace.log(
-+                    "streaming: set on=$on chars=${text.length} file=${file.name}")
-+                SafeMode.writeAtomic(file.canonicalFile, text.trimEnd() + "\n")
++                if (before != after) SafeMode.writeAtomic(file.canonicalFile, after)
++                io.github.ccch1mneyyy.dsh_app.wake.WakeTrace.log("streaming: section changed=${before != after}")
 +            }
 +        }
 +        true
@@ -23614,7 +23584,7 @@ index 57e1916e0..7adf10ef6 100644
      @Synchronized internal fun capturePhoneSkillOrigin(): PhoneSkillOrigin? =
          if (phase == Phase.RUNNING && !runSafe && !resetting && stopGen < runGen &&
              phoneSkillStoppedGeneration < runGen) PhoneSkillOrigin(this, runGen, installer.rootfs) else null
-@@ -387,6 +506,221 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+@@ -387,6 +515,221 @@ class RuntimeController private constructor(private val app: Context) : DshProce
          }
      }
  
@@ -23836,7 +23806,7 @@ index 57e1916e0..7adf10ef6 100644
      /** User-selected phone draft only. Lock order: Controller -> write; no IO under either. */
      internal fun savePhoneSkill(write: PhoneSkillWrite, onDone: (PhoneSkillInstallResult) -> Unit) {
          val origin = capturePhoneSkillOrigin()?.let(write::bindSaveOrigin)
-@@ -416,6 +750,19 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+@@ -416,6 +759,19 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                      PhoneSkillBundleInstaller.Result.Refused.CONFLICT -> PhoneSkillInstallResult.Refused.CONFLICT
                      PhoneSkillBundleInstaller.Result.Refused.IO, PhoneSkillBundleInstaller.Result.Refused.INVALID -> PhoneSkillInstallResult.Refused.IO
                  }
@@ -23856,7 +23826,7 @@ index 57e1916e0..7adf10ef6 100644
              } finally {
                  // Physical completion precedes any UI callback. A permit already consumed is
                  // not proof of zero publication when the operation fails without a result.
-@@ -581,10 +928,15 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+@@ -581,10 +937,15 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                  p.start(env, if (storage) PhoneStorage.binds() else emptyList(), safe, phone, direct.requested, direct.failed, searchOverlay, authOverlay, speechOverlay,
                      tawcEngine = tawc.saved == true, tawcFailed = tawc.failed) { actualDirect ->
                      // SafeMode.prepare writes its own briefing; leave the original home untouched.
@@ -23904,6 +23874,109 @@ index 6a7ae975e..40539adcd 100644
      }
  
      override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/SpeechRuleCompatibility.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/SpeechRuleCompatibility.kt
+new file mode 100644
+index 000000000..9b657ba4d
+--- /dev/null
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/SpeechRuleCompatibility.kt
+@@ -0,0 +1,97 @@
++package io.github.ccch1mneyyy.dsh_app.runtime
++
++import java.security.MessageDigest
++
++/** Effective runtime text only. Never write these projections into the user's preferences. */
++internal object SpeechRuleCompatibility {
++    // SHA-256 of exact UTF-8 editor bodies from GuestSetup.builtinStreamingText in the listed revisions.
++    private val savedRuleDefaults = setOf(
++        "8a34dc8c4dcb6c6911261a2fbf95e54a529e96768ec4eef1bc9afd50a3e6fa40", // 4aee97d22
++        "d26ff9cc7daa821a8bdc94251fe39ad742b49129e86425357329c7fb90fa2542", // 3b1b75b42
++        "ce4bee344e815fa9e5a1c891adc5e10b8627d128c80abd9d03d316749a786cbf", // bd0514892
++    )
++    // SHA-256 of the entire decoded Tool.description; other tools and near-matches never qualify.
++    private val savedWaitDefaults = setOf(
++        "0187042038185272b7e47443c2c4d2c3edce4e92256fcbeb01a42ca87e240f0d", // 4aee97d22
++        "743b33f5da3ce4b7ce3e863601dc8f0e4ce9338504c32d002b2c1811dda141cd", // 6447cffe5
++        "2e6780b505e8e78f159eee389254b68b7c71be3028c6e5cae60ff65fb96c7c44", // 55852985e
++        "bc6432245139cad58d26b7c1d470d66f5668a2d60a7ec011764a1ea1ed2b994b", // 9266f5a3e
++        "962a9e963d50184136a23993fa60d04a2c22c4f0ee9b9fcef4c8a756d87e50bd", // 90540d2a3
++        "d4bf0c2719de54cf5560b86614556ac182529eb3329b8d0f892c436cf54f5d92", // bdd28acb5
++        "0491dfa99760444ad095ccda64be540a4f442ba76d09672c0b68dc3faf002284", // 3778d394f
++        "09273954d8b8b176500683829e403d97bba2d9ac67c68eae95d8176f837a8bf3", // 219c2035a
++        "0bbaf8cf97fc3f3e9faedd042cd71c8518e41ab42590ca634ad07316b3b01ed8", // 55013ccb4
++        "a114a272634c9d2a17cc1eb1e913b4e9b67aef8a59e4b2bf9c072a246c08d8bd", // e282de20e
++        "b750ccb9213b0f16889a5946c2b4ab96693b2fcc5ab76fef96aa970c1ea60d82", // 9ddbdabb1
++        "da2d3b662cd85266f577de41ae2630d0b69409f0f7b636b8143bfa80f67a23cd", // 884d846a5
++        "70380098d5686ad631fb620ad50b154f29823ae857d3fd3e551a9a4a02663a5e", // 99b92ffa5
++        "f140d4bda9ee1b0e76dedb63adcac0bdb99c1bb54c5609ba156daeba2e6500a3", // 31b2326ae
++        "a7d22658457ece660eb69fab1ed02551712be69f2625f699150d230526bc72a9", // b9cc94deb
++        "2a55a9d49a9dde6c3df19efa76fb9cf020c4f43c3aefe89c6d6e9876a5c6e429", // 8cbb56ef1
++    )
++    private fun fingerprint(text: String): String = MessageDigest.getInstance("SHA-256")
++        .digest(text.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
++
++    fun wasRuleDefault(body: String): Boolean = fingerprint(body) in savedRuleDefaults
++
++    fun effectiveOverride(name: String, stored: String?): String? = when {
++        name != "wait_spoken" || stored.isNullOrBlank() -> stored
++        fingerprint(stored) in savedWaitDefaults -> null
++        else -> withGuide(stored)
++    }
++
++    // Exact standalone bullet lines, verbatim from 4aee97d22. No trimming, substring or regex rewriting.
++    private val legacyLines = setOf(
++        "- **说几次话就调几次 `wait_spoken`**：段数不少也不多，一比一；不是「越少越好」，也不是凑数。",
++        "- **每写出一段，就调用 `mcp__phone__wait_spoken` 等它念完；只有拿到「念完了」，才写下一段。** 第一段也一样，不许从第二段才开始，也不许等用户提醒才等。",
++        "- **在 `wait_spoken` 返回之前，不许写下一段的任何一个字**——不许先写个开头、不许先写标点或省略号、不许先写半句再去等。",
++        "- 返回「被打断」就先停住，听用户说；工具报错、或没回信号，也停住不往下写，绝不允许下一段文字提前冒出来抢读。",
++        "- 没话就不出声：没有新内容时不要垫场词、不要凑一句废话；也不要手里没有待说文字却去调 `wait_spoken`。确认无事可做就直接结束这一轮。",
++        "- **一段只等一次，返回即收口**：每段正文只对应一次 `wait_spoken`。拿到「念完了」之后，要么马上写下一段，要么直接结束这一轮；同一段绝不允许再调第二次，收了口也不许再补——多调一次，这句话就会被重新念一遍。",
++        "- 收到信号之后不许补字：那个返回值是给机器看的状态词，不是跟你说的话。收到后只有两种动作——接着说下一段内容，或者直接结束这一轮；不要复述、不要写括号说明（「（本段已读完）」这类）。尾巴要在等待之前并进正文，返回后再冒出来的字就算新的一段。",
++        // Verified complete lines from the user's saved rule snapshot (not sentence fragments).
++        "- **收尾段**：本轮最后一条要用户听到的正文。收尾段不是“写完就结束”，它必须调用一次 `wait_spoken`。",
++        "- **本轮最后一步必须是工具调用**：`wait_spoken` 返回后不得再输出任何文字——空格、空行、标点、符号、零宽字符、表情，一个都不行。用户听到的最后一句，就是收尾段。",
++        "- **通话里最后一段同样要等**：通话里没有“自动朗读”，收尾段也要先 `wait_spoken` 再收。",
++        "- **纯文本问答可以一整段说完**，说完走一次 `wait_spoken` 再收；任务型回合必须边干边说，禁止把整个任务憋成最后一段。",
++    )
++
++    private const val GUIDE = "【App 运行时说明：朗读回执】流式开启且有本机朗读或通话时，系统按段等待实际播放回执，再放行普通工具和下一次模型请求。wait_spoken 仅用于按需查询；不要空查、逐段重复调用，也不要求用工具收尾。关闭时按普通对话执行。"
++    private val line = Regex("[^\\r\\n]+")
++
++    /** Null means use the current built-in. Keep all other text, including line endings, verbatim.
++     * Only the engine sees the marked note. Re-saving a projected copy cannot duplicate the note. */
++    fun effectiveRules(stored: String?): String? {
++        if (stored.isNullOrBlank() || fingerprint(stored) in savedRuleDefaults) return null
++        val projected = line.replace(stored) { if (it.value in legacyLines) "" else it.value }
++        return withGuide(projected)
++    }
++
++    private fun withGuide(projected: String): String {
++        if (projected.lineSequence().any { it == GUIDE }) return projected
++        val nl = if (projected.contains("\r\n")) "\r\n" else "\n"
++        return projected + (if (projected.endsWith("\n") || projected.endsWith("\r")) "" else nl) + GUIDE
++    }
++
++    /** Only replace a unique, complete, line-delimited managed pair. Preserve every byte outside it.
++     * Return unchanged for malformed, ambiguous or inline markers (including a marker quoted in prose). */
++    fun updateMarked(file: String, begin: String, end: String, section: String, mayReplace: (String) -> Boolean): String {
++        val b = file.indexOf(begin)
++        val e = file.indexOf(end)
++        if (b < 0 && e < 0) {
++            if (section.isEmpty()) return file
++            val nl = if (file.contains("\r\n")) "\r\n" else "\n"
++            return file + (if (file.isEmpty() || file.endsWith('\n')) "" else nl) + section + nl
++        }
++        if (b < 0 || e < b + begin.length || file.indexOf(begin, b + begin.length) >= 0 ||
++            file.indexOf(end, e + end.length) >= 0) return file
++        fun wholeLine(i: Int, marker: String): Boolean {
++            val next = i + marker.length
++            return (i == 0 || file[i - 1] == '\n') && (next == file.length || file[next] == '\n' || file.startsWith("\r\n", next))
++        }
++        if (!wholeLine(b, begin) || !wholeLine(e, end)) return file
++        val old = file.substring(b, e + end.length)
++        if (!mayReplace(old)) return file
++        return file.replaceRange(b, e + end.length, section)
++    }
++}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/share/SharePlugin.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/share/SharePlugin.kt
 index d57fadb37..231f29b3f 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/share/SharePlugin.kt
@@ -39550,6 +39623,68 @@ index 000000000..f0d883164
 +        val b = IntArray(FrameMath.GRID_W * FrameMath.GRID_H) { 200 }
 +        assertTrue(FrameMath.differs(a, b))
 +        assertTrue(FrameMath.pageChanged(a, b))
++    }
++}
+diff --git a/app/android/app/src/test/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/SpeechRuleCompatibilityTest.kt b/app/android/app/src/test/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/SpeechRuleCompatibilityTest.kt
+new file mode 100644
+index 000000000..1fb5a935c
+--- /dev/null
++++ b/app/android/app/src/test/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/SpeechRuleCompatibilityTest.kt
+@@ -0,0 +1,56 @@
++package io.github.ccch1mneyyy.dsh_app.runtime
++
++import junit.framework.TestCase
++
++class SpeechRuleCompatibilityTest : TestCase() {
++    private val begin = "<!-- dsh-app:streaming -->"
++    private val end = "<!-- /dsh-app:streaming -->"
++    private val legacy = "- **收尾段**：本轮最后一条要用户听到的正文。收尾段不是“写完就结束”，它必须调用一次 `wait_spoken`。"
++    // Exact catalog text from 4aee97d22, not a reconstructed substring.
++    private val description = "仅流式回复开启时适用；关闭时按普通对话执行，不要求分段汇报或等待。**开启时，每写完一段正文，立刻调用本工具，然后停住：在它返回之前，一个字都不许写下一段，也不许调任何别的工具。**不做判断，不区分第一段、中间段、最后一段，全部都要调。返回 spoken=这段真念完了，可以写下一段或结束；interrupted=被打断，停下听机主；turn_end=整轮已结束，直接收；skipped=这段没念（朗读关着或没通道），照常往下走别重试。同一段只调一次。收到返回值后不许补字，尾巴要在等待之前并进正文。"
++
++    fun testCatalogOnlyExactWholeDefaultAndCorrectTool() {
++        assertNull(SpeechRuleCompatibility.effectiveOverride("wait_spoken", description))
++        assertEquals(description, SpeechRuleCompatibility.effectiveOverride("other", description))
++        val user = "$description — my correction  "
++        val effective = SpeechRuleCompatibility.effectiveOverride("wait_spoken", user)!!
++        assertTrue(effective.startsWith("$user\n【App 运行时说明"))
++        assertEquals(effective, SpeechRuleCompatibility.effectiveOverride("wait_spoken", effective))
++    }
++
++    fun testOnlyExactStandaloneLegacyLinesAreReplacedAtRuntime() {
++        val almost = " $legacy"
++        val custom = "keep trailing spaces   \r\n$legacy\r\n$almost\r\nembedded: $legacy\r\nfooter\r\n"
++        val runtime = SpeechRuleCompatibility.effectiveRules(custom)!!
++        assertTrue(runtime.startsWith("keep trailing spaces   \r\n\r\n$almost\r\nembedded: $legacy\r\nfooter\r\n【App 运行时说明"))
++        assertEquals(runtime, SpeechRuleCompatibility.effectiveRules(runtime))
++        assertNull(SpeechRuleCompatibility.effectiveRules(null))
++        assertTrue(custom.contains("\r\n$legacy\r\n"))
++    }
++
++    fun testAmbiguousMarkersNeverTruncateTheFile() {
++        for (text in listOf("user\n$begin\nmust keep", "$end\nuser", "$begin\n$begin\nx\n$end\n",
++                "literal: $begin\nx\n$end", "$end\nx\n$begin")) {
++            assertEquals(text, SpeechRuleCompatibility.updateMarked(text, begin, end, "replacement") { true })
++        }
++    }
++
++    fun testUnknownBlockSurvivesToggleAndResave() {
++        val file = "user\r\n$begin\r\nuser edited even the managed area\r\n$end\r\nlast  \r\n"
++        for (next in listOf("", "$begin\nnew\n$end")) {
++            assertEquals(file, SpeechRuleCompatibility.updateMarked(file, begin, end, next) { false })
++        }
++    }
++
++    fun testUpdateOneOwnedPairKeepsOutsideExactlyAndIsIdempotent() {
++        val old = "$begin\nold\n$end"
++        val next = "$begin\nnew\n$end"
++        val prefix = "my custom section  \r\n\r\n"; val suffix = "\r\nmy footer\t\r\n\r\n"
++        val file = prefix + old + suffix
++        val result = SpeechRuleCompatibility.updateMarked(file, begin, end, next) { it == old }
++        assertEquals(prefix + next + suffix, result)
++        assertEquals(result, SpeechRuleCompatibility.updateMarked(result, begin, end, next) { it == next })
++        assertEquals(prefix + suffix, SpeechRuleCompatibility.updateMarked(result, begin, end, "") { it == next })
++        assertEquals(prefix, SpeechRuleCompatibility.updateMarked(prefix, begin, end, "") { true })
 +    }
 +}
 diff --git a/app/android/app/src/test/kotlin/io/github/ccch1mneyyy/dsh_app/web/WebFilePolicyTest.kt b/app/android/app/src/test/kotlin/io/github/ccch1mneyyy/dsh_app/web/WebFilePolicyTest.kt
@@ -132980,7 +133115,7 @@ index 000000000..659e243e0
 +  }
 +}
 diff --git a/app/lib/speech/call/chat_call.dart b/app/lib/speech/call/chat_call.dart
-index b9b8ffab6..5e2b46869 100644
+index b9b8ffab6..23f628d9b 100644
 --- a/app/lib/speech/call/chat_call.dart
 +++ b/app/lib/speech/call/chat_call.dart
 @@ -4,18 +4,90 @@
@@ -133135,18 +133270,33 @@ index b9b8ffab6..5e2b46869 100644
      _before = {
        for (final item in state.items)
          if (item is AssistantChatItem) item.key,
-@@ -73,13 +174,38 @@ class ChatCallConversation implements CallConversation {
+@@ -73,13 +174,52 @@ class ChatCallConversation implements CallConversation {
      _tracking = true;
      _sawRunning = state.running;
      _last = '';
 +    _lastSteps = 0;
 +    _userCount = state.items.whereType<UserChatItem>().length;
++    SpeechLease? admitted;
++    bool current() => !_disposed && epoch == _sendEpoch && _host == _container.read(activeHostProvider);
++    bool needsReceipt() => _host.isLocal && _container.read(operatingSystemProvider) == 'android' &&
++        identical(ActiveCall.instance.conversation, this) && ActiveCall.hasLiveCall && _container.read(streamingRepliesProvider);
++    Future<bool> admit() async {
++      if (_host.isLocal && _container.read(operatingSystemProvider) == 'android') {
++        await _container.read(streamingRepliesProvider.notifier).restored;
++      }
++      if (!current()) return false;
++      _syncLease();
++      if (!needsReceipt()) return true;
++      final owner = _lease;
++      if (owner == null || !await owner.confirm()) return false;
++      admitted = owner;
++      return current() && identical(owner, _lease) && !owner.closed;
++    }
      final bool ok;
      if (state.singleQuestion case final request? when state.openApproval == null) {
 +      _cursor!.turn = activeTurn;
 +      _syncLease();
-+      await _lease?.ready;
-+      if (_disposed || epoch != _sendEpoch || _host != _container.read(activeHostProvider)) return false;
++      if (!await admit()) return false;
        ok = await chat.answer(request, [QuestionAnswer(request.questions.single.id, custom: text)]);
      } else {
 -      ok = await chat.send(text);
@@ -133163,10 +133313,9 @@ index b9b8ffab6..5e2b46869 100644
 +        beforeDeliver: (requestId) async {
 +          if (_disposed || epoch != _sendEpoch) return false;
 +          _cursor!.requestId = requestId;
-+          _syncLease();
-+          await _lease?.ready;
-+          return !_disposed && epoch == _sendEpoch && _host == _container.read(activeHostProvider);
++          return admit();
 +        },
++        deliveryAllowed: () => current() && (!needsReceipt() || (admitted != null && !admitted!.closed && identical(_lease, admitted))),
 +      );
      }
 +    if (epoch != _sendEpoch) return ok;
@@ -133175,7 +133324,7 @@ index b9b8ffab6..5e2b46869 100644
        _tracking = false;
        return false;
      }
-@@ -87,38 +213,134 @@ class ChatCallConversation implements CallConversation {
+@@ -87,38 +227,134 @@ class ChatCallConversation implements CallConversation {
      // A turn that never starts (sent while another one wraps up): give up waiting after a while.
      _idle?.cancel();
      _idle = Timer(const Duration(seconds: 90), () {
@@ -133322,7 +133471,7 @@ index b9b8ffab6..5e2b46869 100644
      if (id == null) return;
      if (_container.read(chatProvider(id)).running) await _container.read(chatProvider(id).notifier).cancel();
    }
-@@ -126,7 +348,14 @@ class ChatCallConversation implements CallConversation {
+@@ -126,7 +362,14 @@ class ChatCallConversation implements CallConversation {
    @override
    void dispose() {
      _disposed = true;
@@ -152924,10 +153073,10 @@ index 3a769505e..d88562b34 100644
  }
 diff --git a/runtime/tests/bridge-speech-gate.test.mjs b/runtime/tests/bridge-speech-gate.test.mjs
 new file mode 100644
-index 000000000..ec9a00f9b
+index 000000000..704d7ebbe
 --- /dev/null
 +++ b/runtime/tests/bridge-speech-gate.test.mjs
-@@ -0,0 +1,345 @@
+@@ -0,0 +1,411 @@
 +import assert from 'node:assert/strict';
 +import { mkdtemp, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 +import { tmpdir } from 'node:os';
@@ -153273,6 +153422,72 @@ index 000000000..ec9a00f9b
 +      assert.equal(timeline.find(e => e.type === 'turn/end').data.reason.kind, mode === 'release-after-commit' ? 'blocked' : 'completed');
 +    });
 +}
++
++// No explicit sync tool: the actual ReactLoop gets three ordinary bash calls
++// in three different responses. Only the model stream and App files are peers.
++test('call owner bound to prompt RPC paces two real shell steps without wait_spoken; disabling releases the third',
++  { skip: !process.env.DSH_PREFIX, timeout: 20000 }, async t => {
++    const requestId = 'outbound-call-prompt', callOwner = { mode: 'call', requestId, ownerId: 'live-call-reader' };
++    function reply(n) {
++      if (n === 4) return textResponse('After disabling.');
++      assert(n > 0 && n < 4, 'no extra model request');
++      const args = { command: `printf ran > call-flag-${n}`, description: 'Write a fixture-local flag' };
++      return sseResponse([
++        { type: 'message_start', message: { id: `m${n}`, type: 'message', role: 'assistant', model: 'c750-fixture-model', content: [], stop_reason: null, usage: { input_tokens: 5, output_tokens: 0 } } },
++        { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
++        { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: `Call paragraph ${n}.` } },
++        { type: 'content_block_stop', index: 0 },
++        { type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: `call-${n}`, name: 'bash', input: {} } },
++        { type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: JSON.stringify(args) } },
++        { type: 'content_block_stop', index: 1 },
++        { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 5 } }, { type: 'message_stop' },
++      ]);
++    }
++    const f = await createFixture({ withRecall: false, transport: (_req, n) => reply(n) });
++    t.after(() => f.dispose());
++    for (const name of ['dsh-subprocess-local', 'dsh-bash-local', 'dsh-shell-env']) {
++      const mod = await f.engine.load(name);
++      await f.ctx.plugin(mod.default ?? mod, { cwd: f.home, timeoutMs: 5000 }).await();
++    }
++    f.ctx.provide('workingDirectory', { ensure: async () => f.home });
++    await f.ctx.plugin(await f.engine.load('dsh-tool-bash'), {}).await();
++    const { agent } = await f.createAgent('call-session', { preset: 'ordinary' });
++    assert.equal(f.ctx.tools.executable(WAIT, agent), undefined);
++    const root = join(f.home, 'dsh-app', 'speech-gate', 'v1'), io = await protocol(root, agent.id);
++    installSpeechGate(f.ctx, { root, pollMs: 5, maxWaitMs: 3000 }); await io.owner(callOwner);
++    const rows = [], calls = [], ends = [];
++    f.ctx.on('session/event', (s, e) => {
++      if (s !== agent.session) return;
++      if (e.type === 'assistant/message') rows.push(e);
++      if (e.type === 'tool/call') calls.push(e.data.name);
++      if (e.type === 'turn/end') ends.push(e.data.reason.kind);
++    });
++    agent.followup(f.engine.llm.createUserMessage({ source: { kind: 'user', rpcId: requestId }, content: [text('Start call')] }));
++    const run = agent.whenIdle();
++    for (const n of [1, 2, 3]) {
++      const deadline = performance.now() + 4000;
++      while (calls.length < n) { assert(performance.now() < deadline, `expected call ${n}`); await delay(5); }
++      const row = rows[n - 1];
++      assert.equal(row.data.step, n); assert.equal(row.data.turn, 1);
++      if (n > 1) {
++        assert(row.seq > rows[n - 2].seq);
++        assert.equal(await readFile(join(f.home, `call-flag-${n - 1}`), 'utf8'), 'ran');
++      }
++      // Same session and durable seq, but the prior chat reader cannot
++      // acknowledge the active voice call, including after the first ACK.
++      await io.receipt(row.seq, 'done', { ownerId: 'old-chat-reader' });
++      await delay(40);
++      assert.equal(f.requests.length, n, 'no following POST while this segment is pending');
++      await assert.rejects(readFile(join(f.home, `call-flag-${n}`)), { code: 'ENOENT' });
++      if (n < 3) await io.receipt(row.seq, 'done', { ownerId: callOwner.ownerId });
++      else await io.owner({ ...callOwner, released: 'disabled' }); // no receipt for the third or final segment
++    }
++    await run;
++    assert.equal(await readFile(join(f.home, 'call-flag-3'), 'utf8'), 'ran');
++    assert.equal(f.requests.length, 4); assert.equal(rows.length, 4);
++    assert.deepEqual(calls, ['bash', 'bash', 'bash']); assert.deepEqual(ends, ['completed']);
++    for (const req of f.requests) assert(!req.body.tools?.some(tool => tool.name === WAIT));
++  });
 diff --git a/tooling/build-wake-apk.sh b/tooling/build-wake-apk.sh
 new file mode 100644
 index 000000000..1d7f139d4
