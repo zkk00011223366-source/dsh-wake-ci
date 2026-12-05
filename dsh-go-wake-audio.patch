@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Sat, 05 Dec 2026 12:50:13 +0800
+Date: Sat, 05 Dec 2026 13:02:39 +0800
 Subject: [PATCH] kongkong private build
 
- ...zzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-speech-gate.diff |   52 +
+ runtime/patches/pins.json                          |  184 +-
  tooling/build-wake-apk.sh                          |   68 +
- 557 files changed, 45466 insertions(+), 2946 deletions(-)
+ 555 files changed, 45405 insertions(+), 2946 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a0..3e877c7ee 100644
@@ -9553,7 +9553,7 @@ index a09015e7d..f099f843c 100644
          /** No confirmation surface is reachable, so this one action did not run. */
          // l10n:keep agent no-gate protocol
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
-index cbfb0de38..0e170338a 100644
+index cbfb0de38..0c3ea4cc6 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
 @@ -22,8 +22,33 @@ object PhoneToolCatalog {
@@ -9976,7 +9976,7 @@ index cbfb0de38..0e170338a 100644
 +        Tool(
 +            WAIT_SPOKEN,
 +            // l10n:keep agent tool catalog
-+            "这段的朗读节奏由引擎自动管理：你写完一段，引擎会等这段念完才放行下一段，你不需要调用本工具。只有你想主动确认某一段的朗读状态时才用；不调也不会让节奏乱掉。返回 spoken=这段念完了；interrupted=被打断；turn_end=整轮结束；skipped=这段没念（朗读关着或没通道）。同一段别调两次。",
++            "**每写完一段正文，立刻调用本工具，然后停住：在它返回之前，一个字都不许写下一段，也不许调任何别的工具。**不做判断，不区分第一段、中间段、最后一段，全部都要调。返回 spoken=这段真念完了，可以写下一段或结束；interrupted=被打断，停下听机主；turn_end=整轮已结束，直接收；skipped=这段没念（朗读关着或没通道），照常往下走别重试。同一段只调一次。收到返回值后不许补字，尾巴要在等待之前并进正文。",
 +            emptyMap(),
 +            emptyList(),
 +        ),
@@ -135974,7 +135974,7 @@ index 0702d0aed..bde4c2c38 100644
    }
    return rows;
 diff --git a/app/lib/ui/chat/chat_screen.dart b/app/lib/ui/chat/chat_screen.dart
-index 46d2fd320..5372230a4 100644
+index 46d2fd320..7240e9e58 100644
 --- a/app/lib/ui/chat/chat_screen.dart
 +++ b/app/lib/ui/chat/chat_screen.dart
 @@ -14,11 +14,13 @@ import 'package:flutter/services.dart';
@@ -136077,7 +136077,7 @@ index 46d2fd320..5372230a4 100644
        _switchDraft(next);
      });
      ref.listenManual(activeConnectionProvider.select((c) => c.value?.client), (_, _) {
-@@ -530,8 +575,274 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -530,8 +575,275 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      return size.width < WindowClass.mediumMin && size.height >= WindowClass.compactHeight;
    }
  
@@ -136179,6 +136179,8 @@ index 46d2fd320..5372230a4 100644
 +        final finished = prev!.id;
 +        if (_autoReading != finished) return;
 +        _autoReading = null;
++        // 真的结束了才算「念过」：wait_spoken 只能靠它放行。
++        if (finished != null) _autoReadSeen.add(finished);
 +        // 引擎闸门：这一段结束了就放行——念完、失败、被掐断都一样，
 +        // 不然引擎会在那里干等，整轮停住。
 +        unawaited(PhoneChannel().kkGateAck());
@@ -136235,7 +136237,8 @@ index 46d2fd320..5372230a4 100644
 +      // 比打开会话那一刻更旧的消息：历史，永远不念。
 +      final seq = item.seq;
 +      if (seq != null && seq <= _autoReadBaselineSeq) continue;
-+      // 已经排过队、念过的：不再念。
++      // 已经在队列里、真的念过：不再念。
++      if (_autoReadPending.any((e) => e.key == item.key)) continue;
 +      if (_autoReadSeen.contains(item.key)) continue;
 +      // 最后一段还在写：等它写稳（下一个段落出现或整轮结束）再念。
 +      final complete = i != lastAssistant || !state.running;
@@ -136250,8 +136253,7 @@ index 46d2fd320..5372230a4 100644
 +        diagWake('auto-read: skipped (auto=$auto inCall=$inCall)');
 +        continue;
 +      }
-+      // 标记的是「真的排过队」，不是「扫到过」。
-+      _autoReadSeen.add(item.key);
++      // 进队列不算念过：名字等真的念完（listener）再写。
 +      diagWake('auto-read: queue chars=${text.length}');
 +      _autoReadPending.add((key: item.key, text: text));
 +    }
@@ -136296,7 +136298,6 @@ index 46d2fd320..5372230a4 100644
 +    if (_autoReading != key) {
 +      _autoReadPending.removeWhere((e) => e.key == key);
 +      _autoReadPending.insert(0, (key: key, text: text));
-+      _autoReadSeen.add(key);
 +      _pumpAutoRead();
 +    }
 +    return wait.future;
@@ -136352,7 +136353,7 @@ index 46d2fd320..5372230a4 100644
      _toTop?.dispose();
      _dropPreparedPhoneSkill();
      WidgetsBinding.instance.removeObserver(this);
-@@ -1072,6 +1383,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1072,6 +1384,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
          if (ownsDraft() && mounted) await _startCall(ownsDraft);
          return;
        }
@@ -136363,7 +136364,7 @@ index 46d2fd320..5372230a4 100644
        if (choice is GenerateChoice) {
          if (ownsDraft()) _enterGenerate();
          return;
-@@ -1474,33 +1789,94 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1474,33 +1790,94 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      showUsageSheet(context, sessionId: sessionId, model: model);
    }
  
@@ -136466,7 +136467,7 @@ index 46d2fd320..5372230a4 100644
      );
    }
  
-@@ -2176,6 +2552,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -2176,6 +2553,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                                        strip: false,
                                      ),
                                    ),
@@ -150361,25 +150362,10 @@ index 000000000..6ed9ad691
 +  });
 +}
 diff --git a/runtime/patches/pins.json b/runtime/patches/pins.json
-index 3a769505e..6fdf9c16c 100644
+index 3a769505e..d88562b34 100644
 --- a/runtime/patches/pins.json
 +++ b/runtime/patches/pins.json
-@@ -2302,6 +2302,14 @@
-         }
-       }
-     },
-+    "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-speech-gate.diff": {
-+      "0.2.2-rc.1": {
-+        "node_modules/@deepseek-ai/dsh-agent-loop/lib/index.js": {
-+          "after": "9dd76b89957040e2ee33348c785c68b77d77a66d107185c1b365659ab5d32c51",
-+          "before": "bd6312f32ed51becac225e349061817c4c27ca0cf587124f923ce0fa860e94b1"
-+        }
-+      }
-+    },
-     "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-phone-run-end-schema.diff": {
-       "0.2.2-rc.1": {
-         "node_modules/@deepseek-ai/dsh-mcp-client/lib/index.js": {
-@@ -2330,21 +2338,44 @@
+@@ -2330,21 +2330,44 @@
    "schema": 2,
    "targetSets": {
      "android": [
@@ -150425,7 +150411,7 @@ index 3a769505e..6fdf9c16c 100644
        "z-plugin-install-log-utf8.diff",
        "zz-direct-runtime.diff",
        "zzz-config-editor-path.diff",
-@@ -2437,16 +2468,11 @@
+@@ -2437,16 +2460,11 @@
        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-workspace-capture-recovery.diff",
        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-fs-parent-kind.diff",
        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-fs-line-style.diff",
@@ -150442,7 +150428,7 @@ index 3a769505e..6fdf9c16c 100644
        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-session-cold-hint-stat.diff",
        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-session-preset-resume-errors.diff",
        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-loader-entry-lifecycle.diff",
-@@ -2455,48 +2481,85 @@
+@@ -2455,48 +2473,84 @@
        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-storage-json-postpublish.diff",
        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-credentials-record-own-key.diff",
        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-piai-credential-wait-cancel.diff",
@@ -150452,7 +150438,6 @@ index 3a769505e..6fdf9c16c 100644
        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-phone-caller.diff",
        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-companion-signals.diff",
        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-phone-run-end.diff",
-+      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-speech-gate.diff",
        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-phone-run-end-schema.diff",
        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-phone-run-end-retry.diff",
 -      "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-phone-run-end-live-retry.diff",
@@ -150548,7 +150533,7 @@ index 3a769505e..6fdf9c16c 100644
        "z-plugin-install-log-utf8.diff",
        "zz-direct-runtime.diff",
        "zzz-config-editor-path.diff",
-@@ -2517,6 +2580,7 @@
+@@ -2517,6 +2571,7 @@
        "zzzzzzz-job-ring-trim.diff",
        "zzzzzzz-jsonl-root-check-retry.diff",
        "zzzzzzz-mcp-resource-lookup.diff",
@@ -150556,7 +150541,7 @@ index 3a769505e..6fdf9c16c 100644
        "zzzzzzz-piai-developer-tools.diff",
        "zzzzzzz-plugin-list-index.diff",
        "zzzzzzz-preset-owner-dispose.diff",
-@@ -2533,11 +2597,13 @@
+@@ -2533,11 +2588,13 @@
        "zzzzzzz-web-fetch-redirect-cleanup.diff",
        "zzzzzzz-workspace-observation-queue.diff",
        "zzzzzzzz-model-defaults.diff",
@@ -150570,7 +150555,7 @@ index 3a769505e..6fdf9c16c 100644
        "zzzzzzzzz-plugin-detail-body-cancel.diff",
        "zzzzzzzzz-plugin-manager-metadata-inventory.diff",
        "zzzzzzzzz-prompt-admission.diff",
-@@ -2555,17 +2621,25 @@
+@@ -2555,17 +2612,25 @@
        "zzzzzzzzz-tool-history-lookup.diff",
        "zzzzzzzzz-workspace-domain-close.diff",
        "zzzzzzzzzz-agent-team-input-recovery.diff",
@@ -150596,7 +150581,7 @@ index 3a769505e..6fdf9c16c 100644
        "zzzzzzzzzzzzzz-plugin-manager-lock-lifetime.diff",
        "zzzzzzzzzzzzzzz-read-line-surrogate.diff",
        "zzzzzzzzzzzzzzz-workflow-result-unicode.diff",
-@@ -2589,16 +2663,11 @@
+@@ -2589,16 +2654,11 @@
        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-workspace-capture-recovery.diff",
        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-fs-parent-kind.diff",
        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-fs-line-style.diff",
@@ -150613,7 +150598,7 @@ index 3a769505e..6fdf9c16c 100644
        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-session-cold-hint-stat.diff",
        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-session-preset-resume-errors.diff",
        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-loader-entry-lifecycle.diff",
-@@ -2607,73 +2676,13 @@
+@@ -2607,73 +2667,13 @@
        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-storage-json-postpublish.diff",
        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-credentials-record-own-key.diff",
        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-piai-credential-wait-cancel.diff",
@@ -150688,73 +150673,6 @@ index 3a769505e..6fdf9c16c 100644
      ]
    }
  }
-diff --git a/runtime/patches/series b/runtime/patches/series
-index fb8640337..e52d1cb37 100644
---- a/runtime/patches/series
-+++ b/runtime/patches/series
-@@ -192,3 +192,4 @@ ohos-piai-empty-models.diff
- ohos-mcp-start-close.diff
- ohos-jobs-active.diff
- ohos-piai-text-preabort.diff
-+zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-speech-gate.diff
-diff --git a/runtime/patches/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-speech-gate.diff b/runtime/patches/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-speech-gate.diff
-new file mode 100644
-index 000000000..eabea6eaa
---- /dev/null
-+++ b/runtime/patches/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-speech-gate.diff
-@@ -0,0 +1,52 @@
-+# dsh-go: hold the loop at each spoken text block until the phone says it finished reading it; only while AGENTS.md carries the streaming rule section.
-+--- a/node_modules/@deepseek-ai/dsh-agent-loop/lib/index.js
-++++ b/node_modules/@deepseek-ai/dsh-agent-loop/lib/index.js
-+@@ -237,6 +237,40 @@
-+ */
-+ const SOURCE = "runtime-context";
-+ const CLEARED = "Current runtime context: none. Earlier runtime-context snapshots no longer apply.";
-++/**
-++* dsh-go: wait for the phone to finish speaking one text block before the loop
-++* reads on. The app drops a marker file when the block has been spoken; without
-++* the marker directory (app built without the gate) this returns at once.
-++*/
-++async function dshGoSpeechGate(signal) {
-++	const base = `${process.env.DSH_HOME || `${process.env.HOME || "/root"}/.dsh`}/kk-gate`;
-++	try {
-++		const fs = await import("node:fs");
-++		// 联动流式开关：AGENTS.md 里没有那段流式规则，就不拦。
-++		try {
-++			const agents = `${process.env.DSH_HOME || `${process.env.HOME || "/root"}/.dsh`}/AGENTS.md`;
-++			if (!fs.readFileSync(agents, "utf8").includes("<!-- dsh-app:streaming -->")) return;
-++		} catch {
-++			return;
-++		}
-++		fs.mkdirSync(base, { recursive: true });
-++		const token = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-++		fs.writeFileSync(`${base}/pending`, token);
-++		const deadline = Date.now() + 10000;
-++		while (Date.now() < deadline) {
-++			if (signal?.aborted) break;
-++			if (fs.existsSync(`${base}/ack`)) {
-++				try {
-++					if (fs.readFileSync(`${base}/ack`, "utf8").trim() === token) break;
-++				} catch {}
-++			}
-++			await new Promise((resolve) => setTimeout(resolve, 40));
-++		}
-++		try { fs.unlinkSync(`${base}/ack`); } catch {}
-++		try { fs.unlinkSync(`${base}/pending`); } catch {}
-++	} catch {}
-++}
-++
-+ function isOwned(message) {
-+ 	return message.source.kind === SOURCE;
-+ }
-+@@ -953,6 +987,7 @@
-+ 				for await (const chunk of stream) {
-+ 					signal.throwIfAborted();
-+ 					live.push(chunk);
-++					if (chunk.type === "block-end" && chunk.block && chunk.block.type === "text" && typeof chunk.block.text === "string" && chunk.block.text.trim() !== "") await dshGoSpeechGate(signal);
-+ 				}
-+ 				signal.throwIfAborted();
-+ 			} catch (error) {
 diff --git a/tooling/build-wake-apk.sh b/tooling/build-wake-apk.sh
 new file mode 100644
 index 000000000..1d7f139d4
