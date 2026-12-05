@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Sat, 05 Dec 2026 13:25:24 +0800
+Date: Sat, 05 Dec 2026 13:28:05 +0800
 Subject: [PATCH] kongkong private build
 
  runtime/patches/pins.json                          |  184 +-
  tooling/build-wake-apk.sh                          |   68 +
- 555 files changed, 45406 insertions(+), 2946 deletions(-)
+ 555 files changed, 45429 insertions(+), 2946 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a0..3e877c7ee 100644
@@ -133833,7 +133833,7 @@ index 2b839a953..4552215a7 100644
    void _close(SpeechOutEvent event) {
      if (_ended) return;
 diff --git a/app/lib/speech/read_aloud.dart b/app/lib/speech/read_aloud.dart
-index 580c9dc24..4fcf5aaa0 100644
+index 580c9dc24..765e0e9da 100644
 --- a/app/lib/speech/read_aloud.dart
 +++ b/app/lib/speech/read_aloud.dart
 @@ -7,11 +7,14 @@ import 'dart:async';
@@ -133914,11 +133914,44 @@ index 580c9dc24..4fcf5aaa0 100644
            onError?.call(error);
          case SpeechOutLevel():
            break;
-@@ -93,11 +121,18 @@ class ReadAloudController extends Notifier<ReadAloudState> {
+@@ -93,11 +121,51 @@ class ReadAloudController extends Notifier<ReadAloudState> {
        ..finish();
    }
  
 -  void _clear(SpeechOut out) {
++  /// 当前在念的那段（null = 空闲）。
++  String? get currentId => state.id;
++
++  /// 等当前这一段的音频结束：念完=spoken，被打断=interrupted，失败=skipped。
++  /// 这是跟语音通话完全一样的等待方式——绑在音频对象上，不看任何队列状态。
++  Future<String> waitCurrent() {
++    final out = _out;
++    if (out == null) return Future.value('spoken');
++    final done = Completer<String>();
++    late StreamSubscription<SpeechOutEvent> sub;
++    sub = out.events.listen((event) {
++      switch (event) {
++        case SpeechOutDone():
++          if (!done.isCompleted) done.complete('spoken');
++        case SpeechOutStopped():
++          if (!done.isCompleted) done.complete('interrupted');
++        case SpeechOutFailed():
++          if (!done.isCompleted) done.complete('skipped');
++        case SpeechOutStarted():
++        case SpeechOutLevel():
++          break;
++      }
++      if (done.isCompleted) unawaited(sub.cancel());
++    });
++    return done.future;
++  }
++
++  /// 直接把这一段播出去，并等它的音频结束（通话里就是这么做的）。
++  Future<String> playAndWait(String id, String markdown) async {
++    await toggle(id, markdown);
++    return waitCurrent();
++  }
++
 +  /// 这一段是怎么结束的：done / stopped / failed。聊天页靠它区分「念完了」和「被打断」。
 +  String? _endedReason;
 +
@@ -133934,7 +133967,7 @@ index 580c9dc24..4fcf5aaa0 100644
      state = const ReadAloudState();
    }
  
-@@ -117,7 +152,10 @@ class ReadAloudController extends Notifier<ReadAloudState> {
+@@ -117,7 +185,10 @@ class ReadAloudController extends Notifier<ReadAloudState> {
      unawaited(_sub?.cancel());
      _sub = null;
      out?.stop();
@@ -135974,7 +136007,7 @@ index 0702d0aed..bde4c2c38 100644
    }
    return rows;
 diff --git a/app/lib/ui/chat/chat_screen.dart b/app/lib/ui/chat/chat_screen.dart
-index 46d2fd320..1fc1e527a 100644
+index 46d2fd320..d5776997b 100644
 --- a/app/lib/ui/chat/chat_screen.dart
 +++ b/app/lib/ui/chat/chat_screen.dart
 @@ -14,11 +14,13 @@ import 'package:flutter/services.dart';
@@ -136077,7 +136110,7 @@ index 46d2fd320..1fc1e527a 100644
        _switchDraft(next);
      });
      ref.listenManual(activeConnectionProvider.select((c) => c.value?.client), (_, _) {
-@@ -530,8 +575,276 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -530,8 +575,266 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      return size.width < WindowClass.mediumMin && size.height >= WindowClass.compactHeight;
    }
  
@@ -136286,22 +136319,12 @@ index 46d2fd320..1fc1e527a 100644
 +    if (text.isEmpty) return 'spoken';
 +    if (!RegExp(r'[\p{L}\p{N}]', unicode: true).hasMatch(text)) return 'spoken';
 +    final key = item.key;
-+    // 这一段已经念完（模型问得比朗读慢，或它连问两次）：不再重念一遍，
-+    // 直接按「念完了」回它。
-+    if (_autoReading != key &&
-+        !_autoReadPending.any((e) => e.key == key) &&
-+        _autoReadSeen.contains(key)) {
-+      return 'spoken';
-+    }
-+    final wait = Completer<String>();
-+    _spokenWait = wait;
-+    _spokenWaitKey = key;
-+    if (_autoReading != key) {
-+      _autoReadPending.removeWhere((e) => e.key == key);
-+      _autoReadPending.insert(0, (key: key, text: text));
-+      _pumpAutoRead();
-+    }
-+    return wait.future;
++    final read = ref.read(readAloudProvider.notifier);
++    // 跟语音通话一模一样：直接绑当前这段的音频。正在念它就等它，
++    // 没在念就当场播出去再等——不看队列、不看标记，只等声音结束。
++    if (read.currentId == key) return read.waitCurrent();
++    _autoReadSeen.remove(key);
++    return read.playAndWait(key, maskSecrets(text, mark: ''));
 +  }
 +
 +  void _completeSpokenWait(String outcome) {
@@ -136354,7 +136377,7 @@ index 46d2fd320..1fc1e527a 100644
      _toTop?.dispose();
      _dropPreparedPhoneSkill();
      WidgetsBinding.instance.removeObserver(this);
-@@ -1072,6 +1385,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1072,6 +1375,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
          if (ownsDraft() && mounted) await _startCall(ownsDraft);
          return;
        }
@@ -136365,7 +136388,7 @@ index 46d2fd320..1fc1e527a 100644
        if (choice is GenerateChoice) {
          if (ownsDraft()) _enterGenerate();
          return;
-@@ -1474,33 +1791,94 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1474,33 +1781,94 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      showUsageSheet(context, sessionId: sessionId, model: model);
    }
  
@@ -136468,7 +136491,7 @@ index 46d2fd320..1fc1e527a 100644
      );
    }
  
-@@ -2176,6 +2554,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -2176,6 +2544,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                                        strip: false,
                                      ),
                                    ),
