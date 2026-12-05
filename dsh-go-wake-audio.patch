@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Sat, 05 Dec 2026 14:26:48 +0800
+Date: Sat, 05 Dec 2026 15:06:33 +0800
 Subject: [PATCH] kongkong private build
 
- runtime/patches/pins.json                          |  184 +-
+ runtime/tests/bridge-speech-gate.test.mjs          |  213 ++
  tooling/build-wake-apk.sh                          |   68 +
- 559 files changed, 45536 insertions(+), 3014 deletions(-)
+ 567 files changed, 46546 insertions(+), 3027 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a0..3e877c7ee 100644
@@ -9541,7 +9541,7 @@ index a09015e7d..f099f843c 100644
          /** No confirmation surface is reachable, so this one action did not run. */
          // l10n:keep agent no-gate protocol
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
-index cbfb0de38..0c3ea4cc6 100644
+index cbfb0de38..077746876 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
 @@ -22,8 +22,33 @@ object PhoneToolCatalog {
@@ -9964,7 +9964,7 @@ index cbfb0de38..0c3ea4cc6 100644
 +        Tool(
 +            WAIT_SPOKEN,
 +            // l10n:keep agent tool catalog
-+            "**每写完一段正文，立刻调用本工具，然后停住：在它返回之前，一个字都不许写下一段，也不许调任何别的工具。**不做判断，不区分第一段、中间段、最后一段，全部都要调。返回 spoken=这段真念完了，可以写下一段或结束；interrupted=被打断，停下听机主；turn_end=整轮已结束，直接收；skipped=这段没念（朗读关着或没通道），照常往下走别重试。同一段只调一次。收到返回值后不许补字，尾巴要在等待之前并进正文。",
++            "仅流式回复开启时适用；关闭时按普通对话执行，不要求分段汇报或等待。**开启时，每写完一段正文，立刻调用本工具，然后停住：在它返回之前，一个字都不许写下一段，也不许调任何别的工具。**不做判断，不区分第一段、中间段、最后一段，全部都要调。返回 spoken=这段真念完了，可以写下一段或结束；interrupted=被打断，停下听机主；turn_end=整轮已结束，直接收；skipped=这段没念（朗读关着或没通道），照常往下走别重试。同一段只调一次。收到返回值后不许补字，尾巴要在等待之前并进正文。",
 +            emptyMap(),
 +            emptyList(),
 +        ),
@@ -24110,7 +24110,7 @@ index ed18339af..a705bf448 100644
          fun wav(pcm: ByteArray): ByteArray {
              val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/speech/SpeechPlugin.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/speech/SpeechPlugin.kt
-index f5a0b8ad0..07ecd48f2 100644
+index f5a0b8ad0..6419bc99d 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/speech/SpeechPlugin.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/speech/SpeechPlugin.kt
 @@ -1,5 +1,7 @@
@@ -24121,7 +24121,32 @@ index f5a0b8ad0..07ecd48f2 100644
  import android.Manifest
  import android.content.Context
  import android.content.pm.PackageManager
-@@ -160,10 +162,15 @@ class SpeechPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandl
+@@ -45,6 +47,8 @@ class SpeechPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandl
+     private val main = Handler(Looper.getMainLooper())
+     private val audio by lazy { context.getSystemService(AudioManager::class.java) }
+ 
++    private val receiptStore by lazy { SpeechReceiptStore(context) }
++
+     private var stream: PcmStream? = null
+     private var focus: AudioFocusRequest? = null
+ 
+@@ -62,6 +66,7 @@ class SpeechPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandl
+ 
+     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+         methods.setMethodCallHandler(null)
++        receiptStore.release()
+         stream?.stop()
+         stream = null
+         endCall()
+@@ -93,6 +98,7 @@ class SpeechPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandl
+ 
+     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
+         when (call.method) {
++            "speechGate" -> result.success(runCatching { receiptStore.update(call) }.getOrDefault(false))
+             "open" -> result.success(open(call))
+             "write" -> {
+                 val id = call.argument<String>("id")
+@@ -160,10 +166,15 @@ class SpeechPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandl
          val levels = call.argument<Boolean>("levels") == true
          stream?.stop()
          val s = PcmStream(id, rate, forCall, levels, main, streamListener)
@@ -24138,7 +24163,7 @@ index f5a0b8ad0..07ecd48f2 100644
              return false
          }
          return true
-@@ -195,7 +202,21 @@ class SpeechPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandl
+@@ -195,7 +206,21 @@ class SpeechPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandl
  
      private fun requestFocus(): Boolean {
          val am = audio ?: return true
@@ -24161,7 +24186,7 @@ index f5a0b8ad0..07ecd48f2 100644
              .setAudioAttributes(
                  AudioAttributes.Builder()
                      .setUsage(AudioAttributes.USAGE_MEDIA)
-@@ -204,13 +225,14 @@ class SpeechPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandl
+@@ -204,13 +229,14 @@ class SpeechPlugin : FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandl
              )
              .setOnAudioFocusChangeListener { change ->
                  if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
@@ -24180,6 +24205,102 @@ index f5a0b8ad0..07ecd48f2 100644
  
      private fun abandonFocus() {
          val request = focus ?: return
+diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/speech/SpeechReceiptStore.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/speech/SpeechReceiptStore.kt
+new file mode 100644
+index 000000000..4defc46ce
+--- /dev/null
++++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/speech/SpeechReceiptStore.kt
+@@ -0,0 +1,90 @@
++package io.github.ccch1mneyyy.dsh_app.speech
++
++import android.content.Context
++import io.flutter.plugin.common.MethodCall
++import io.github.ccch1mneyyy.dsh_app.runtime.RuntimeController
++import io.github.ccch1mneyyy.dsh_app.runtime.SafeMode
++import java.io.File
++
++/** Only a live normal local engine can acquire an owner. Heartbeats cannot reacquire
++ * a lost owner. All calls are FIFO on the platform thread; no user text is persisted. */
++internal class SpeechReceiptStore(private val context: Context) {
++    private data class Owner(val session: String, val id: String, val mode: String, val since: Long,
++                             val origin: RuntimeController.PhoneSkillOrigin, val dir: File, val request: String?, var turn: Int?)
++    // Flutter engine instances share one private guest directory. A detached
++    // predecessor must not overwrite the successor's file, even for a release.
++    private companion object { var currentId: String? = null }
++    private var owner: Owner? = null
++    private val ids = Regex("[A-Za-z0-9_-]{1,128}")
++
++    fun update(call: MethodCall): Boolean {
++        val op = call.argument<String>("op") ?: return false
++        val id = call.argument<String>("ownerId")?.takeIf { ids.matches(it) } ?: return false
++        val session = call.argument<String>("sessionId")?.takeIf { ids.matches(it) } ?: return false
++        val runtime = RuntimeController.get(context)
++        if (op == "claim") {
++            val mode = call.argument<String>("mode")?.takeIf { it == "call" || it == "chat" } ?: return false
++            val origin = runtime.capturePhoneSkillOrigin() ?: return false
++            val root = origin.root.canonicalFile
++            val dir = File(root, "root/.dsh/dsh-app/speech-gate/v1")
++            if (dir.canonicalFile != dir || (!dir.isDirectory && !dir.mkdirs())) return false
++            val request = call.argument<String>("requestId")?.takeIf { it.isNotBlank() && it.length <= 256 }
++            val turn = call.argument<Number>("turn")?.toInt()
++            if (mode == "call" && request == null && turn == null) return false
++            currentId = id
++            owner = Owner(session, id, mode, System.currentTimeMillis(), origin, dir, request, turn)
++        }
++        val o = owner?.takeIf { currentId == id && it.id == id && it.session == session } ?: return false
++        if (op == "release") {
++            release(if (call.argument<String>("released") == "disabled") "disabled" else "interrupted")
++            return true
++        }
++        if (!runtime.phoneSkillOriginCurrent(o.origin) || o.dir.canonicalFile != o.dir) return false
++        val fields = mutableMapOf<String, Any>("v" to 1, "sessionId" to session, "ownerId" to id,
++            "updatedAt" to System.currentTimeMillis())
++        val target = when (op) {
++            "claim", "renew" -> {
++                o.turn = call.argument<Number>("turn")?.toInt()
++                if (o.request != null) fields["requestId"] = o.request
++                o.turn?.let { fields["turn"] = it }
++                fields["mode"] = o.mode; fields["startedAt"] = o.since
++                File(o.dir, "owner.json")
++            }
++            "receipt" -> {
++                val seq = call.argument<Number>("seq")?.toLong()?.takeIf { it > 0 } ?: return false
++                val outcome = call.argument<String>("outcome")?.takeIf { it in setOf("done", "interrupted", "skipped") } ?: return false
++                fields["seq"] = seq; fields["outcome"] = outcome
++                val parent = File(o.dir, "receipts/$session")
++                if (parent.canonicalFile != parent || (!parent.isDirectory && !parent.mkdirs())) return false
++                File(parent, "$seq.json")
++            }
++            else -> return false
++        }
++        SafeMode.writeAtomic(target, SafeMode.json(fields))
++        return true
++    }
++
++    fun release(reason: String = "interrupted") {
++        val o = owner ?: return
++        owner = null
++        if (currentId != o.id) return
++        currentId = null
++        runCatching {
++            if (o.dir.canonicalFile == o.dir && o.origin.runtime.phoneSkillOriginCurrent(o.origin)) {
++                val fields = mapOf("v" to 1, "sessionId" to o.session, "ownerId" to o.id, "mode" to o.mode,
++                    "startedAt" to o.since, "updatedAt" to System.currentTimeMillis(), "released" to reason,
++                    "turn" to o.turn, "requestId" to o.request)
++                val json = SafeMode.json(fields)
++                if (reason == "disabled") {
++                    val releases = File(o.dir, "releases")
++                    if (releases.canonicalFile == releases && (releases.isDirectory || releases.mkdirs())) {
++                        SafeMode.writeAtomic(File(releases, "${o.id}.json"), json)
++                        releases.listFiles()?.asSequence()?.filter { it.name.endsWith(".json") &&
++                            it.lastModified() < System.currentTimeMillis() - 300_000 }?.take(32)?.forEach { it.delete() }
++                    }
++                }
++                SafeMode.writeAtomic(File(o.dir, "owner.json"), json)
++            }
++        }
++    }
++}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/ui/HiddenBarColors.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/ui/HiddenBarColors.kt
 new file mode 100644
 index 000000000..76919cd26
@@ -132771,6 +132892,55 @@ index 000000000..29bb1ec36
 +    }
 +  }
 +}
+diff --git a/app/lib/speech/call/call_receipt_cursor.dart b/app/lib/speech/call/call_receipt_cursor.dart
+new file mode 100644
+index 000000000..d3ab3359b
+--- /dev/null
++++ b/app/lib/speech/call/call_receipt_cursor.dart
+@@ -0,0 +1,43 @@
++import 'package:dsh_client/dsh_client.dart';
++
++/// Follows the durable prompt echo, not live drafts or whichever turn is
++/// currently last on screen. Multiple commits in one snapshot remain ordered.
++class CallReceiptCursor {
++  CallReceiptCursor(this.after, {this.turn, this.lastTurn});
++
++  int after;
++  int? turn, lastTurn;
++  String? requestId;
++  bool ended = false;
++
++  void advance(
++    Iterable<SessionLogEvent> events, {
++    required void Function(AssistantMessageEvent event, bool owned) onAssistant,
++    required void Function() onForeignPrompt,
++    required void Function() onEnd,
++  }) {
++    for (final e in events) {
++      if (e.seq <= after) continue;
++      after = e.seq;
++      if (e is TurnStartedEvent) {
++        lastTurn = e.turn;
++      } else if (e is UserMessageEvent && e.isHumanPrompt) {
++        if (requestId != null && e.requestId == requestId) {
++          turn = lastTurn;
++          ended = false;
++        } else {
++          if (turn != null) onForeignPrompt();
++          turn = null;
++        }
++      } else if (e is AssistantMessageEvent) {
++        onAssistant(e, !ended && turn != null && e.turn == turn && e.turn == lastTurn);
++      } else if (e is TurnEndedEvent) {
++        if (turn == e.turn && !ended) {
++          ended = true;
++          onEnd();
++        }
++        if (e.turn == lastTurn) lastTurn = null;
++      }
++    }
++  }
++}
 diff --git a/app/lib/speech/call/camera_self.dart b/app/lib/speech/call/camera_self.dart
 new file mode 100644
 index 000000000..659e243e0
@@ -132851,10 +133021,10 @@ index 000000000..659e243e0
 +  }
 +}
 diff --git a/app/lib/speech/call/chat_call.dart b/app/lib/speech/call/chat_call.dart
-index b9b8ffab6..a8370c24e 100644
+index b9b8ffab6..182e80143 100644
 --- a/app/lib/speech/call/chat_call.dart
 +++ b/app/lib/speech/call/chat_call.dart
-@@ -4,11 +4,14 @@
+@@ -4,18 +4,78 @@
  // read in order (「我查一下」 before a tool call is said too).
  
  import 'dart:async';
@@ -132868,8 +133038,74 @@ index b9b8ffab6..a8370c24e 100644
 +import '../../voice/wake_word.dart' show diagWake;
  import '../../state/hosts_state.dart';
  import '../../state/notify_state.dart';
++import '../../state/android_features.dart';
++import '../../state/connection_state.dart';
++import '../speech_receipt.dart';
++import '../speech_settings.dart';
++import 'active_call.dart';
++import 'call_receipt_cursor.dart';
  import 'voice_call.dart';
-@@ -29,7 +32,14 @@ class ChatCallConversation implements CallConversation {
+ 
+-class ChatCallConversation implements CallConversation {
++class ChatCallConversation implements CallConversation, CallGateLifecycle {
+   /// [session] gives the conversation's id, creating it for a new chat.
+-  ChatCallConversation(this._container, this._session);
++  ChatCallConversation(this._container, this._session) : _host = _container.read(activeHostProvider) {
++    _ownershipSubs.add(_container.listen(streamingRepliesProvider, (_, _) => _syncLease()));
++    _ownershipSubs.add(_container.listen(activeHostProvider, (_, _) => _syncLease()));
++    _ownershipSubs.add(_container.listen(activeConnectionProvider, (_, _) => _syncLease()));
++    ActiveCall.instance.addListener(_syncLease);
++  }
++
++  final HostRef _host;
++  final _ownershipSubs = <ProviderSubscription<dynamic>>[];
++  SpeechLease? _lease;
++  CallReceiptCursor? _cursor;
++  bool _suspended = true;
++  int _sendEpoch = 0;
++  final _legacyRows = <String>{};
++
++  void _syncLease() {
++    final sid = _id;
++    final enabled = !_disposed && !_suspended && sid != null && _cursor != null &&
++        identical(ActiveCall.instance.conversation, this) && ActiveCall.hasLiveCall &&
++        (_cursor!.requestId != null || _cursor!.turn != null) &&
++        _host.isLocal && _container.read(activeHostProvider) == _host &&
++        _container.read(activeConnectionProvider).asData?.value?.isLocal == true &&
++        _container.read(streamingRepliesProvider) && _container.read(operatingSystemProvider) == 'android' &&
++        _container.read(chatProvider(sid)).controlReady;
++    if (enabled) {
++      if (_lease == null) {
++        _endTimer?.cancel();
++        _endTimer = null;
++        _idle?.cancel();
++        _lease = SpeechLease(sid, 'call', requestId: _cursor!.requestId, turn: _cursor!.turn);
++        _resetVoice();
++      } else {
++        _lease!.bindTurn(_cursor!.turn);
++      }
++    } else if (_lease != null) {
++      _lease!.close(disabled: !_container.read(streamingRepliesProvider));
++      _lease = null;
++      // Prevent legacy path from replaying already committed gated rows.
++      if (sid != null) _before = {..._before, ..._container.read(chatProvider(sid)).items.whereType<AssistantChatItem>().map((i) => i.key)};
++      _resetVoice();
++    }
++  }
++
++  void _resetVoice() {
++    if (!_disposed && !_replies.isClosed) _replies.add(const CallReply('', done: false, interruptAudio: true));
++  }
++
++  @override
++  void suspendSpeechGate() {
++    _suspended = true;
++    _syncLease();
++  }
+ 
+   final ProviderContainer _container;
+   final Future<String?> Function() _session;
+@@ -29,7 +89,14 @@ class ChatCallConversation implements CallConversation {
    bool _tracking = false;
    bool _sawRunning = false;
    String _last = '';
@@ -132884,16 +133120,17 @@ index b9b8ffab6..a8370c24e 100644
  
    @override
    Stream<CallReply> get replies => _replies.stream;
-@@ -55,14 +65,28 @@ class ChatCallConversation implements CallConversation {
+@@ -55,17 +122,39 @@ class ChatCallConversation implements CallConversation {
    }
  
    @override
 -  Future<bool> send(String text) async {
 +  Future<bool> send(String text, {Uint8List? image}) async {
++    final epoch = ++_sendEpoch;
      final id = await _session();
      // The call ended while its conversation was made: nothing to follow.
 -    if (id == null || _disposed) return false;
-+    if (id == null || _disposed) {
++    if (id == null || _disposed || epoch != _sendEpoch || _host != _container.read(activeHostProvider)) {
 +      diagWake('call: send dropped (session=${id ?? "none"} disposed=$_disposed)');
 +      return false;
 +    }
@@ -132914,9 +133151,20 @@ index b9b8ffab6..a8370c24e 100644
 +      }
 +    }
      // Hung up while the conversation caught up: it is not sent.
-     if (_disposed) return false;
+-    if (_disposed) return false;
++    if (_disposed || epoch != _sendEpoch || _host != _container.read(activeHostProvider)) return false;
      state = _container.read(chatProvider(id));
-@@ -73,11 +97,23 @@ class ChatCallConversation implements CallConversation {
++    _lease?.close();
++    _lease = null;
++    _legacyRows.clear();
++    final activeTurn = state.runningTurn?.turn;
++    _cursor = CallReceiptCursor(chat.events.lastOrNull?.seq ?? -1, lastTurn: activeTurn);
++    _suspended = false;
++    _syncLease();
+     _before = {
+       for (final item in state.items)
+         if (item is AssistantChatItem) item.key,
+@@ -73,13 +162,38 @@ class ChatCallConversation implements CallConversation {
      _tracking = true;
      _sawRunning = state.running;
      _last = '';
@@ -132924,6 +133172,10 @@ index b9b8ffab6..a8370c24e 100644
 +    _userCount = state.items.whereType<UserChatItem>().length;
      final bool ok;
      if (state.singleQuestion case final request? when state.openApproval == null) {
++      _cursor!.turn = activeTurn;
++      _syncLease();
++      await _lease?.ready;
++      if (_disposed || epoch != _sendEpoch || _host != _container.read(activeHostProvider)) return false;
        ok = await chat.answer(request, [QuestionAnswer(request.questions.single.id, custom: text)]);
      } else {
 -      ok = await chat.send(text);
@@ -132937,11 +133189,28 @@ index b9b8ffab6..a8370c24e 100644
 +            ? const <DraftAttachment>[]
 +            : <DraftAttachment>[DraftAttachment(name: 'call-frame.jpg', bytes: image, mediaType: 'image/jpeg')],
 +        mode: SendMode.interrupt,
++        beforeDeliver: (requestId) async {
++          if (_disposed || epoch != _sendEpoch) return false;
++          _cursor!.requestId = requestId;
++          _syncLease();
++          await _lease?.ready;
++          return !_disposed && epoch == _sendEpoch && _host == _container.read(activeHostProvider);
++        },
 +      );
      }
++    if (epoch != _sendEpoch) return ok;
      if (!ok) {
++      suspendSpeechGate();
        _tracking = false;
-@@ -92,25 +128,87 @@ class ChatCallConversation implements CallConversation {
+       return false;
+     }
+@@ -87,38 +201,134 @@ class ChatCallConversation implements CallConversation {
+     // A turn that never starts (sent while another one wraps up): give up waiting after a while.
+     _idle?.cancel();
+     _idle = Timer(const Duration(seconds: 90), () {
+-      if (_tracking && !_sawRunning) _done();
++      if (_lease == null && _tracking && !_sawRunning) _done();
+     });
      return true;
    }
  
@@ -132957,6 +133226,35 @@ index b9b8ffab6..a8370c24e 100644
 -    ];
 -    final text = steps.join('\n');
 -    if (text != _last && text.length >= _last.length) {
++    _syncLease();
++    final lease = _lease?.closed == true ? null : _lease;
++    final id = _id;
++    if (id != null && state.controlReady && !state.loading && _cursor != null) {
++      _cursor!.advance(_container.read(chatProvider(id).notifier).events,
++        onAssistant: (event, owned) {
++          if (lease == null || event.message.text.trim().isEmpty) return;
++          lease.bindTurn(_cursor!.turn);
++          final row = state.items.whereType<AssistantChatItem>().where((i) => i.seq == event.seq).firstOrNull;
++          if (!owned || row == null || _legacyRows.contains(row.key) || row.text.trim().isEmpty) {
++            lease.record(event.seq, 'skipped');
++          } else if (event.interrupted) {
++            lease.record(event.seq, 'interrupted');
++          } else {
++            _last = row.text;
++            _replies.add(CallReply(row.text, done: false, seq: event.seq, turn: event.turn,
++                ownerId: lease.ownerId, onOutcome: (outcome) => lease.record(event.seq, outcome)));
++          }
++        },
++        onForeignPrompt: () {
++          if (lease != null) suspendSpeechGate();
++        },
++        onEnd: () {
++          if (lease != null) _replies.add(const CallReply('', done: true, durableEnd: true));
++        },
++      );
++      lease?.bindTurn(_cursor!.turn);
++    }
++    if (lease != null || _disposed || _container.read(activeHostProvider) != _host) return;
 +    if (state.running) {
 +      _sawRunning = true;
 +      _endTimer?.cancel();
@@ -132999,6 +133297,8 @@ index b9b8ffab6..a8370c24e 100644
        _last = text;
 -      if (!_replies.isClosed) _replies.add(CallReply(text, done: false));
 +      if (text.isNotEmpty && !_replies.isClosed) {
++        final lastRow = state.items.whereType<AssistantChatItem>().where((i) => !_before.contains(i.key) && i.text.trim().isNotEmpty).lastOrNull;
++        if (lastRow != null) _legacyRows.add(lastRow.key);
 +        _replies.add(CallReply(text, done: false, fresh: fresh));
 +      }
 +    }
@@ -133028,7 +133328,8 @@ index b9b8ffab6..a8370c24e 100644
    }
  
    void _done() {
-     if (!_tracking) return;
+-    if (!_tracking) return;
++    if (!_tracking || _lease != null) return;
 +    _endTimer?.cancel();
 +    _endTimer = null;
 +    diagWake('call-chat: turn done, final chars=${_last.length}');
@@ -133039,7 +133340,9 @@ index b9b8ffab6..a8370c24e 100644
      if (!_replies.isClosed) _replies.add(CallReply(_last, done: true));
    }
  
-@@ -119,6 +217,8 @@ class ChatCallConversation implements CallConversation {
+   @override
+   Future<void> interrupt() async {
++    suspendSpeechGate();
      final id = _id;
      _tracking = false;
      _idle?.cancel();
@@ -133048,9 +133351,15 @@ index b9b8ffab6..a8370c24e 100644
      if (id == null) return;
      if (_container.read(chatProvider(id)).running) await _container.read(chatProvider(id).notifier).cancel();
    }
-@@ -127,6 +227,8 @@ class ChatCallConversation implements CallConversation {
+@@ -126,7 +336,14 @@ class ChatCallConversation implements CallConversation {
+   @override
    void dispose() {
      _disposed = true;
++    _sendEpoch++;
++    ActiveCall.instance.removeListener(_syncLease);
++    for (final sub in _ownershipSubs) { sub.close(); }
++    _lease?.close();
++    _lease = null;
      _idle?.cancel();
 +    _endTimer?.cancel();
 +    _endTimer = null;
@@ -133074,11 +133383,14 @@ index a361bf559..a7f48c051 100644
    await audio.end(id);
  }
 diff --git a/app/lib/speech/call/voice_call.dart b/app/lib/speech/call/voice_call.dart
-index d97ef1a0b..f322b7927 100644
+index d97ef1a0b..f28bf04e8 100644
 --- a/app/lib/speech/call/voice_call.dart
 +++ b/app/lib/speech/call/voice_call.dart
-@@ -18,9 +18,15 @@
+@@ -16,11 +16,18 @@
+ // [voice] makes a fresh [SpeechOut] for each reply.
+ 
  import 'dart:async';
++import 'dart:collection';
  
  import 'package:flutter/foundation.dart';
 +import 'package:flutter/services.dart';
@@ -133093,12 +133405,18 @@ index d97ef1a0b..f322b7927 100644
  import '../speech_out.dart';
  import '../voice_cloud.dart';
  import 'turn_words.dart';
-@@ -48,19 +54,24 @@ enum CallEnd { hungUp, permission, microphone, noRecognizer, background, failed
+@@ -48,19 +55,34 @@ enum CallEnd { hungUp, permission, microphone, noRecognizer, background, failed
  
  /// The reply to what was last sent, so far.
  class CallReply {
 -  const CallReply(this.text, {required this.done});
-+  const CallReply(this.text, {required this.done, this.fresh = false});
++  const CallReply(this.text, {required this.done, this.fresh = false, this.interruptAudio = false,
++    this.durableEnd = false, this.seq, this.turn, this.ownerId, this.onOutcome});
++
++  final bool interruptAudio, durableEnd;
++  final int? seq, turn;
++  final String? ownerId;
++  final void Function(String)? onOutcome;
  
    /// Everything said so far (it only grows while [done] is false).
    final String text;
@@ -133109,6 +133427,10 @@ index d97ef1a0b..f322b7927 100644
 +  /// 新的一个朗读单元（assistant 的下一步，或机主中途发了新话）：
 +  /// 上一条没念完的直接作废，不接着念（用户 16:4x：朗读次序要跟进度，不许攒）。
 +  final bool fresh;
++}
++
++abstract interface class CallGateLifecycle {
++  void suspendSpeechGate();
  }
  
  /// Where a call's messages go and its replies come from.
@@ -133120,7 +133442,7 @@ index d97ef1a0b..f322b7927 100644
  
    /// The reply to the last [send], as it grows.
    Stream<CallReply> get replies;
-@@ -89,18 +100,49 @@ class CallTurn {
+@@ -89,18 +111,49 @@ class CallTurn {
    final bool cut;
  }
  
@@ -133170,7 +133492,7 @@ index d97ef1a0b..f322b7927 100644
    });
  
    /// Talking on over her this long is taking the turn, whatever the words.
-@@ -109,6 +151,9 @@ class VoiceCallController extends ChangeNotifier {
+@@ -109,6 +162,9 @@ class VoiceCallController extends ChangeNotifier {
    /// No reply yet this long after the person finished: the thinking cue, once a turn.
    final Duration cueAfter;
  
@@ -133180,7 +133502,7 @@ index d97ef1a0b..f322b7927 100644
    /// The line telling the model where the person cut its reply off ([heard]:
    /// the end of what they heard, '' when they cut in before a word).
    final String Function(String heard)? cutNote;
-@@ -116,9 +161,15 @@ class VoiceCallController extends ChangeNotifier {
+@@ -116,9 +172,15 @@ class VoiceCallController extends ChangeNotifier {
    /// Plays the soft "still thinking" sound.
    final Future<void> Function()? thinkingCue;
  
@@ -133196,8 +133518,14 @@ index d97ef1a0b..f322b7927 100644
    /// The recognizer for this call; null when none can be had (the call ends).
    final Future<VoiceCloud?> Function() recognizer;
  
-@@ -181,6 +232,17 @@ class VoiceCallController extends ChangeNotifier {
+@@ -179,8 +241,23 @@ class VoiceCallController extends ChangeNotifier {
+   VoiceCloud? _cloud;
+   StreamSubscription<SpeechAudioEvent>? _audioSub;
    StreamSubscription<CallReply>? _replySub;
++  final _queued = Queue<CallReply>();
++  CallReply? _activeRow;
++  (String, int)? _scope;
++  int _lastSeq = -1;
    SpeechOut? _out;
    StreamSubscription<SpeechOutEvent>? _outSub;
 +
@@ -133214,7 +133542,7 @@ index d97ef1a0b..f322b7927 100644
    int _spoken = 0;
    bool _replyDone = true;
    int _turn = 0;
-@@ -188,6 +250,8 @@ class VoiceCallController extends ChangeNotifier {
+@@ -188,6 +265,8 @@ class VoiceCallController extends ChangeNotifier {
  
    /// The recognition under way when she was skipped before speaking.
    int _hushed = 0;
@@ -133223,7 +133551,7 @@ index d97ef1a0b..f322b7927 100644
    bool _disposed = false;
  
    final _turns = <CallTurn>[];
-@@ -290,6 +354,8 @@ class VoiceCallController extends ChangeNotifier {
+@@ -290,6 +369,8 @@ class VoiceCallController extends ChangeNotifier {
      switch (started) {
        case CallStart.ok:
          unawaited(const DiagnosticsChannel().recordVoiceStage('capture_started'));
@@ -133232,7 +133560,7 @@ index d97ef1a0b..f322b7927 100644
          if (audio.requiresSpeakerAck) {
            // A newer control can supersede this request while the call starts.
            // start() still waits for the current acknowledgement or call end.
-@@ -301,6 +367,11 @@ class VoiceCallController extends ChangeNotifier {
+@@ -301,6 +382,11 @@ class VoiceCallController extends ChangeNotifier {
            _speaker = await audio.speaker(_speaker);
          }
          _set(CallPhase.listening);
@@ -133244,7 +133572,7 @@ index d97ef1a0b..f322b7927 100644
        case CallStart.permission:
          _end(CallEnd.permission);
        case CallStart.microphone || CallStart.unavailable:
-@@ -338,6 +409,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -338,6 +424,7 @@ class VoiceCallController extends ChangeNotifier {
          }
          _set(CallPhase.hearing);
        case Utterance(:final wav, :final duration):
@@ -133252,7 +133580,7 @@ index d97ef1a0b..f322b7927 100644
          unawaited(const DiagnosticsChannel().recordVoiceStage('utterance_ready'));
          // Finished before [confirmAfter]: the words decide.
          _overTimer?.cancel();
-@@ -377,14 +449,21 @@ class VoiceCallController extends ChangeNotifier {
+@@ -377,14 +464,21 @@ class VoiceCallController extends ChangeNotifier {
      } catch (error) {
        unawaited(const DiagnosticsChannel().recordVoiceStage('failed', backend: 'cloud'));
        if (_phase == CallPhase.ended || mine != _recognizing) return;
@@ -133280,7 +133608,7 @@ index d97ef1a0b..f322b7927 100644
      }
      if (_phase == CallPhase.ended || mine != _recognizing) return;
      final taken = over ? overWords(text) : OverWords.speech;
-@@ -400,11 +479,21 @@ class VoiceCallController extends ChangeNotifier {
+@@ -400,11 +494,21 @@ class VoiceCallController extends ChangeNotifier {
        return;
      }
      _heard = text.trim();
@@ -133302,7 +133630,7 @@ index d97ef1a0b..f322b7927 100644
      _turn++;
      // Skipped while this was being made out: it still goes, its reply is not read.
      final hushed = mine == _hushed;
-@@ -423,7 +512,12 @@ class VoiceCallController extends ChangeNotifier {
+@@ -423,7 +527,12 @@ class VoiceCallController extends ChangeNotifier {
        _cueTimer = Timer(cueAfter, _cue);
        _set(CallPhase.thinking);
      }
@@ -133316,7 +133644,7 @@ index d97ef1a0b..f322b7927 100644
      if (_phase == CallPhase.ended) return;
      if (!sent) {
        _replyDone = true;
-@@ -432,15 +526,198 @@ class VoiceCallController extends ChangeNotifier {
+@@ -432,15 +541,261 @@ class VoiceCallController extends ChangeNotifier {
      }
    }
  
@@ -133407,6 +133735,7 @@ index d97ef1a0b..f322b7927 100644
 +
 +  void expectReply() {
 +    if (_phase == CallPhase.ended) return;
++    if (_activeRow != null || _queued.isNotEmpty) _stopVoice();
 +    _reply = '';
 +    _said = '';
 +    _voiced = false;
@@ -133476,7 +133805,66 @@ index d97ef1a0b..f322b7927 100644
 +    unawaited(conversation.send('$callCueMark（机主有一会儿没说话了。）'));
 +  }
 +
++  void _suspendGate() {
++    final c = conversation;
++    if (c case final CallGateLifecycle gate) gate.suspendSpeechGate();
++  }
++
++  void _pumpRow() {
++    if (_out != null || _queued.isEmpty || _phase == CallPhase.ended) return;
++    final row = _activeRow = _queued.removeFirst();
++    _reply = row.text;
++    _said = '';
++    _voiced = false;
++    if (_turns.isNotEmpty) _turns.last = CallTurn(_turns.last.you, her: row.text);
++    try {
++      final out = _out = _newVoice();
++      _outFinished = true;
++      out..add(row.text)..finish();
++    } catch (e) {
++      final out = _out;
++      if (out != null) { _clearVoice(out); out.stop(); }
++      _settleRow('skipped');
++    }
++  }
++
++  void _settleRow(String outcome) {
++    final row = _activeRow;
++    _activeRow = null;
++    row?.onOutcome?.call(outcome);
++    if (_queued.isNotEmpty) _pumpRow();
++  }
++
    void _onReply(CallReply reply) {
++    if (reply.interruptAudio) {
++      _stopVoice();
++      _scope = null;
++      _lastSeq = -1;
++      _reply = '';
++      return;
++    }
++    if (reply.durableEnd) {
++      _replyDone = true;
++      if (_out == null && _phase == CallPhase.thinking) _set(CallPhase.listening);
++      return;
++    }
++    if (reply.seq case final seq?) {
++      if (_phase == CallPhase.ended || _replyDone || reply.turn == null || reply.ownerId == null) {
++        reply.onOutcome?.call('interrupted');
++        return;
++      }
++      final scope = (reply.ownerId!, reply.turn!);
++      if (_scope != scope) {
++        _stopVoice();
++        _scope = scope;
++        _lastSeq = -1;
++      }
++      if (seq <= _lastSeq) return;
++      _lastSeq = seq;
++      _queued.add(reply);
++      _pumpRow();
++      return;
++    }
      if (_phase == CallPhase.ended || _replyDone) return;
 -    final text = reply.text;
 -    if (text.length > _spoken) {
@@ -133484,6 +133872,9 @@ index d97ef1a0b..f322b7927 100644
 -      final out = _out ??= _newVoice();
 -      out.add(text.substring(_spoken));
 -      _spoken = text.length;
++    // A phone greeting or fallback stream is not part of a durable segment.
++    // Retire the segment before creating its replacement player.
++    if (_activeRow != null || _queued.isNotEmpty) _stopVoice();
 +    var text = reply.text;
 +    if (reply.fresh) {
 +      // 新的一步：**不掐上一句**。上一段还念着就把这一段的文字接在它后面排队，
@@ -133521,7 +133912,7 @@ index d97ef1a0b..f322b7927 100644
        if (_turns.isNotEmpty) _turns.last = CallTurn(_turns.last.you, her: text);
        notifyListeners();
      }
-@@ -452,10 +729,57 @@ class VoiceCallController extends ChangeNotifier {
+@@ -452,10 +807,57 @@ class VoiceCallController extends ChangeNotifier {
          if (_phase == CallPhase.thinking) _set(CallPhase.listening);
        } else {
          out.finish();
@@ -133541,7 +133932,7 @@ index d97ef1a0b..f322b7927 100644
 +    final out = _out;
 +    if (out == null || _outFinished || out.ended) {
 +      // 没有声音可等：这一轮已经收尾就是 turn_done，否则没有可等的段。
-+      return Future.value(_replyDone ? 'turn_done' : 'said');
++      return Future.value('skipped');
 +    }
 +    final pending = _waitSpoken;
 +    if (pending != null && !pending.isCompleted) return pending.future;
@@ -133579,7 +133970,15 @@ index d97ef1a0b..f322b7927 100644
    /// The person takes the turn over her: she stops where they cut in, and so
    /// does the turn behind her.
    void _cutIn() {
-@@ -496,27 +820,48 @@ class VoiceCallController extends ChangeNotifier {
+@@ -471,6 +873,7 @@ class VoiceCallController extends ChangeNotifier {
+       }
+       _stopVoice();
+     }
++    _suspendGate();
+     if (!_replyDone) unawaited(conversation.interrupt());
+     _replyDone = true;
+     _set(CallPhase.hearing);
+@@ -496,28 +899,55 @@ class VoiceCallController extends ChangeNotifier {
      unawaited(thinkingCue?.call());
    }
  
@@ -133589,10 +133988,12 @@ index d97ef1a0b..f322b7927 100644
      final out = voice();
 +    diagWake('call#$id: voice out=${out.runtimeType}');
      final turn = _turn;
++    var started = false;
      _outSub = out.events.listen((event) {
        if (!identical(_out, out) || _phase == CallPhase.ended) return;
        switch (event) {
          case SpeechOutStarted():
++          started = true;
 +          if (_over) {
 +            if (!out.canDuck) {
 +              _cutIn();
@@ -133614,12 +134015,14 @@ index d97ef1a0b..f322b7927 100644
 +          _said = out.heard;
 +          _completeWaitSpoken('interrupted');
 +          _clearVoice(out);
++          _settleRow('interrupted');
          case SpeechOutDone():
            _said = out.heard;
-+          _completeWaitSpoken(_replyDone ? 'turn_done' : 'said');
++          _completeWaitSpoken(!started ? 'skipped' : _replyDone ? 'turn_done' : 'said');
            _clearVoice(out);
 -          if (_phase == CallPhase.speaking || (_phase == CallPhase.thinking && turn == _turn && _replyDone)) {
-+            if (_phase == CallPhase.speaking || (_phase == CallPhase.thinking && turn == _turn && _replyDone)) {
++          _settleRow(started ? 'spoken' : 'skipped');
++          if (_out == null && (_phase == CallPhase.speaking || (_phase == CallPhase.thinking && turn == _turn && _replyDone))) {
              _set(CallPhase.listening);
            }
          case SpeechOutFailed(:final error):
@@ -133627,12 +134030,19 @@ index d97ef1a0b..f322b7927 100644
 +          // 以前连原因都不记，机主看到字却没声音也不知道为什么。
 +          diagWake('call#$id: voice failed: $error');
            _clearVoice(out);
++          _completeWaitSpoken('skipped');
++          _settleRow('skipped');
            _voiced = false;
            _error = error;
-@@ -535,8 +880,12 @@ class VoiceCallController extends ChangeNotifier {
+           if (_phase == CallPhase.speaking || _phase == CallPhase.thinking) _set(CallPhase.listening);
+@@ -535,8 +965,16 @@ class VoiceCallController extends ChangeNotifier {
    }
  
    void _stopVoice() {
++    final active = _activeRow;
++    _activeRow = null;
++    active?.onOutcome?.call('interrupted');
++    while (_queued.isNotEmpty) { _queued.removeFirst().onOutcome?.call('interrupted'); }
 +    _flushTimer?.cancel();
 +    _flushTimer = null;
 +    _completeWaitSpoken(_ended == null ? 'interrupted' : 'no_call');
@@ -133642,7 +134052,7 @@ index d97ef1a0b..f322b7927 100644
      _clearVoice(out);
      out.stop();
    }
-@@ -587,6 +936,7 @@ class VoiceCallController extends ChangeNotifier {
+@@ -587,6 +1025,7 @@ class VoiceCallController extends ChangeNotifier {
        if (ready != null) {
          _initialSpeaker = null;
          _set(CallPhase.listening);
@@ -133650,7 +134060,14 @@ index d97ef1a0b..f322b7927 100644
          ready.complete();
          return;
        }
-@@ -619,6 +969,18 @@ class VoiceCallController extends ChangeNotifier {
+@@ -613,12 +1052,25 @@ class VoiceCallController extends ChangeNotifier {
+     if (_phase == CallPhase.thinking) _hushed = _recognizing;
+     _cueTimer?.cancel();
+     _stopVoice();
++    _suspendGate();
+     // The rest is there to read.
+     _voiced = false;
+     _replyDone = true;
      _set(CallPhase.listening);
    }
  
@@ -133669,7 +134086,7 @@ index d97ef1a0b..f322b7927 100644
    void hangUp() => _end(CallEnd.hungUp);
  
    /// The app went to the background: Android gives a backgrounded app no
-@@ -628,13 +990,25 @@ class VoiceCallController extends ChangeNotifier {
+@@ -628,13 +1080,26 @@ class VoiceCallController extends ChangeNotifier {
    }
  
    void _end(CallEnd why) {
@@ -133690,12 +134107,13 @@ index d97ef1a0b..f322b7927 100644
 +    // 不然挂了电话摄像头还亮着，模型会以为没挂掉、反复挂/开。
 +    unawaited(CameraSelf().hide());
      _stopVoice();
++    _suspendGate();
 +    unawaited(_keepCallAlive(false));
 +    unawaited(_reportCallLive(false));
      unawaited(audio.stopCall());
      unawaited(_replySub?.cancel());
      unawaited(_audioSub?.cancel());
-@@ -644,11 +1018,42 @@ class VoiceCallController extends ChangeNotifier {
+@@ -644,11 +1109,42 @@ class VoiceCallController extends ChangeNotifier {
      ready?.complete();
    }
  
@@ -133738,6 +134156,14 @@ index d97ef1a0b..f322b7927 100644
      if (!_disposed) notifyListeners();
    }
  
+@@ -659,6 +1155,7 @@ class VoiceCallController extends ChangeNotifier {
+ 
+   @override
+   void dispose() {
++    if (_disposed) return;
+     // Quiet first: the page is going away and listens no more.
+     _disposed = true;
+     _end(CallEnd.hungUp);
 diff --git a/app/lib/speech/chat_speech_gate.dart b/app/lib/speech/chat_speech_gate.dart
 new file mode 100644
 index 000000000..51742fefa
@@ -134201,6 +134627,91 @@ index b8918b40e..a6630f90c 100644
    }
  
    void _close(SpeechOutEvent last) {
+diff --git a/app/lib/speech/speech_receipt.dart b/app/lib/speech/speech_receipt.dart
+new file mode 100644
+index 000000000..33aa51636
+--- /dev/null
++++ b/app/lib/speech/speech_receipt.dart
+@@ -0,0 +1,79 @@
++import 'dart:async';
++import 'dart:math';
++
++import 'package:flutter/services.dart';
++
++/// One owner generation, never reused after a settings/session/lifecycle switch.
++/// An unowned or stale result is never reassigned to whichever segment is playing now.
++class SpeechLease {
++  SpeechLease(this.sessionId, this.mode, {this.requestId, this.turn}) {
++    ready = _send('claim').timeout(const Duration(seconds: 1), onTimeout: () => false);
++    unawaited(
++      ready.then((published) {
++        if (!published) close(disabled: true);
++      }),
++    );
++    _heartbeat = Timer.periodic(const Duration(seconds: 4), (_) => unawaited(_send('renew')));
++  }
++
++  late final Future<bool> ready;
++  final String sessionId, mode;
++  final String? requestId;
++  int? turn;
++  void bindTurn(int? next) {
++    if (_closed || next == turn) return;
++    turn = next;
++    unawaited(_send('renew').then((_) {}));
++  }
++
++  final String ownerId = List.generate(4, (_) => Random.secure().nextInt(1 << 30).toRadixString(36)).join('-');
++  static const _channel = MethodChannel('dsh/speech');
++  late final Timer _heartbeat;
++  bool _closed = false;
++  final _reported = <int>{};
++
++  Future<bool> _send(String op, {int? seq, String? outcome, String? released}) async {
++    try {
++      return await _channel.invokeMethod<bool>('speechGate', {
++            'op': op,
++            'sessionId': sessionId,
++            'ownerId': ownerId,
++            'mode': mode,
++            'seq': ?seq,
++            'outcome': ?outcome,
++            'released': ?released,
++            'requestId': ?requestId,
++            'turn': ?turn,
++          }) ??
++          false;
++    } on PlatformException {
++      return false;
++    } on MissingPluginException {
++      return false;
++    }
++  }
++
++  bool get closed => _closed;
++
++  void record(int seq, String outcome) {
++    if (_closed || seq <= 0 || !_reported.add(seq)) return;
++    unawaited(
++      _send(
++        'receipt',
++        seq: seq,
++        outcome: switch (outcome) {
++          'spoken' => 'done',
++          'interrupted' => 'interrupted',
++          _ => 'skipped',
++        },
++      ).then((_) {}),
++    );
++  }
++
++  void close({bool disabled = false}) {
++    if (_closed) return;
++    _closed = true;
++    _heartbeat.cancel();
++    unawaited(_send('release', released: disabled ? 'disabled' : 'interrupted').then((_) {}));
++  }
++}
 diff --git a/app/lib/speech/speech_settings.dart b/app/lib/speech/speech_settings.dart
 index 7dfbb157b..aa2e0c90c 100644
 --- a/app/lib/speech/speech_settings.dart
@@ -136164,14 +136675,15 @@ index 0702d0aed..bde4c2c38 100644
    }
    return rows;
 diff --git a/app/lib/ui/chat/chat_screen.dart b/app/lib/ui/chat/chat_screen.dart
-index 46d2fd320..23117ae67 100644
+index 46d2fd320..fae692f7e 100644
 --- a/app/lib/ui/chat/chat_screen.dart
 +++ b/app/lib/ui/chat/chat_screen.dart
-@@ -14,11 +14,13 @@ import 'package:flutter/services.dart';
+@@ -14,11 +14,14 @@ import 'package:flutter/services.dart';
  import 'package:flutter_riverpod/flutter_riverpod.dart';
  
  import '../../l10n/l10n.dart';
 +import '../../speech/text_playback_queue.dart';
++import '../../speech/speech_receipt.dart';
  import '../../notify/chat_alerts.dart' show approvalText, questionText;
  import '../../runtime/local_footprint.dart' show RuntimeMissing;
  import '../../runtime/runtime_bridge.dart' show RuntimePhase;
@@ -136181,7 +136693,7 @@ index 46d2fd320..23117ae67 100644
  import '../../speech/voice_cloud.dart';
  import '../../state/android_features.dart';
  import '../../state/account_state.dart';
-@@ -28,11 +30,15 @@ import '../../state/streaming_pcm_state.dart';
+@@ -28,11 +31,15 @@ import '../../state/streaming_pcm_state.dart';
  import '../../voice/live_words.dart';
  import '../../voice/live_words_model.dart';
  import '../../voice/streaming_pcm.dart';
@@ -136197,7 +136709,7 @@ index 46d2fd320..23117ae67 100644
  import '../../state/commands_state.dart';
  import '../../state/compose_inbox.dart';
  import '../../state/composer_insert.dart';
-@@ -117,6 +123,7 @@ import 'widgets/plus_panel.dart';
+@@ -117,6 +124,7 @@ import 'widgets/plus_panel.dart';
  import 'widgets/quote_chip.dart';
  import 'widgets/read_only_bar.dart';
  import 'widgets/unknown_results_banner.dart';
@@ -136205,10 +136717,19 @@ index 46d2fd320..23117ae67 100644
  
  /// 聊天页:玻璃顶栏 + 消息列表 + 玻璃输入条。
  ///
-@@ -178,6 +185,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -150,6 +158,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+     final current = ModalRoute.isCurrentOf(context) ?? true;
+     if (current == _routeCurrent) return;
+     _routeCurrent = current;
++    _syncChatLease();
+     if (current) {
+       _scheduleInteraction();
+     } else {
+@@ -178,6 +187,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
  
    @override
    void didChangeAppLifecycleState(AppLifecycleState state) {
++    _syncChatLease();
 +    // 回前台: a network that changed while the app was behind (VPN switch, Wi-Fi → 5G) leaves
 +    // the old connection dead, and nothing used to rebuild it — the next send failed with
 +    // TRANSPORT and every retry landed on the same dead socket. Coming back is the moment to
@@ -136220,7 +136741,7 @@ index 46d2fd320..23117ae67 100644
      if (state == AppLifecycleState.resumed) _scheduleInteraction();
    }
  
-@@ -366,6 +381,32 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -366,6 +384,32 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      WidgetsBinding.instance.addObserver(this);
      _scheduleInteraction();
      ref.listenManual(currentSessionProvider, (_, _) => _scheduleInteraction());
@@ -136253,10 +136774,17 @@ index 46d2fd320..23117ae67 100644
      _voice = VoiceInputController(
        input: _input,
        bridge: ref.read(voiceBridgeProvider),
-@@ -418,9 +459,13 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -418,12 +462,24 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      _showDraft(ref.read(draftStoreProvider).drafts[_draftKey]);
      _input.addListener(_resetSlashDismissal);
      _input.addListener(_saveDraft);
++    ActiveCall.instance.addListener(_onCallOwnership);
++    ref.listenManual(streamingRepliesProvider, (_, _) => _syncChatLease());
++    ref.listenManual(autoReadRepliesProvider, (_, on) {
++      if (!on && _textQueue != null) _reader?.stop();
++      _syncChatLease();
++    });
++    ref.listenManual(activeHostProvider, (_, _) => _watchAutoRead(ref.read(currentSessionProvider)));
 +    _watchAutoRead(ref.read(currentSessionProvider));
 +    _spokenGate = _forceSpokenWait;
 +    ChatSpeechGate.wait = _spokenGate;
@@ -136267,7 +136795,11 @@ index 46d2fd320..23117ae67 100644
        _switchDraft(next);
      });
      ref.listenManual(activeConnectionProvider.select((c) => c.value?.client), (_, _) {
-@@ -530,8 +575,78 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
++      _watchAutoRead(ref.read(currentSessionProvider));
+       _dropPreparedPhoneSkill();
+       _draftScope = Object();
+       if (_creating != null || _syncWait != null) {
+@@ -530,8 +586,117 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      return size.width < WindowClass.mediumMin && size.height >= WindowClass.compactHeight;
    }
  
@@ -136281,7 +136813,32 @@ index 46d2fd320..23117ae67 100644
 +  bool _haveSnapshot = false;
 +  final _ignored = <String>{};
 +
++  SpeechLease? _lease;
++  void _onCallOwnership() {
++    if (ActiveCall.hasLiveCall && _textQueue?.activeKey != null) _reader?.stop();
++    _syncChatLease();
++  }
++
++  void _syncChatLease() {
++    final sid = _autoReadSid;
++    final lifecycle = WidgetsBinding.instance.lifecycleState;
++    final eligible = _haveSnapshot && sid != null && ref.read(currentSessionProvider) == sid &&
++        _routeCurrent && (lifecycle == null || lifecycle == AppLifecycleState.resumed) &&
++        ref.read(activeHostProvider).isLocal && ref.read(activeConnectionProvider).asData?.value?.isLocal == true &&
++        ref.read(chatProvider(sid)).controlReady && ref.read(streamingRepliesProvider) &&
++        ref.read(autoReadRepliesProvider) && !ActiveCall.hasLiveCall &&
++        ref.read(operatingSystemProvider) == 'android';
++    if (!eligible) {
++      _lease?.close(disabled: !ref.read(streamingRepliesProvider) || !ref.read(autoReadRepliesProvider));
++      _lease = null;
++    } else {
++      _lease ??= SpeechLease(sid, 'chat');
++    }
++  }
++
 +  void _watchAutoRead(String? sid) {
++    _lease?.close();
++    _lease = null;
 +    _autoReadSub?.close();
 +    final old = _textQueue;
 +    if (old != null) _reader?.closeTextSession(old);
@@ -136299,9 +136856,15 @@ index 46d2fd320..23117ae67 100644
 +
 +  void _collectAutoRead(ChatState state) {
 +    final queue = _textQueue;
-+    if (queue == null || state.loading || state.syncing || state.streamLost) return;
++    if (queue == null) return;
++    if (state.loading || !state.controlReady) {
++      _lease?.close();
++      _lease = null;
++      return;
++    }
 +    final initial = !_haveSnapshot;
 +    _haveSnapshot = true;
++    _syncChatLease();
 +    final enabled = ref.read(autoReadRepliesProvider) && !ActiveCall.hasLiveCall;
 +    // Ordered durable seqs distinguish a newly appended row from older pagination.
 +    // The initial snapshot is a baseline, including any live draft already on screen.
@@ -136315,9 +136878,14 @@ index 46d2fd320..23117ae67 100644
 +      final seq = item.seq;
 +      if (seq == null || seq <= _baselineSeq) continue;
 +      _baselineSeq = seq;
-+      if (_ignored.contains(item.key) || item.interrupted || item.text.trim().isEmpty) continue;
++      final lease = _lease;
++      if (_ignored.contains(item.key) || item.interrupted || item.text.trim().isEmpty) {
++        if (!initial && item.text.trim().isNotEmpty) lease?.record(seq, item.interrupted ? 'interrupted' : 'skipped');
++        continue;
++      }
 +      final text = maskSecrets(item.text, mark: '');
-+      unawaited(queue.enqueue(item.key, text));
++      final playback = queue.enqueue(item.key, text);
++      if (lease != null) unawaited(playback.then((outcome) => lease.record(seq, outcome)));
 +    }
 +  }
 +
@@ -136337,6 +136905,9 @@ index 46d2fd320..23117ae67 100644
 +
    @override
    void dispose() {
++    ActiveCall.instance.removeListener(_onCallOwnership);
++    _lease?.close();
++    _lease = null;
 +    final queue = _textQueue;
 +    if (queue != null) _reader?.closeTextSession(queue);
 +    // 只清自己设的那个：切会话时新页面可能已经先设好，别把它的闸门清掉。
@@ -136346,7 +136917,17 @@ index 46d2fd320..23117ae67 100644
      _toTop?.dispose();
      _dropPreparedPhoneSkill();
      WidgetsBinding.instance.removeObserver(this);
-@@ -1072,6 +1187,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -758,6 +923,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+         if (mounted && identical(_syncWait, wait)) setState(() => _syncWait = null);
+       }
+     }
++    // A newly created chat can send immediately. Publish its eligible lease
++    // before dispatch, without making ordinary replies depend on storage.
++    await _lease?.ready;
+     // Creation/model application can also await while the composer is edited,
+     // even when the session's baseline is already available on return.
+     if (!ownsDraft() ||
+@@ -1072,6 +1240,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
          if (ownsDraft() && mounted) await _startCall(ownsDraft);
          return;
        }
@@ -136357,7 +136938,7 @@ index 46d2fd320..23117ae67 100644
        if (choice is GenerateChoice) {
          if (ownsDraft()) _enterGenerate();
          return;
-@@ -1474,33 +1593,94 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1474,33 +1646,94 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      showUsageSheet(context, sessionId: sessionId, model: model);
    }
  
@@ -136460,7 +137041,7 @@ index 46d2fd320..23117ae67 100644
      );
    }
  
-@@ -2176,6 +2356,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -2176,6 +2409,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                                        strip: false,
                                      ),
                                    ),
@@ -143334,10 +143915,10 @@ index c782196c8..0b00be164 100644
  ///
 diff --git a/app/lib/ui/shell/call_overlay_host.dart b/app/lib/ui/shell/call_overlay_host.dart
 new file mode 100644
-index 000000000..d3f62c196
+index 000000000..fd4e6a624
 --- /dev/null
 +++ b/app/lib/ui/shell/call_overlay_host.dart
-@@ -0,0 +1,126 @@
+@@ -0,0 +1,112 @@
 +import 'dart:async';
 +
 +import 'package:flutter/services.dart';
@@ -143345,7 +143926,6 @@ index 000000000..d3f62c196
 +import 'package:flutter_riverpod/flutter_riverpod.dart';
 +
 +import '../../speech/call/active_call.dart';
-+import '../../speech/chat_speech_gate.dart';
 +import '../../speech/wake_reply.dart';
 +import '../../voice/wake_settings.dart';
 +import '../../phone/ai_call_channel.dart';
@@ -143425,22 +144005,9 @@ index 000000000..d3f62c196
 +  }
 +
 +  Future<Object?> _onCall(MethodCall call) async {
-+    // wait_spoken 工具：等这一段念完/被打断/整轮结束，再回话给原生。
-+    if (call.method == 'waitSpoken') {
-+      final controller = ActiveCall.instance.call;
-+      if (controller != null) {
-+        return <String, Object?>{'outcome': await controller.waitSpoken()};
-+      }
-+      final chat = ChatSpeechGate.wait;
-+      if (chat == null) {
-+        diagWake('wait-spoken: no chat gate -> skipped');
-+        return <String, Object?>{'outcome': 'skipped'};
-+      }
-+      final outcome = await chat();
-+      diagWake('wait-spoken: outcome=$outcome');
-+      // 没念就说没念：回 skipped，别拿 said 骗模型「这段已经读完了」。
-+      return <String, Object?>{'outcome': outcome == 'no_read' ? 'skipped' : outcome};
-+    }
++    // Scoped waits are settled by the bridge against the exact session/seq.
++    // The legacy native callback has no identity: idle or playing isn't proof.
++    if (call.method == 'waitSpoken') return <String, Object?>{'outcome': 'skipped'};
 +    if (call.method != 'action') return null;
 +    final active = ActiveCall.instance;
 +    diagWake('overlay: action=' + (call.arguments?.toString() ?? '') +
@@ -146605,10 +147172,10 @@ index 000000000..bb2746dfd
 +}
 diff --git a/app/test/chat/auto_read_history_test.dart b/app/test/chat/auto_read_history_test.dart
 new file mode 100644
-index 000000000..67124ac7d
+index 000000000..84825653e
 --- /dev/null
 +++ b/app/test/chat/auto_read_history_test.dart
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,139 @@
 +import 'dart:async';
 +
 +import 'package:dsh_app/speech/chat_speech_gate.dart';
@@ -146616,6 +147183,8 @@ index 000000000..67124ac7d
 +import 'package:dsh_app/speech/speech_settings.dart';
 +import 'package:dsh_app/speech/text_playback_queue.dart';
 +import 'package:dsh_app/state/chat_state.dart';
++import 'package:dsh_app/state/android_features.dart';
++import 'package:flutter/material.dart' show SizedBox;
 +import 'package:dsh_app/ui/chat/chat_screen.dart';
 +import 'package:flutter/services.dart';
 +import 'package:flutter_test/flutter_test.dart';
@@ -146626,6 +147195,13 @@ index 000000000..67124ac7d
 +class _AutoReadOn extends AutoReadRepliesController {
 +  @override
 +  bool build() => true;
++}
++
++class _StreamingSwitch extends StreamingRepliesController {
++  @override
++  bool build() => false;
++  @override
++  Future<void> set(bool on) async => state = on;
 +}
 +
 +class _RecordingReader extends ReadAloudController {
@@ -146643,6 +147219,52 @@ index 000000000..67124ac7d
 +}
 +
 +void main() {
++  testWidgets('only newly committed rows of this chat acknowledge the active lease', (tester) async {
++    usePhoneView(tester);
++    final messenger = tester.binding.defaultBinaryMessenger;
++    const channel = MethodChannel('dsh/speech');
++    final writes = <Map<dynamic,dynamic>>[];
++    messenger.setMockMethodCallHandler(channel, (call) async {
++      if (call.method == 'speechGate') writes.add(call.arguments as Map);
++      return true;
++    });
++    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
++    const phone = MethodChannel('dsh/phone');
++    messenger.setMockMethodCallHandler(phone, (_) async => null);
++    addTearDown(() => messenger.setMockMethodCallHandler(phone, null));
++    final reader = _RecordingReader(), toggle = _StreamingSwitch();
++    final history = [user(1,'previous'), assistant(2,'old')];
++    final h = ChatHarness(session:'s1',states:{'s1':ChatState(items:history,loading:false)});
++    await tester.pumpWidget(testApp(const ChatScreen(),overrides:[...h.overrides,
++      operatingSystemProvider.overrideWithValue('android'),
++      autoReadRepliesProvider.overrideWith(_AutoReadOn.new),
++      streamingRepliesProvider.overrideWith(()=>toggle),
++      readAloudProvider.overrideWith(()=>reader),
++    ]));
++    await pumpFrames(tester);
++    expect(writes,isEmpty);
++    await toggle.set(true);
++    await pumpFrames(tester);
++    final firstOwner = writes.singleWhere((w)=>w['op']=='claim')['ownerId'];
++    expect(reader.played,isEmpty);
++    final a = assistant(3,'first'), b = assistant(4,'second');
++    final first = reader.completions[a.key] = Completer<String>();
++    final second = reader.completions[b.key] = Completer<String>();
++    h.controllers['s1']!.emit(ChatState(items:[...history,a,b],loading:false));
++    await pumpFrames(tester);
++    expect(writes.where((w)=>w['op']=='receipt'),isEmpty);
++    first.complete('spoken'); await pumpFrames(tester);
++    final receipt = writes.singleWhere((w)=>w['op']=='receipt');
++    expect([receipt['sessionId'],receipt['ownerId'],receipt['seq'],receipt['outcome']],['s1',firstOwner,3,'done']);
++    await toggle.set(false); await toggle.set(true); await pumpFrames(tester);
++    expect(writes.singleWhere((w)=>w['op']=='release')['released'],'disabled');
++    expect(writes.lastWhere((w)=>w['op']=='claim')['ownerId'],isNot(firstOwner));
++    second.complete('spoken'); await pumpFrames(tester);
++    expect(writes.where((w)=>w['op']=='receipt'),hasLength(1));
++    expect(reader.played,['first','second']);
++    await tester.pumpWidget(const SizedBox.shrink());
++  });
++
 +  testWidgets('a wait on an idle transcript never reads its last reply as new', (tester) async {
 +    usePhoneView(tester);
 +    const phone = MethodChannel('dsh/phone');
@@ -146693,8 +147315,72 @@ index 000000000..67124ac7d
 +    expect(outcome, 'spoken');
 +  });
 +}
+diff --git a/app/test/speech/call_receipt_cursor_test.dart b/app/test/speech/call_receipt_cursor_test.dart
+new file mode 100644
+index 000000000..4ddaf11fe
+--- /dev/null
++++ b/app/test/speech/call_receipt_cursor_test.dart
+@@ -0,0 +1,58 @@
++import 'package:dsh_app/speech/call/call_receipt_cursor.dart';
++import 'package:dsh_client/dsh_client.dart';
++import 'package:flutter_test/flutter_test.dart';
++
++SessionLogEvent event(int seq, String type, Map<String, Object?> data) =>
++    SessionLogEvent.fromJson({'seq': seq, 'time': 12345 + seq, 'type': type, 'data': data});
++SessionLogEvent user(int seq, String request) => event(seq, 'user/message', {
++  'role': 'user',
++  'content': [
++    {'type': 'text', 'text': 'same'},
++  ],
++  'source': {'kind': 'user', 'rpcId': request},
++});
++SessionLogEvent reply(int seq, int turn) => event(seq, 'assistant/message', {
++  'turn': turn,
++  'step': 1,
++  'message': {
++    'role': 'assistant',
++    'content': [
++      {'type': 'text', 'text': 'same'},
++    ],
++  },
++});
++void main() {
++  test('claim only raw matching request/turn; replay, foreign user, and late previous turn cannot cross', () {
++    final cursor = CallReceiptCursor(4)..requestId = 'prompt-A';
++    final owned = <int>[], ignored = <int>[];
++    var interrupts = 0, ends = 0;
++    final events = [
++      event(1, 'turn/start', {'turn': 1}),
++      user(2, 'old'),
++      reply(3, 1),
++      event(5, 'turn/start', {'turn': 2}),
++      user(6, 'other'),
++      reply(7, 2),
++      event(8, 'turn/start', {'turn': 3}),
++      user(9, 'prompt-A'),
++      reply(10, 2),
++      reply(11, 3),
++      reply(12, 3),
++      user(13, 'typed'),
++      reply(14, 3),
++      event(15, 'turn/end', {'turn': 3}),
++    ];
++    for (final batch in [events.take(7), events, events]) {
++      cursor.advance(
++        batch,
++        onAssistant: (e, ok) => (ok ? owned : ignored).add(e.seq),
++        onForeignPrompt: () => interrupts++,
++        onEnd: () => ends++,
++      );
++    }
++    expect(owned, [11, 12]);
++    expect(ignored, [7, 10, 14]);
++    expect(interrupts, 1);
++    expect(ends, 0);
++  });
++}
 diff --git a/app/test/speech/speech_fakes.dart b/app/test/speech/speech_fakes.dart
-index 973caa653..b3162fa68 100644
+index 973caa653..ad55eaeb3 100644
 --- a/app/test/speech/speech_fakes.dart
 +++ b/app/test/speech/speech_fakes.dart
 @@ -131,6 +131,14 @@ class FakeOut implements SpeechOut {
@@ -146712,11 +147398,13 @@ index 973caa653..b3162fa68 100644
    @override
    void stop() {
      stopped = true;
-@@ -150,14 +158,19 @@ class FakeConversation implements CallConversation {
+@@ -150,14 +158,21 @@ class FakeConversation implements CallConversation {
    bool accept = true;
    final _replies = StreamController<CallReply>.broadcast(sync: true);
  
 -  void reply(String text, {bool done = false}) => _replies.add(CallReply(text, done: done));
++  void event(CallReply reply) => _replies.add(reply);
++
 +  void reply(String text, {bool done = false, bool fresh = false}) =>
 +      _replies.add(CallReply(text, done: done, fresh: fresh));
  
@@ -146894,10 +147582,26 @@ index 000000000..0a7c355e0
 +  });
 +}
 diff --git a/app/test/speech/voice_call_test.dart b/app/test/speech/voice_call_test.dart
-index b56e125db..71c13c85e 100644
+index b56e125db..7fe998bc2 100644
 --- a/app/test/speech/voice_call_test.dart
 +++ b/app/test/speech/voice_call_test.dart
-@@ -60,6 +60,13 @@ class _Rig {
+@@ -21,6 +21,7 @@ class _Rig {
+     CallPause pause = CallPause.quick,
+   }) : audio = FakeAudio(start: start),
+        cloud = cloud ?? FakeCloud() {
++    addTearDown(() => call.dispose());
+     call = VoiceCallController(
+       audio: audio,
+       conversation: conversation,
+@@ -47,6 +48,7 @@ class _Rig {
+   /// Or, answered later: the recognizer as the provider would find it.
+   Future<FakeCloud> Function()? pick;
+   final conversation = FakeConversation();
++  Iterable<String> get humanMessages => conversation.sent.where((s) => !s.startsWith('【通话内提示】'));
+   final outs = <FakeOut>[];
+   int cues = 0;
+   late final VoiceCallController call;
+@@ -60,8 +62,42 @@ class _Rig {
    }
  }
  
@@ -146910,13 +147614,108 @@ index b56e125db..71c13c85e 100644
 +
  void main() {
    TestWidgetsFlutterBinding.ensureInitialized();
++  setUp(_stubPhoneChannel);
++
++  test('durable FIFO owns each player; late callbacks and silent done cannot ACK its successor', () async {
++    final rig = _Rig();
++    await rig.call.start();
++    await rig.say();
++    final results = <String>[];
++    void row(int seq) => rig.conversation.event(CallReply('row $seq', done: false,
++        turn: 3, seq: seq, ownerId: 'owner-3', onOutcome: (v) => results.add('$seq:$v')));
++    row(40); row(41); row(41); row(42);
++    expect(rig.outs, hasLength(1));
++    final first = rig.outs.first;
++    first.emit(const SpeechOutStarted());
++    expect(results, isEmpty);
++    first.emit(const SpeechOutDone());
++    expect(results, ['40:spoken']);
++    expect(rig.outs, hasLength(2));
++    first.emit(const SpeechOutDone());
++    rig.outs[1].emit(const SpeechOutDone()); // never started
++    expect(results, ['40:spoken', '41:skipped']);
++    rig.outs[2].emit(const SpeechOutStarted());
++    row(43);
++    rig.call.hangUp();
++    first.emit(const SpeechOutDone());
++    expect(results, ['40:spoken', '41:skipped', '42:interrupted', '43:interrupted']);
++    rig.call.dispose();
++  });
  
-@@ -495,4 +502,97 @@ void main() {
+   test('persistent call stages contain no transcript, reply or audio content', () async {
+     const channel = MethodChannel('dsh/diagnostics');
+@@ -118,7 +154,7 @@ void main() {
+     await pumpEventQueue();
+     expect(rig.call.phase, CallPhase.thinking);
+     expect(rig.call.heard, '今天天气怎么样');
+-    expect(rig.conversation.sent, ['（语音通话）\n今天天气怎么样']);
++    expect(rig.humanMessages, ['（语音通话）\n今天天气怎么样']);
+ 
+     rig.conversation.reply('北京晴，');
+     expect(rig.outs, hasLength(1));
+@@ -165,7 +201,7 @@ void main() {
+     expect(rig.outs.single.ducks, [true, false]);
+     expect(rig.outs.single.stopped, isFalse);
+     expect(rig.conversation.interrupts, 0);
+-    expect(rig.conversation.sent, hasLength(1));
++    expect(rig.humanMessages, hasLength(1));
+     expect(rig.call.phase, CallPhase.speaking);
+   });
+ 
+@@ -257,7 +293,7 @@ void main() {
+     await over(rig, '等一下！');
+     expect(rig.outs.single.stopped, isTrue);
+     expect(rig.conversation.interrupts, 1);
+-    expect(rig.conversation.sent, hasLength(1));
++    expect(rig.humanMessages, hasLength(1));
+     expect(rig.call.phase, CallPhase.listening);
+     // What she was still writing is no longer read.
+     rig.conversation.reply('好的，我来详细说一说。第一点', done: true);
+@@ -312,7 +348,7 @@ void main() {
+     rig.audio.emit(Utterance(_Rig.second, const Duration(seconds: 1)));
+     expect(rig.call.heard, '今天天气怎么样');
+     await pumpEventQueue();
+-    expect(rig.conversation.sent.single, endsWith('今天天气怎么样'));
++    expect(rig.humanMessages.single, endsWith('今天天气怎么样'));
+   });
+ 
+   test('over her, a few live words take the turn at once; agreement does not', () async {
+@@ -349,17 +385,18 @@ void main() {
+     final rig = _Rig(cloud: FakeCloud(''));
+     await rig.call.start();
+     await rig.say();
+-    expect(rig.conversation.sent, isEmpty);
++    expect(rig.humanMessages, isEmpty);
+     expect(rig.call.phase, CallPhase.listening);
+   });
+ 
+-  test('recognition fails: the call goes on and says why', () async {
++  test('recognition without a live caption fails quietly and sends no human message', () async {
+     final cloud = FakeCloud()..fail = const DeepSeekSpeechError(DeepSeekSpeechFailure.insufficientBalance);
+     final rig = _Rig(cloud: cloud);
+     await rig.call.start();
+     await rig.say();
+     expect(rig.call.phase, CallPhase.listening);
+-    expect(rig.call.error, isA<DeepSeekSpeechError>());
++    expect(rig.call.error, isNull);
++    expect(rig.humanMessages, isEmpty);
+   });
+ 
+   test('a reply with nothing to say (tools only) returns to listening', () async {
+@@ -482,7 +519,7 @@ void main() {
+     rig.call.skip();
+     gate.complete();
+     await pumpEventQueue();
+-    expect(rig.conversation.sent.single, endsWith('今天天气怎么样'));
++    expect(rig.humanMessages.single, endsWith('今天天气怎么样'));
+     expect(rig.call.phase, CallPhase.listening);
+     rig.conversation.reply('晴。', done: true);
+     expect(rig.outs, isEmpty);
+@@ -495,4 +532,91 @@ void main() {
      expect(rig.outs, hasLength(1));
      rig.call.hangUp();
    });
 +  test('连发的多段：不掐上一段，全部按顺序念完', () async {
-+    _stubPhoneChannel();
 +    final rig = _Rig();
 +    await rig.call.start();
 +    await rig.say();
@@ -146934,7 +147733,6 @@ index b56e125db..71c13c85e 100644
 +  });
 +
 +  test('上一轮播放器已收尾时，新的提示回话要开新播放器（只有文字没声音）', () async {
-+    _stubPhoneChannel();
 +    final rig = _Rig();
 +    await rig.call.start();
 +    await rig.say();
@@ -146949,7 +147747,6 @@ index b56e125db..71c13c85e 100644
 +    rig.call.hangUp();
 +  });
 +  test('短句没有句号：停手后就念，不等整轮结束', () async {
-+    _stubPhoneChannel();
 +    final rig = _Rig();
 +    await rig.call.start();
 +    await rig.say();
@@ -146961,7 +147758,6 @@ index b56e125db..71c13c85e 100644
 +    rig.call.hangUp();
 +  });
 +  test('wait_spoken：这一段念完才返回 said', () async {
-+    _stubPhoneChannel();
 +    final rig = _Rig();
 +    await rig.call.start();
 +    await rig.say();
@@ -146970,22 +147766,21 @@ index b56e125db..71c13c85e 100644
 +    final signal = rig.call.waitSpoken();
 +    // 不等整轮结束：等的时候就把这一段收尾，否则这一轮不结束、永远等不到收尾事件。
 +    expect(out.finished, true);
++    out.emit(const SpeechOutStarted());
 +    out.emit(const SpeechOutDone());
 +    expect(await signal, 'said');
 +    rig.call.hangUp();
 +  });
 +
-+  test('wait_spoken：这一轮已经收尾时直接给 turn_done', () async {
-+    _stubPhoneChannel();
++  test('wait_spoken: finishing the input is not a playback ACK', () async {
 +    final rig = _Rig();
 +    await rig.call.start();
 +    await rig.say();
 +    rig.conversation.reply('最后一段。', done: true);
-+    expect(await rig.call.waitSpoken(), 'turn_done');
++    expect(await rig.call.waitSpoken(), 'skipped');
 +    rig.call.hangUp();
 +  });
 +  test('整轮结束不再补发内部提示（模型会顺着它说无关的话）', () async {
-+    _stubPhoneChannel();
 +    final rig = _Rig();
 +    await rig.call.start();
 +    await rig.say();
@@ -146998,7 +147793,6 @@ index b56e125db..71c13c85e 100644
 +    rig.call.hangUp();
 +  });
 +  test('通话接通时主动开口的第一句也要念出来', () async {
-+    _stubPhoneChannel();
 +    final rig = _Rig();
 +    await rig.call.start();
 +    await pumpEventQueue();
@@ -150599,6 +151393,224 @@ index 000000000..6ed9ad691
 +    expect(WordCodec.decode('普通文本'), '普通文本');
 +  });
 +}
+diff --git a/runtime/bridge/dsh-go-bridge/lib/index.js b/runtime/bridge/dsh-go-bridge/lib/index.js
+index a14d55e0d..4e01a573f 100644
+--- a/runtime/bridge/dsh-go-bridge/lib/index.js
++++ b/runtime/bridge/dsh-go-bridge/lib/index.js
+@@ -25,6 +25,7 @@ import { get as httpsGet } from "node:https";
+ import { createPluginConfig, pluginConfigUnavailable } from "./plugin-config.js";
+ import { injectPromiseWithResolvers } from "./web-promise.js";
+ import { createSessionDeletion, sessionDeletionUnavailable } from "./session-deletion.js";
++import { installSpeechGate } from "./speech-gate.js";
+ import { createSpeechRoutes } from "./speech.js";
+ import { createCompanionRoutes } from "./companion/routes.js";
+ import { createCompanionPromptContext, FULL_PRESET } from './companion/prompt-context.js';
+@@ -277,6 +278,8 @@ export function apply(ctx, config) {
+     }
+   };
+ 
++  installSpeechGate(ctx);
++
+   // Native plugin protocol: the service exists whenever the bridge runs (no cost without plugins).
+   const native = new NativeCore(ctx, effectiveLimits(options.native), VERSION);
+   ctx.effect(() => () => native.dispose(), "dsh-go-bridge: native core");
+diff --git a/runtime/bridge/dsh-go-bridge/lib/speech-gate.js b/runtime/bridge/dsh-go-bridge/lib/speech-gate.js
+new file mode 100644
+index 000000000..d3ef8db39
+--- /dev/null
++++ b/runtime/bridge/dsh-go-bridge/lib/speech-gate.js
+@@ -0,0 +1,179 @@
++// The Android reader owns these files. There is no global enable flag, network
++// route, or dependence on a particular tool batch/parallel executor.
++import { constants } from 'node:fs';
++import { open } from 'node:fs/promises';
++import { homedir } from 'node:os';
++import { join } from 'node:path';
++import { setTimeout as sleep } from 'node:timers/promises';
++
++const WAIT = 'mcp__phone__wait_spoken';
++const safeId = id => typeof id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(id);
++const stamp = n => Number.isSafeInteger(n) && n > 0;
++const isControl = exec => exec.name === WAIT || exec.name === 'mcp__phone__hang_up_call' ||
++  (exec.name === 'mcp__phone__read_aloud' && exec.arguments?.on === false);
++
++// Same text blocks, joined in order, as dsh_client's Message.text. These
++// markdown constructs are silent in speech_out.dart:speakable; emphasis,
++// inline-code and line marks do not introduce letters or numbers.
++function speakable(message) {
++  if (message?.role !== 'assistant' || !Array.isArray(message.content)) return false;
++  const text = message.content.filter(p => p?.type === 'text' && typeof p.text === 'string').map(p => p.text).join('');
++  return /[\p{L}\p{N}]/u.test(text.replace(/```[\s\S]*?(?:```|$)/g, '\n').replace(/\$\$[\s\S]*?(?:\$\$|$)/g, ' ')
++    .replace(/!\[[^\]]*\]\([^)]*\)/g, '').replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
++    .replace(/https?:\/\/\S+/g, '').replace(/<[^>\n]{1,80}>/g, '').replace(/^\s*\|.*\|\s*$/gm, '')
++    .replace(/^\s{0,3}\d{1,3}[.)]\s+/gm, ''));
++}
++
++async function record(path) {
++  let f;
++  try {
++    f = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
++    const stat = await f.stat();
++    if (!stat.isFile() || stat.size < 2 || stat.size > 4096) return;
++    const bytes = Buffer.alloc(stat.size);
++    if ((await f.read(bytes, 0, bytes.length, 0)).bytesRead === bytes.length) return JSON.parse(bytes.toString('utf8'));
++  } catch { /* missing, partial, or incompatible file is not evidence */ }
++  finally { await f?.close().catch(() => {}); }
++}
++
++export function installSpeechGate(ctx, {
++  root = join(process.env.DSH_HOME?.trim() || join(homedir(), '.dsh'), 'dsh-app', 'speech-gate', 'v1'),
++  pollMs = 100, maxWaitMs = 240_000,
++} = {}) {
++  const turns = new WeakMap();
++  const lifetime = new AbortController();
++  ctx.effect(() => () => lifetime.abort(), 'dsh-go-bridge: speech pacing');
++
++  // Session.commit synchronously publishes (Session, SessionEvent) *after*
++  // log insertion. Constructor seeds/replay do not publish; never gate on a
++  // past turn, inherited history, stream delta, reasoning or tool text.
++  ctx.on('session/event', (session, event) => {
++    const { type, data } = event;
++    if (type === 'turn/start') {
++      turns.set(session, { turn: data.turn });
++    } else if (type === 'turn/end' || type === 'session/end-seed') {
++      turns.delete(session);
++    } else if (type === 'user/message' && data.source?.kind === 'user' && data.source.principal === undefined) {
++      // Unlike assistant/message, user/message.data IS the Message. rpcId is
++      // the app's session/prompt requestId; never use body text or arrival age.
++      const state = turns.get(session);
++      if (state) state.requestId = data.source.rpcId;
++    } else if (type === 'assistant/message' && !data.interrupted && Number.isSafeInteger(event.seq) && event.seq >= 0 && stamp(event.time)) {
++      // A bridge loaded mid-turn can observe fresh settlements even if it
++      // missed turn/start. Do not reconstruct older settlements from a seed.
++      let state = turns.get(session);
++      if (!state && Number.isSafeInteger(data.turn) && data.turn > 0) {
++        state = { turn: data.turn };
++        turns.set(session, state);
++      }
++      if (state && data.turn === state.turn && speakable(data.message)) {
++        state.segment = { seq: event.seq, time: event.time, turn: state.turn, requestId: state.requestId };
++      }
++    }
++  });
++  ctx.on('session/disposed', session => { turns.delete(session); });
++
++  async function owner(id) {
++    const o = await record(join(root, 'owner.json'));
++    const now = Date.now();
++    if (o?.v === 1 && o.sessionId === id && safeId(id) && safeId(o.ownerId) &&
++        (o.mode === 'chat' || o.mode === 'call') && stamp(o.startedAt) && stamp(o.updatedAt) && o.startedAt <= o.updatedAt &&
++        o.updatedAt <= now + 1000 && o.updatedAt >= now - 15_000) return o;
++  }
++
++  function matchesScope(o, state) {
++    if (!o) return false;
++    if (o.mode === 'chat') return true;
++    // For calls the App claims either a particular already-running turn, or
++    // its beforeDeliver requestId (before the engine has allocated a turn).
++    if (!state || (o.turn == null && o.requestId == null)) return false;
++    return (o.turn == null || (Number.isSafeInteger(o.turn) && o.turn > 0 && o.turn === state.turn)) &&
++      (o.requestId == null || (typeof o.requestId === 'string' && o.requestId.length > 0 && o.requestId === state.requestId));
++  }
++
++  const owns = (o, state) => matchesScope(o, state) && o.released === undefined;
++
++  async function wait({ agent, turn, signal }, explicit = false) {
++    const session = agent?.session, id = session?.id;
++    if (!safeId(id)) return 'inactive';
++    const state = turns.get(session);
++    const seg = state?.segment;
++    if (!state || (turn !== undefined && turn !== state.turn) || !seg) {
++      // An explicit wait in an opted-in session with no committed target is
++      // skipped, never delegated to a native "latest row" guess.
++      return explicit && owns(await owner(id), state) ? 'skipped' : 'inactive';
++    }
++    if (seg.result) return seg.result;
++    const stop = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
++    const live = () => !stop.aborted && turns.get(session) === state && state.segment === seg;
++    const file = join(root, 'receipts', id, `${seg.seq}.json`);
++    for (;;) {
++      if (!live()) return 'interrupted';
++      const o = await owner(id);
++      if (!live()) return 'interrupted';
++      if (seg.result) return seg.result;
++      if (!seg.ownerId) {
++        // A user can hang up after commit but before the first tool hook.
++        // Do not race past a published interruption for the generation that
++        // actually owned this segment. Never apply it to a later message.
++        if (matchesScope(o, seg) && seg.time >= o.startedAt && seg.time < o.updatedAt) {
++          if (o.released === 'interrupted') return seg.result = 'interrupted';
++          if (o.released === 'disabled') return seg.result = 'disabled';
++        }
++        if (!owns(o, seg)) return 'inactive';
++        if (seg.time < o.startedAt) return explicit ? 'skipped' : 'inactive';
++        seg.ownerId = o.ownerId;
++        seg.startedAt = o.startedAt;
++        seg.deadline = performance.now() + maxWaitMs;
++      }
++      // An intentional opt-out restores official pacing, not a spoken ACK.
++      // If a new reader has already claimed owner.json, consult the old
++      // generation's short-lived disable tombstone. No generic lease loss
++      // (hangup, crash, switch, expiry) may release a pending command.
++      if (o?.ownerId === seg.ownerId && o.startedAt === seg.startedAt && o.released === 'disabled') return seg.result = 'disabled';
++      if (o?.ownerId !== seg.ownerId || o.startedAt !== seg.startedAt || !owns(o, seg)) {
++        const r = await record(join(root, 'releases', `${seg.ownerId}.json`));
++        if (!live()) return 'interrupted';
++        const disabled = r?.v === 1 && r.sessionId === id && r.ownerId === seg.ownerId && r.startedAt === seg.startedAt &&
++          stamp(r.updatedAt) && r.updatedAt >= seg.startedAt && r.updatedAt <= Date.now() + 1000 && r.released === 'disabled';
++        return seg.result ??= disabled ? 'disabled' : 'interrupted';
++      }
++      const r = await record(file);
++      if (!live()) return 'interrupted';
++      if (seg.result) return seg.result;
++      if (r?.v === 1 && r.sessionId === id && r.seq === seg.seq && r.ownerId === o.ownerId &&
++          stamp(r.updatedAt) && r.updatedAt >= o.startedAt && r.updatedAt <= Date.now() + 1000 &&
++          ['done', 'interrupted', 'skipped'].includes(r.outcome)) return seg.result = r.outcome;
++      const left = seg.deadline - performance.now();
++      if (left <= 0) return seg.result = 'timeout';
++      try { await sleep(Math.min(pollMs, left), undefined, { signal: stop }); }
++      catch { return 'interrupted'; }
++    }
++  }
++  const proceed = outcome => outcome === 'inactive' || outcome === 'done' || outcome === 'disabled';
++  // Waterfalls MUST return next's decision intact (approval, deny, filtered
++  // messages, etc). No tool bodies, including nested/parallel bash, exempted.
++  ctx.on('tools/pre-execute', async (exec, next) =>
++    isControl(exec) || proceed(await wait(exec)) ? next() : { kind: 'cancel' }, { prepend: true });
++  ctx.on('agent/pre-step', async (event, next) => {
++    const outcome = await wait(event);
++    // Throw caller abort before ReactLoop consumes claimed inbox messages as
++    // an intentional rejection; its own recovery/finally retains the input.
++    event.signal.throwIfAborted();
++    return proceed(outcome) ? next() : { kind: 'reject' };
++  }, { prepend: true });
++  // Serial, NOT a waterfall. Undefined continues other stopping listeners;
++  // the final utterance can finish before turn/end without needing turn/end.
++  ctx.on('agent/turn-stopping', async event => { await wait(event); }, { prepend: true });
++  // Normal approval still runs first. For an opted-in reader the exact
++  // existing MCP tool result is derived from the same receipt; never replay
++  // the audio or ask an unscoped phone callback which row it meant.
++  ctx.on('tools/execute', async (exec, next) => {
++    if (exec.name !== WAIT) return next();
++    const outcome = await wait(exec, true);
++    if (outcome === 'inactive') return next();
++    const text = outcome === 'done' ? 'spoken' : ['skipped', 'disabled'].includes(outcome) ? 'skipped' : 'interrupted';
++    const content = [{ type: 'text', text }];
++    return { isError: false, value: { content }, content };
++  });
++}
+diff --git a/runtime/bridge/dsh-go-bridge/package.json b/runtime/bridge/dsh-go-bridge/package.json
+index f71577da0..c83a5d5e0 100644
+--- a/runtime/bridge/dsh-go-bridge/package.json
++++ b/runtime/bridge/dsh-go-bridge/package.json
+@@ -16,6 +16,7 @@
+     "lib/web-promise.js",
+     "lib/session-deletion.js",
+     "lib/speech.js",
++    "lib/speech-gate.js",
+     "lib/config-source.js",
+     "lib/client.js",
+     "lib/companion/*.js",
 diff --git a/runtime/patches/pins.json b/runtime/patches/pins.json
 index 3a769505e..d88562b34 100644
 --- a/runtime/patches/pins.json
@@ -150911,6 +151923,225 @@ index 3a769505e..d88562b34 100644
      ]
    }
  }
+diff --git a/runtime/tests/bridge-speech-gate.test.mjs b/runtime/tests/bridge-speech-gate.test.mjs
+new file mode 100644
+index 000000000..36a1114e9
+--- /dev/null
++++ b/runtime/tests/bridge-speech-gate.test.mjs
+@@ -0,0 +1,213 @@
++import assert from 'node:assert/strict';
++import { mkdtemp, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { setTimeout as delay } from 'node:timers/promises';
++import test from 'node:test';
++import { installSpeechGate } from '../bridge/dsh-go-bridge/lib/speech-gate.js';
++import { createFixture, sseResponse, textResponse } from './fixtures/companion-recall-engine.mjs';
++
++import { createSignalsFixture } from './fixtures/companion-signals-engine.mjs';
++
++const WAIT = 'mcp__phone__wait_spoken';
++const text = value => ({ type: 'text', text: value });
++async function protocol(root, sessionId) {
++  const dir = join(root, 'receipts', sessionId);
++  await mkdir(dir, { recursive: true });
++  let n = 0;
++  const put = async (file, obj) => {
++    const tmp = file + '.' + n++;
++    await writeFile(tmp, JSON.stringify(obj)); await rename(tmp, file);
++  };
++  const fields = { v: 1, ownerId: 'active-reader', sessionId };
++  const startedAt = Date.now() - 200;
++  return {
++    owner: (extra = {}) => put(join(root, 'owner.json'), { ...fields, mode: 'chat', startedAt, updatedAt: Date.now(), ...extra }),
++    async release() {
++      const dir = join(root, 'releases'); await mkdir(dir, { recursive: true });
++      await put(join(dir, fields.ownerId + '.json'), { ...fields, startedAt, mode: 'chat', updatedAt: Date.now(), released: 'disabled' });
++    },
++    receipt: (seq, outcome, extra = {}) => put(join(dir, seq + '.json'), { ...fields, seq, outcome, updatedAt: Date.now(), ...extra }),
++  };
++}
++async function setup(t, opts) {
++  const root = await mkdtemp(join(tmpdir(), 'speech-gate-test-'));
++  t.after(() => rm(root, { recursive: true, force: true }));
++  const session = { id: 'session-A' }, agent = { session, id: session.id };
++  const io = await protocol(root, session.id);
++  const hooks = new Map();
++  installSpeechGate({ on: (name, fn) => hooks.set(name, fn), effect(fn) { t.after(fn()); } }, { root, pollMs: 5, maxWaitMs: 1500, ...opts });
++  let seq = 0, turn = 1;
++  // Session.commit observer takes two positional args, NOT a payload wrapping
++  // the session/event, and it does NOT run at all for constructor seed events.
++  const emit = (type, data, more = {}) => {
++    const event = { seq: seq++, time: Date.now(), type, data, ...more };
++    hooks.get('session/event')(session, event); return event.seq;
++  };
++  const start = (v = 1) => emit('turn/start', { turn: turn = v });
++  const msg = (...content) => emit('assistant/message', { turn, step: 1, message: { role: 'assistant', content }, stream: [] }, { surfaceOp: 'append' });
++  const exec = (name, extra) => ({ agent, token: {}, callId: 'call-1', rootCallId: 'call-1', name,
++    arguments: {}, signal: new AbortController().signal, ...extra });
++  const tool = (name = 'bash', extra, next = () => ({ kind: 'allow' })) => hooks.get('tools/pre-execute')(exec(name, extra), next);
++  const explicit = (next = () => 'native fallback') => hooks.get('tools/execute')(exec(WAIT), next);
++  const step = (extra = {}) => hooks.get('agent/pre-step')({ agent, turn, step: 2, messages: [], signal: new AbortController().signal, ...extra }, () => ({ kind: 'enter', messages: [] }));
++  const stop = () => hooks.get('agent/turn-stopping')({ agent, turn, signal: new AbortController().signal });
++  return { ...io, session, agent, hooks, emit, start, msg, tool, explicit, step, stop };
++}
++
++test('record before gate, non-speakable messages, live turns and exact explicit/implicit agreement', async t => {
++  const f = await setup(t); await f.owner();
++  assert.equal((await f.explicit()).value.content[0].text, 'skipped', 'no replay target');
++  f.start(); const seq = f.msg(text('First'));
++  f.msg({ type: 'reasoning', text: 'not speech' }, text('```\nnot spoken\n```'), { type: 'tool-call', name: 'bash', arguments: '{}' });
++  await f.receipt(seq, 'done');
++  assert.equal((await f.explicit()).value.content[0].text, 'spoken');
++  assert.deepEqual(await f.tool('bash', {}, () => ({ kind: 'deny', reason: 'other policy' })), { kind: 'deny', reason: 'other policy' });
++  assert.equal((await f.step()).kind, 'enter');
++  assert.equal(await f.stop(), undefined);
++  f.emit('turn/end', { turn: 1, reason: { kind: 'completed' } }); f.start(2);
++  assert.equal((await f.explicit()).value.content[0].text, 'skipped');
++  assert.equal((await f.tool()).kind, 'allow');
++});
++
++test('all regular tools, next-step and final stop wait for exact ACK; only interruption/sync bypass', async t => {
++  const f = await setup(t); await f.owner(); f.start(); const seq = f.msg(text('First'));
++  const admitted = [];
++  const calls = ['bash', 'multi_tool_use.parallel', 'mcp__phone__screen', 'mcp__phone__read_aloud'].map(name =>
++    f.tool(name, { arguments: { on: true } }, () => { admitted.push(name); return { kind: 'allow' }; }));
++  calls.push(f.step().then(v => admitted.push(v.kind)), f.stop().then(() => admitted.push('stop')));
++  for (const name of [WAIT, 'mcp__phone__hang_up_call', 'mcp__phone__read_aloud']) assert.equal((await f.tool(name, { arguments: { on: false } })).kind, 'allow');
++  for (const bad of [{ seq: seq + 1 }, { ownerId: 'old' }, { sessionId: 'session-B' }, { outcome: 'made-up' }]) {
++    await f.receipt(seq, 'done', bad); await delay(15); assert.deepEqual(admitted, []);
++  }
++  await f.receipt(seq, 'done'); await Promise.all(calls);
++  assert.equal(admitted.length, 6);
++});
++
++for (const outcome of ['interrupted', 'skipped', 'timeout', 'switch']) test(`${outcome}: no shell dispatch or next request; explicit never says spoken`, async t => {
++  const f = await setup(t, { maxWaitMs: outcome === 'timeout' ? 50 : 1200 });
++  await f.owner(); f.start(); const seq = f.msg(text('One'));
++  const result = f.tool(); if (outcome === 'switch') { await delay(35); await f.owner({ sessionId: 'other' }); }
++  else if (outcome !== 'timeout') await f.receipt(seq, outcome);
++  assert.equal((await result).kind, 'cancel');
++  assert.equal((await f.step()).kind, 'reject');
++  assert.equal((await f.explicit()).value.content[0].text, outcome === 'skipped' ? 'skipped' : 'interrupted');
++});
++
++test('missing, wrong, stale, pre-acquisition owners never delay; abort promptly cancels a live wait', async t => {
++  const f = await setup(t); f.start(); f.msg(text('One'));
++  assert.equal((await f.tool()).kind, 'allow'); assert.equal(await f.explicit(), 'native fallback');
++  for (const bad of [{ sessionId: 'other' }, { mode: 'manual' }, { updatedAt: Date.now() - 20000 }, { updatedAt: Date.now() + 3000 },
++    { startedAt: Date.now() + 40, updatedAt: Date.now() + 40 }]) {
++    await f.owner(bad); assert.equal((await f.tool()).kind, 'allow');
++  }
++  await f.owner(); const c = new AbortController(); const p = f.tool('bash', { signal: c.signal }); c.abort();
++  assert.equal((await p).kind, 'cancel');
++});
++
++for (const rapid of [false, true]) test(`explicit disable${rapid ? ' then immediate re-enable' : ''} restores normal operations, never ACKs playback`, async t => {
++  const f = await setup(t); await f.owner(); f.start(); f.msg(text('One'));
++  const calls = [f.tool(), f.step(), f.explicit()];
++  await delay(35);
++  if (rapid) { await f.release(); await f.owner({ ownerId: 'fresh-owner' }); }
++  else await f.owner({ released: 'disabled' });
++  const [tool, step, explicit] = await Promise.all(calls);
++  assert.equal(tool.kind, 'allow'); assert.equal(step.kind, 'enter'); assert.equal(explicit.value.content[0].text, 'skipped');
++});
++
++test('hang-up published between commit and first gate cancels that segment but not a later turn', async t => {
++  const f = await setup(t); await f.owner(); f.start(); f.msg(text('One'));
++  await delay(8); await f.owner({ released: 'interrupted' }); assert.equal((await f.tool()).kind, 'cancel');
++  f.emit('turn/end', { turn: 1, reason: { kind: 'aborted' } }); await delay(10);
++  f.start(2); f.msg(text('Next turn while off')); assert.equal((await f.tool()).kind, 'allow');
++});
++
++test('call beforeDeliver RPC scopes first gate; unrelated same-session turns never wait', async t => {
++  const f = await setup(t); const call = { mode: 'call', requestId: 'call-prompt' }; await f.owner(call); f.start();
++  const user = rpcId => f.emit('user/message', { role: 'user', source: { kind: 'user', rpcId }, content: [text('prompt')] });
++  user('other-prompt'); f.msg(text('Not her call')); assert.equal((await f.tool()).kind, 'allow');
++  f.emit('turn/end', { turn: 1, reason: { kind: 'completed' } }); f.start(2); user('call-prompt'); const seq = f.msg(text('Hello caller'));
++  let passed = false; const p = f.tool().then(r => { passed = true; return r; });
++  await delay(35); assert.equal(passed, false);
++  await f.owner({ ...call, turn: 2 }); await f.receipt(seq, 'done'); assert.equal((await p).kind, 'allow');
++  f.emit('turn/end', { turn: 2, reason: { kind: 'completed' } }); f.start(3); user('new-prompt');
++  f.msg(text('different turn')); assert.equal((await f.tool()).kind, 'allow');
++  await f.owner({ mode: 'call', turn: 2 }); assert.equal((await f.tool()).kind, 'allow');
++  await f.owner({ mode: 'call' }); assert.equal((await f.tool()).kind, 'allow');
++});
++
++test('new segment requires fresh ACK; stale lease during wait cancels; aborted pre-step does not settle claimed input', async t => {
++  const f = await setup(t); await f.owner(); f.start(); const seq = f.msg(text('A')); await f.receipt(seq, 'done');
++  assert.equal((await f.tool()).kind, 'allow'); f.msg(text('B'));
++  const c = new AbortController(), p = f.step({ signal: c.signal }); c.abort(new Error('User stopped')); await assert.rejects(p, /User stopped/);
++  const p2 = f.tool(); await delay(35); await f.owner({ updatedAt: Date.now() - 20000 }); assert.equal((await p2).kind, 'cancel');
++  assert.equal((await f.explicit()).value.content[0].text, 'interrupted');
++});
++
++function modelToolReply() {
++  const events = [{ type: 'message_start', message: { id: 'fixture', type: 'message', role: 'assistant', model: 'c750-fixture-model', content: [], stop_reason: null, usage: { input_tokens: 5, output_tokens: 0 } } },
++    { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
++    { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Before the tools.' } },
++    { type: 'content_block_stop', index: 0 }];
++  for (const [i, name] of ['bash', 'bash', WAIT].entries()) events.push(
++    { type: 'content_block_start', index: i + 1, content_block: { type: 'tool_use', id: `c-${i}`, name, input: {} } },
++    { type: 'content_block_delta', index: i + 1, delta: { type: 'input_json_delta', partial_json: '{}' } },
++    { type: 'content_block_stop', index: i + 1 });
++  return sseResponse([...events, { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 5 } }, { type: 'message_stop' }]);
++}
++
++test('real Session, ReactLoop, native parallel scheduler & MCP-shaped explicit result before next POST/final end',
++  { skip: !process.env.DSH_PREFIX, timeout: 20000 }, async t => {
++    const f = await createFixture({ withRecall: false, transport: (_req, n) => n === 1 ? modelToolReply() : textResponse('Final words.') });
++    t.after(() => f.dispose());
++    const { agent } = await f.createAgent('live-session', { preset: 'ordinary' });
++    const root = join(f.home, 'dsh-app', 'speech-gate', 'v1'), io = await protocol(root, agent.id);
++    installSpeechGate(f.ctx, { root, maxWaitMs: 3000, pollMs: 5 }); await io.owner();
++    const bodies = [], messages = [], ended = [];
++    for (const name of ['bash', WAIT]) f.ctx.tools.register({ name, description: 'Synthetic tool',
++      parameters: { type: 'object', properties: {}, additionalProperties: false },
++      isConcurrencySafe: () => true,
++      output: { schema: { type: 'object', required: ['content'], properties: { content: { type: 'array', items: {} } } }, render: (_a, v) => v.content },
++      execute: async (_a, exec) => { bodies.push(exec.name); return { content: [text('OK')] }; },
++    });
++    f.ctx.on('session/event', (s, e) => { if (s !== agent.session) return; if (e.type === 'assistant/message') messages.push(e); if (e.type === 'turn/end') ended.push(e); });
++    const run = f.send(agent, 'Use the tools.');
++    async function until(pred) { const end = performance.now() + 5000; while (!pred()) { assert(performance.now() < end, 'expected engine event'); await delay(5); } }
++    await until(() => messages.length > 0); await delay(40);
++    assert.equal(f.requests.length, 1); assert.deepEqual(bodies, []); assert.deepEqual(ended, []);
++    await io.receipt(messages[0].seq, 'done'); await until(() => messages.length === 2);
++    assert.deepEqual(bodies, ['bash', 'bash']); assert.equal(f.requests.length, 2); assert.deepEqual(ended, []);
++    assert.match(f.requests[1].rawBody, /spoken/);
++    await io.receipt(messages[1].seq, 'done'); await run;
++    assert.equal(ended[0].data.reason.kind, 'completed');
++  });
++
++// Standalone check with the real bash body (not the in-memory probe named bash
++// above). Two engine-dispatched calls write only inside this fixture's home.
++test('real shell side effects never run before ACK or after a timed-out gate',
++  { skip: !process.env.DSH_PREFIX, timeout: 20000 }, async t => {
++    const f = await createSignalsFixture(); t.after(() => f.dispose());
++    const root = join(f.home, 'dsh-app', 'speech-gate', 'v1'), io = await protocol(root, f.agent.id);
++    installSpeechGate(f.ctx, { root, maxWaitMs: 350, pollMs: 5 }); await io.owner();
++    const session = f.agent.session, signal = new AbortController().signal;
++    for (const turn of [1, 2]) {
++      const log = { turn, step: 1 };
++      session.append('turn/start', { turn }); session.append('step/start', log);
++      const calls = [1, 2].map(i => ({ type: 'tool-call', id: `c${turn}_${i}`, name: 'bash',
++        arguments: JSON.stringify({ command: `printf ran > flag-${turn}-${i}`, description: 'Write fixture flag' }) }));
++      const message = f.engine.llm.createAssistantMessage({ content: [text('Pending.'), ...calls], source: { provider: 'fixture', model: 'fixture' } });
++      const event = session.append('assistant/message', { ...log, message, stream: [] }, { surfaceOp: 'append' });
++      const batch = f.ctx.tools.execute({ agent: f.agent, signal, log, calls, maxParallelToolCalls: 2 });
++      await delay(30);
++      for (const i of [1, 2]) await assert.rejects(readFile(join(f.home, `flag-${turn}-${i}`)), { code: 'ENOENT' });
++      if (turn === 1) await io.receipt(event.seq, 'done');
++      const { results } = await batch;
++      assert.deepEqual(results.map(entry => entry.result.isError), [turn === 2, turn === 2]);
++      for (const i of [1, 2]) {
++        const file = join(f.home, `flag-${turn}-${i}`);
++        if (turn === 1) assert.equal(await readFile(file, 'utf8'), 'ran');
++        else await assert.rejects(readFile(file), { code: 'ENOENT' });
++      }
++      session.append('step/end', log); session.append('turn/end', { turn, reason: { kind: 'completed' } });
++    }
++  });
 diff --git a/tooling/build-wake-apk.sh b/tooling/build-wake-apk.sh
 new file mode 100644
 index 000000000..1d7f139d4
