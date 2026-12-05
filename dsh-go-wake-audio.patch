@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Sat, 05 Dec 2026 10:12:43 +0800
+Date: Sat, 05 Dec 2026 10:33:48 +0800
 Subject: [PATCH] kongkong private build
 
  ...zzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-speech-gate.diff |   46 +
  tooling/build-wake-apk.sh                          |   68 +
- 556 files changed, 45418 insertions(+), 2946 deletions(-)
+ 556 files changed, 45434 insertions(+), 2946 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a0..3e877c7ee 100644
@@ -23506,10 +23506,10 @@ index e1d313bf9..2684a7f4a 100644
      private var phase = Phase.STAGING
      private var outcome: PhoneSkillInstallResult? = null
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
-index 57e1916e0..76a60a4ca 100644
+index 57e1916e0..bbb3bd2fd 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/runtime/RuntimeController.kt
-@@ -358,6 +358,157 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+@@ -358,6 +358,173 @@ class RuntimeController private constructor(private val app: Context) : DshProce
          internal val root: File,
      )
  
@@ -23542,8 +23542,13 @@ index 57e1916e0..76a60a4ca 100644
 +    internal fun applyAgentsMd(
 +        rootfs: java.io.File, storage: Boolean, phone: Boolean, visual: Boolean, direct: Boolean, locale: String,
 +    ) {
-+        // 语音闸门的握手目录：引擎看到它，才会在每段文字后等 App 回一句「念完了」。
-+        runCatching { java.io.File(rootfs, "root/.dsh/kk-gate").mkdirs() }
++        // 语音闸门的握手目录与开关标记：引擎看到 enabled 才在每段文字后等 App 回执。
++        runCatching {
++            val gate = java.io.File(rootfs, "root/.dsh/kk-gate")
++            gate.mkdirs()
++            val enabled = java.io.File(gate, "enabled")
++            if (streamingReplies()) enabled.createNewFile() else enabled.delete()
++        }
 +        if (agentsMdUserEdited()) {
 +            setStreamingReplies(streamingReplies())
 +            return
@@ -23616,6 +23621,17 @@ index 57e1916e0..76a60a4ca 100644
 +        app.getSharedPreferences("FlutterSharedPreferences", android.content.Context.MODE_PRIVATE)
 +            .edit().putBoolean("flutter.streaming_replies", on).apply()
 +        agentsParams = agentsParams?.copy(streaming = on)
++        runCatching {
++            settingsRoot()?.let { root ->
++                val gate = java.io.File(root, "root/.dsh/kk-gate")
++                gate.mkdirs()
++                if (on) java.io.File(gate, "enabled").createNewFile() else {
++                    // 关掉：先放行正在等的那一段，再撤掉标记。
++                    kkGateAck()
++                    java.io.File(gate, "enabled").delete()
++                }
++            }
++        }
 +        val root = settingsRoot()
 +        if (root == null) {
 +            io.github.ccch1mneyyy.dsh_app.wake.WakeTrace.log("streaming: no rootfs, rule not written on=$on")
@@ -23667,7 +23683,7 @@ index 57e1916e0..76a60a4ca 100644
      @Synchronized internal fun capturePhoneSkillOrigin(): PhoneSkillOrigin? =
          if (phase == Phase.RUNNING && !runSafe && !resetting && stopGen < runGen &&
              phoneSkillStoppedGeneration < runGen) PhoneSkillOrigin(this, runGen, installer.rootfs) else null
-@@ -387,6 +538,221 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+@@ -387,6 +554,221 @@ class RuntimeController private constructor(private val app: Context) : DshProce
          }
      }
  
@@ -23889,7 +23905,7 @@ index 57e1916e0..76a60a4ca 100644
      /** User-selected phone draft only. Lock order: Controller -> write; no IO under either. */
      internal fun savePhoneSkill(write: PhoneSkillWrite, onDone: (PhoneSkillInstallResult) -> Unit) {
          val origin = capturePhoneSkillOrigin()?.let(write::bindSaveOrigin)
-@@ -416,6 +782,19 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+@@ -416,6 +798,19 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                      PhoneSkillBundleInstaller.Result.Refused.CONFLICT -> PhoneSkillInstallResult.Refused.CONFLICT
                      PhoneSkillBundleInstaller.Result.Refused.IO, PhoneSkillBundleInstaller.Result.Refused.INVALID -> PhoneSkillInstallResult.Refused.IO
                  }
@@ -23909,7 +23925,7 @@ index 57e1916e0..76a60a4ca 100644
              } finally {
                  // Physical completion precedes any UI callback. A permit already consumed is
                  // not proof of zero publication when the operation fails without a result.
-@@ -581,10 +960,15 @@ class RuntimeController private constructor(private val app: Context) : DshProce
+@@ -581,10 +976,15 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                  p.start(env, if (storage) PhoneStorage.binds() else emptyList(), safe, phone, direct.requested, direct.failed, searchOverlay, authOverlay, speechOverlay,
                      tawcEngine = tawc.saved == true, tawcFailed = tawc.failed) { actualDirect ->
                      // SafeMode.prepare writes its own briefing; leave the original home untouched.
@@ -150320,7 +150336,7 @@ index 000000000..6ed9ad691
 +  });
 +}
 diff --git a/runtime/patches/pins.json b/runtime/patches/pins.json
-index 3a769505e..31b2d5492 100644
+index 3a769505e..eed0533c0 100644
 --- a/runtime/patches/pins.json
 +++ b/runtime/patches/pins.json
 @@ -2302,6 +2302,14 @@
@@ -150330,7 +150346,7 @@ index 3a769505e..31b2d5492 100644
 +    "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-speech-gate.diff": {
 +      "0.2.2-rc.1": {
 +        "node_modules/@deepseek-ai/dsh-agent-loop/lib/index.js": {
-+          "after": "ae6ca7a36e0b7a15e42d637dcf98c8df4ca58d2a3e4c3910c517d5b29258bdb3",
++          "after": "1c06161985f204cf5576fe6a5fe202a92638c808f16eb463de66648c9d4c5ca8",
 +          "before": "bd6312f32ed51becac225e349061817c4c27ca0cf587124f923ce0fa860e94b1"
 +        }
 +      }
@@ -150649,11 +150665,11 @@ index 3a769505e..31b2d5492 100644
  }
 diff --git a/runtime/patches/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-speech-gate.diff b/runtime/patches/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-speech-gate.diff
 new file mode 100644
-index 000000000..3ccecce9d
+index 000000000..908af8087
 --- /dev/null
 +++ b/runtime/patches/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-speech-gate.diff
 @@ -0,0 +1,46 @@
-+# dsh-go: hold the loop at each spoken text block until the phone says it finished reading it.
++# dsh-go: hold the loop at each spoken text block until the phone says it finished reading it (only while the streaming switch is on).
 +--- a/node_modules/@deepseek-ai/dsh-agent-loop/lib/index.js
 ++++ b/node_modules/@deepseek-ai/dsh-agent-loop/lib/index.js
 +@@ -237,6 +237,34 @@
@@ -150669,7 +150685,7 @@ index 000000000..3ccecce9d
 ++	const base = `${process.env.DSH_HOME || `${process.env.HOME || "/root"}/.dsh`}/kk-gate`;
 ++	try {
 ++		const fs = await import("node:fs");
-++		if (!fs.existsSync(base)) return;
+++		if (!fs.existsSync(`${base}/enabled`)) return;
 ++		fs.mkdirSync(base, { recursive: true });
 ++		const token = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 ++		fs.writeFileSync(`${base}/pending`, token);
