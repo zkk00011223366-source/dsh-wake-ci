@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Sat, 05 Dec 2026 13:28:05 +0800
+Date: Sat, 05 Dec 2026 14:26:48 +0800
 Subject: [PATCH] kongkong private build
 
  runtime/patches/pins.json                          |  184 +-
  tooling/build-wake-apk.sh                          |   68 +
- 555 files changed, 45429 insertions(+), 2946 deletions(-)
+ 559 files changed, 45536 insertions(+), 3014 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a0..3e877c7ee 100644
@@ -5798,7 +5798,7 @@ index 2fc7cd59a..b5befa492 100644
  
      override fun notifyFix(kind: String) = notifyFixFor(tasks, kind)
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt
-index 6c701851c..327fa8bc4 100644
+index 6c701851c..e865abf59 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt
 @@ -1,9 +1,12 @@
@@ -6096,7 +6096,7 @@ index 6c701851c..327fa8bc4 100644
                  // l10n:keep agent tool result
                  else -> Out("没有这个手机工具：$name", error = true)
              }
-@@ -391,6 +561,772 @@ class PhoneCore(
+@@ -391,6 +561,760 @@ class PhoneCore(
          }
      }
  
@@ -6797,34 +6797,22 @@ index 6c701851c..327fa8bc4 100644
 +     */
 +    private fun waitSpokenCall(): Out {
 +        val spoken = io.github.ccch1mneyyy.dsh_app.call.CallOverlay.spoken
-+            // 通道没接上时也别报错：按「本段已读完」放行，模型继续往下说，
-+            // 用户看到的是正常对话，而不是一张红色的工具失败卡。
-+            ?: return Out("spoken", summary = PhoneToolCatalog.WAIT_SPOKEN, decision = "ok")
++            ?: return Out("skipped", summary = PhoneToolCatalog.WAIT_SPOKEN, decision = "no-channel")
 +        val done = java.util.concurrent.CountDownLatch(1)
 +        val outcome = java.util.concurrent.atomic.AtomicReference("")
 +        android.os.Handler(android.os.Looper.getMainLooper()).post {
 +            spoken { result -> outcome.set(result); done.countDown() }
 +        }
 +        if (!done.await(budgetMs(PhoneToolCatalog.WAIT_SPOKEN), java.util.concurrent.TimeUnit.MILLISECONDS)) {
-+            // 到点放行：报错会把模型钉死在这一步，而「卡住整轮」的代价比「这段可能没念完」大得多。
-+            // l10n:keep agent tool result
-+            return Out("spoken", summary = PhoneToolCatalog.WAIT_SPOKEN, decision = "ok-timeout")
++            return Out("interrupted", summary = PhoneToolCatalog.WAIT_SPOKEN, decision = "timeout")
 +        }
-+        return when (outcome.get()) {
-+            // 跟普通工具一样只回状态词，不给"可回应的句子"：模型才不会补一句「已念完」。
-+            // 「本段已读完」有几种说法（聊天那边回 spoken/said，通道没连上回 no_call），
-+            // 对模型都是同一个意思：这一段念完了，可以往下说。别报错——报错会把它挡住。
-+            "said", "spoken", "no_call" -> Out(
-+                "spoken",
-+                summary = PhoneToolCatalog.WAIT_SPOKEN,
-+                decision = "ok",
-+            )
-+            // 只有整轮真的收尾了才是 turn_end。
-+            "turn_done" -> Out("turn_end", summary = "turn_end", decision = "ok")
-+            "interrupted" -> Out("interrupted", summary = "interrupted", decision = "ok")
-+            // 认不出来的状态词按「本段读完」处理，绝不让一次等待变成一次失败。
-+            else -> Out("spoken", summary = PhoneToolCatalog.WAIT_SPOKEN, decision = "ok")
++        val status = when (outcome.get()) {
++            "said", "spoken" -> "spoken"
++            "turn_done", "turn_end" -> "turn_end"
++            "interrupted" -> "interrupted"
++            else -> "skipped"
 +        }
++        return Out(status, summary = PhoneToolCatalog.WAIT_SPOKEN, decision = "ok")
 +    }
 +
 +    /** tool_desc：让模型自己修「AI 工具说明」的覆盖文本。 */
@@ -6869,7 +6857,7 @@ index 6c701851c..327fa8bc4 100644
      private fun current(owner: PhoneTasks.Owner): Boolean =
          tasks.isCurrent(owner) && !Thread.currentThread().isInterrupted
  
-@@ -400,7 +1336,13 @@ class PhoneCore(
+@@ -400,7 +1324,13 @@ class PhoneCore(
          // Arbitrary system effects cannot become an implicitly verified UI replay route.
          skillTrace.markIncomplete(owner, PhoneTaskTrace.Gap.UNCERTAIN_RESULT)
          val result = PhoneAndroidShell.run(request, owner, tasks, scope, env.androidShell(),
@@ -6884,7 +6872,7 @@ index 6c701851c..327fa8bc4 100644
          val successfulExit = when (val code = result["exitCode"]) {
              is Int -> code == 0
              is Long -> code == 0L
-@@ -457,18 +1399,15 @@ class PhoneCore(
+@@ -457,18 +1387,15 @@ class PhoneCore(
              PhoneToolCatalog.ANDROID_SHELL -> {
                  if (PhoneAndroidShell.parse(a) == null) return Either.Left(Out(
                      Json.write(PhoneAndroidShell.failure("invalidArguments")), error = true))
@@ -6904,7 +6892,7 @@ index 6c701851c..327fa8bc4 100644
                      UrlPolicy.check(url)?.let {
                          return Either.Left(Out(it, error = true, summary = ui.get("phone_log_open_url", "打开链接"), decision = "refused:url")) // l10n:keep test default
                      }
-@@ -482,6 +1421,16 @@ class PhoneCore(
+@@ -482,6 +1409,16 @@ class PhoneCore(
                          is Either.Right -> result.value
                      }
                      requestedApp = selected
@@ -6921,7 +6909,7 @@ index 6c701851c..327fa8bc4 100644
                      launch = when (val result = env.system().prepareLaunch(selected)) {
                          is Either.Left -> return Either.Left(Out(result.value, error = true))
                          is Either.Right -> result.value
-@@ -496,7 +1445,6 @@ class PhoneCore(
+@@ -496,7 +1433,6 @@ class PhoneCore(
                      is Either.Right -> parsed.value
                  }
                  val kind = a.str("kind") ?: ""
@@ -6929,7 +6917,7 @@ index 6c701851c..327fa8bc4 100644
                  val appQuery = when (spec) {
                      is IntentSpec.Share -> spec.app
                      is IntentSpec.Settings -> spec.app
-@@ -516,15 +1464,23 @@ class PhoneCore(
+@@ -516,15 +1452,23 @@ class PhoneCore(
              }
          }
          if (!current(owner)) return Either.Left(stoppedOut(name))
@@ -6956,7 +6944,7 @@ index 6c701851c..327fa8bc4 100644
          val plan = checkNotNull(call.launch)
          if (url != null) {
              val summary = ui.get("phone_log_open_url_scheme", "打开链接 %1\$s:", url.substringBefore(':')) // l10n:keep test default
-@@ -543,63 +1499,342 @@ class PhoneCore(
+@@ -543,63 +1487,342 @@ class PhoneCore(
          // An explicit package is still subject to app rules even when its handler UID is unknown.
          val app = (plan.target as? SystemTarget.Known)?.app
              ?: checkNotNull(call.requestedApp)
@@ -7312,7 +7300,7 @@ index 6c701851c..327fa8bc4 100644
      }
  
      /** The handler is a dispatch fact. Only the following read describes the actual foreground UI. */
-@@ -690,7 +1925,6 @@ class PhoneCore(
+@@ -690,7 +1913,6 @@ class PhoneCore(
      private fun intent(call: PreparedCall, scope: SerialWorker.Scope, owner: PhoneTasks.Owner): Out {
          if (!current(owner)) return stoppedOut("intent")
          val kind = call.args.str("kind") ?: ""
@@ -7320,7 +7308,7 @@ index 6c701851c..327fa8bc4 100644
          val subject = call.requestedApp.takeIf { kind == "share" }
          subject?.let { subject ->
              safety.checkOpen(subject.packageName, subject.label)?.let {
-@@ -728,7 +1962,7 @@ class PhoneCore(
+@@ -728,7 +1950,7 @@ class PhoneCore(
              is SafetyGate.Result.Go -> Unit
          }
          if (!current(owner)) return stoppedOut(summary)
@@ -7329,7 +7317,7 @@ index 6c701851c..327fa8bc4 100644
      }
  
      /** Consent may wait; recheck the fixed request's app rules at start admission. */
-@@ -803,6 +2037,23 @@ class PhoneCore(
+@@ -803,6 +2025,23 @@ class PhoneCore(
  
      /** The driver for [screen], or the sentence explaining why there is none. */
      private fun driverFor(screen: PhoneScreen, owner: PhoneTasks.Owner): Either<String, PhoneDriver> {
@@ -7353,7 +7341,7 @@ index 6c701851c..327fa8bc4 100644
          val d = env.driver(screen, owner) ?: return Either.Left(unavailable(screen))
          val av = try {
              d.availability()
-@@ -816,8 +2067,210 @@ class PhoneCore(
+@@ -816,8 +2055,210 @@ class PhoneCore(
          return Either.Right(d)
      }
  
@@ -7564,7 +7552,7 @@ index 6c701851c..327fa8bc4 100644
      /** Admission uses the same argument coercion and routing as the actual tool body. */
      fun requiredScreens(name: String, args: Map<String, Any?>): Either<String, List<PhoneScreen>> {
          return requiredScreens(name, Args(args))
-@@ -825,10 +2278,11 @@ class PhoneCore(
+@@ -825,10 +2266,11 @@ class PhoneCore(
  
      private fun requiredScreens(name: String, a: Args): Either<String, List<PhoneScreen>> {
          return when (name) {
@@ -7579,7 +7567,7 @@ index 6c701851c..327fa8bc4 100644
              // Arbitrary system commands take the main/global unknown-app lease, without reading a screen.
              PhoneToolCatalog.INTENT, PhoneToolCatalog.ANDROID_SHELL -> Either.Right(listOf(PhoneScreen.MAIN))
              PhoneToolCatalog.HANDOFF -> Either.Right(if (lastScreen == PhoneScreen.BACKGROUND)
-@@ -852,13 +2306,9 @@ class PhoneCore(
+@@ -852,13 +2294,9 @@ class PhoneCore(
          if (id == null) return Either.Left("缺少 $parameterName（屏幕号，如 s7）。先调用 screen 拿到屏幕号。")
          return PhoneScreen.ofScreenId(id)?.let { Either.Right(it) }
              // l10n:keep agent tool result
@@ -7594,7 +7582,7 @@ index 6c701851c..327fa8bc4 100644
      /** Every returned observation passes the final read policy before a driver candidate is
       * committed. This also covers post-action and stale-refresh frames, not just screen(). */
      private fun returnedScreen(driver: PhoneDriver, snapshot: ScreenSnapshot, owner: PhoneTasks.Owner,
-@@ -871,21 +2321,60 @@ class PhoneCore(
+@@ -871,21 +2309,60 @@ class PhoneCore(
  
      private fun screen(a: Args, owner: PhoneTasks.Owner): Out {
          if (!current(owner)) return stoppedOut("screen")
@@ -7664,7 +7652,7 @@ index 6c701851c..327fa8bc4 100644
          return Out(
              // l10n:keep agent tool result
              if (refused) "没有读取这个屏幕的内容。" else "",
-@@ -897,6 +2386,40 @@ class PhoneCore(
+@@ -897,6 +2374,40 @@ class PhoneCore(
          )
      }
  
@@ -7705,7 +7693,7 @@ index 6c701851c..327fa8bc4 100644
      private fun collect(a: Args, owner: PhoneTasks.Owner): Out {
          if (!current(owner)) return stoppedOut("collect")
          val sid = a.str("screen")
-@@ -912,7 +2435,6 @@ class PhoneCore(
+@@ -912,7 +2423,6 @@ class PhoneCore(
              is Either.Left -> return Out(d.value, error = true, summary = summary, decision = "unavailable")
              is Either.Right -> d.value
          }
@@ -7713,7 +7701,7 @@ index 6c701851c..327fa8bc4 100644
          lastScreen = which
          val pkg = driver.foregroundPackage()
          safety.checkRead(pkg, null)?.let { return Out(it.message, error = true, app = pkg, summary = summary, decision = "refused:${it.rule}") }
-@@ -993,7 +2515,6 @@ class PhoneCore(
+@@ -993,7 +2503,6 @@ class PhoneCore(
              is Either.Right -> route.value
          }
          if (!current(owner)) return stoppedOut(summary)
@@ -7721,7 +7709,7 @@ index 6c701851c..327fa8bc4 100644
          val driver = when (val d = driverFor(which, owner)) {
              is Either.Left -> return Out(d.value, error = true, summary = summary, decision = "unavailable")
              is Either.Right -> d.value
-@@ -1027,7 +2548,7 @@ class PhoneCore(
+@@ -1027,7 +2536,7 @@ class PhoneCore(
              }
              val failure = AtomicReference<SafetyGate.Verdict.Refuse?>(null)
              fun allowed(): Boolean {
@@ -7730,7 +7718,7 @@ index 6c701851c..327fa8bc4 100644
                  if (failure.get() != null) return false
                  (verdict() as? SafetyGate.Verdict.Refuse)?.let { failure.compareAndSet(null, it) }
                  return failure.get() == null
-@@ -1129,7 +2650,6 @@ class PhoneCore(
+@@ -1129,7 +2638,6 @@ class PhoneCore(
              is Either.Left -> return Out(d.value, error = true, summary = summary, decision = "unavailable")
              is Either.Right -> d.value
          }
@@ -7738,7 +7726,7 @@ index 6c701851c..327fa8bc4 100644
          lastScreen = which
          val visual = (action as? PhoneAction.TapXY)?.let { driver.coordinateTarget(it) }
          val target: TargetInfo? = if (id != null && kind != WriteKind.TAP_XY) {
-@@ -1235,14 +2755,14 @@ class PhoneCore(
+@@ -1235,14 +2743,14 @@ class PhoneCore(
      /** The element no longer matches its snapshot: refuse and show the screen as it is now. */
      private fun stale(driver: PhoneDriver, sid: String, summary: String, owner: PhoneTasks.Owner, refusal: String? = null): Out {
          val now = try {
@@ -7756,7 +7744,7 @@ index 6c701851c..327fa8bc4 100644
                      else returnedScreen(driver, observed, owner)
                  }
              }
-@@ -1270,8 +2790,13 @@ class PhoneCore(
+@@ -1270,8 +2778,13 @@ class PhoneCore(
              "home" -> PhoneAction.GlobalKey.HOME
              "recents" -> PhoneAction.GlobalKey.RECENTS
              "notifications" -> PhoneAction.GlobalKey.NOTIFICATIONS
@@ -7771,7 +7759,7 @@ index 6c701851c..327fa8bc4 100644
          }
          val sid = a.str("screen")
          val which = if (sid == null) {
-@@ -1287,13 +2812,22 @@ class PhoneCore(
+@@ -1287,13 +2800,22 @@ class PhoneCore(
              is Either.Left -> return Out(d.value, error = true, summary = summary, decision = "unavailable")
              is Either.Right -> d.value
          }
@@ -7795,7 +7783,7 @@ index 6c701851c..327fa8bc4 100644
          }))
          if (!current(owner)) return stoppedOut(summary)
          val action = PhoneAction.Key(sid ?: "${which.prefix}0", key)
-@@ -1314,6 +2848,22 @@ class PhoneCore(
+@@ -1314,6 +2836,22 @@ class PhoneCore(
          } catch (e: Throwable) { skillTrace.fail(ticket); throw e }
      }
  
@@ -7818,7 +7806,7 @@ index 6c701851c..327fa8bc4 100644
      private fun handoff(a: Args, scope: SerialWorker.Scope, owner: PhoneTasks.Owner): Out {
          if (!current(owner)) return stoppedOut("handoff")
          // l10n:keep agent tool result
-@@ -1362,6 +2912,7 @@ class PhoneCore(
+@@ -1362,6 +2900,7 @@ class PhoneCore(
          summary = summary, decision = "stopped")
  
      companion object {
@@ -7826,7 +7814,7 @@ index 6c701851c..327fa8bc4 100644
          internal const val REPLAY = "replay"
          internal const val FOCUS_TEXT = "focus_text"
  
-@@ -1370,6 +2921,9 @@ class PhoneCore(
+@@ -1370,6 +2909,9 @@ class PhoneCore(
          const val PAUSE_WAIT_MS = 600_000L
          const val HANDOFF_MS = 600_000L
  
@@ -7836,7 +7824,7 @@ index 6c701851c..327fa8bc4 100644
          /** Tools whose success means the agent got past whatever refused it before. */
          private val WRITES = setOf(FOCUS_TEXT, PhoneToolCatalog.TAP, PhoneToolCatalog.TYPE, PhoneToolCatalog.TAP_XY, PhoneToolCatalog.OPEN)
          /** An uncertain effect call tightens draft eligibility; it does not prove input was dispatched. */
-@@ -1389,6 +2943,7 @@ class PhoneCore(
+@@ -1389,6 +2931,7 @@ class PhoneCore(
              PhoneToolCatalog.SCREEN -> 12_000L
              PhoneToolCatalog.COLLECT -> 120_000L
              PhoneToolCatalog.HANDOFF -> 30_000L
@@ -133833,154 +133821,216 @@ index 2b839a953..4552215a7 100644
    void _close(SpeechOutEvent event) {
      if (_ended) return;
 diff --git a/app/lib/speech/read_aloud.dart b/app/lib/speech/read_aloud.dart
-index 580c9dc24..765e0e9da 100644
+index 580c9dc24..f1cd103c2 100644
 --- a/app/lib/speech/read_aloud.dart
 +++ b/app/lib/speech/read_aloud.dart
-@@ -7,11 +7,14 @@ import 'dart:async';
- import 'package:flutter_riverpod/flutter_riverpod.dart';
- 
- import '../companion/companion_voice.dart';
-+import 'call/active_call.dart';
-+import '../phone/phone_channel.dart';
- import '../companion/companion_voice_source.dart';
- import 'deepseek_speech.dart';
+@@ -12,6 +12,8 @@ import 'deepseek_speech.dart';
  import 'speech_audio.dart';
  import 'speech_out.dart';
  import 'speech_settings.dart';
++import 'text_playback_queue.dart';
 +import '../voice/wake_word.dart' show diagWake;
  
  enum ReadAloudPhase { idle, loading, playing }
  
-@@ -32,9 +35,23 @@ class ReadAloudController extends Notifier<ReadAloudState> {
-   int _run = 0;
-   StreamSubscription<SpeechOutEvent>? _sub;
+@@ -27,97 +29,132 @@ class ReadAloudState {
  
-+  Timer? _gate;
-+
+ class ReadAloudController extends Notifier<ReadAloudState> {
+   SpeechOut? _out;
+-
+-  /// Goes up with every start and stop: a start that waited across one gives up.
+-  int _run = 0;
+   StreamSubscription<SpeechOutEvent>? _sub;
++  Completer<String>? _run;
++  TextPlaybackQueue? _session;
+ 
    @override
    ReadAloudState build() {
-+    // 引擎闸门的兜底：不停问一次「有没有人在等、但没人念」。
-+    // 通话中、页面不在、朗读失败时，靠它放行，不然引擎会干等。
-+    _gate ??= Timer.periodic(const Duration(milliseconds: 200), (_) {
-+      // 通话里不用等系统朗读：那一路的声音由通话自己算节拍，立刻放行。
-+      if (ActiveCall.hasLiveCall) {
-+        unawaited(PhoneChannel().kkGateAck());
-+      } else {
-+        unawaited(PhoneChannel().kkGateAckIfIdle());
-+      }
-+    });
      ref.onDispose(() {
-+      _gate?.cancel();
-+      _gate = null;
-       _out?.stop();
-       unawaited(_sub?.cancel());
+-      _out?.stop();
+-      unawaited(_sub?.cancel());
++      _session?.interrupt();
++      _session = null;
++      _release('interrupted', stopAudio: true);
      });
-@@ -50,6 +67,11 @@ class ReadAloudController extends Notifier<ReadAloudState> {
-     // Keys and tokens were masked by the caller (readAloudReply).
-     final text = speakable(markdown);
-     if (text.isEmpty) {
-+      // 这一段念不出字（纯代码块、表格、链接、符号）。也要让监听者收到一次
-+      // 「开始过又结束了」：否则自动朗读队列会一直以为它还在念，后面的段落
-+      // 全部不响，直到切会话才恢复。
-+      state = ReadAloudState(id: messageId, phase: ReadAloudPhase.loading);
-+      state = const ReadAloudState();
-       onError?.call(const DeepSeekSpeechError(DeepSeekSpeechFailure.rejected));
-       return;
-     }
-@@ -58,6 +80,7 @@ class ReadAloudController extends Notifier<ReadAloudState> {
-     // The chosen voice, once the settings have been read (never a guess).
-     final settings = await ref.read(speechVoiceSettingsProvider.notifier).ready();
-     if (run != _run || !ref.mounted) return;
-+    diagWake('read-aloud: start chars=${text.length} source=${settings.source.name}');
-     final speaker = ref.read(speechSpeakerProvider);
-     if (settings.source != CompanionVoiceSource.deepseek && !await speaker.ready(settings)) {
-       if (run != _run || !ref.mounted) return;
-@@ -78,11 +101,16 @@ class ReadAloudController extends Notifier<ReadAloudState> {
-       if (!identical(_out, out)) return;
-       switch (event) {
-         case SpeechOutStarted():
-+          diagWake('read-aloud: playing');
-           state = ReadAloudState(id: messageId, phase: ReadAloudPhase.playing);
-         case SpeechOutDone():
+     return const ReadAloudState();
+   }
+ 
+-  /// Reads [markdown] (the reply [messageId]) aloud, or stops it when it is
+-  /// the one being read. [onError] hears why it could not.
++  TextPlaybackQueue openTextSession() {
++    if (_session != null) stop();
++    late final TextPlaybackQueue session;
++    session = TextPlaybackQueue((id, markdown) async {
++      // A manually selected reply may already own the speaker. Join it if it
++      // is this row, otherwise let it finish before claiming the speaker.
++      while (identical(_session, session) && session.activeKey == id) {
++        final run = _run;
++        if (run == null) return _start(id, markdown);
++        if (state.id == id) return run.future;
++        await run.future;
++      }
++      return 'interrupted';
++    });
++    return _session = session;
++  }
++
++  void closeTextSession(TextPlaybackQueue session) {
++    if (!identical(_session, session)) return;
++    _session = null;
++    session.interrupt();
++    stopWhere((id) => !id.startsWith('tavern:'));
++  }
++
++  /// Manual selection is the only playback entry point that toggles/preempts.
+   Future<void> toggle(String messageId, String markdown, {void Function(Object error)? onError}) async {
+     final reading = state.id;
+     stop();
+-    if (reading == messageId) return;
+-    // Keys and tokens were masked by the caller (readAloudReply).
+-    final text = speakable(markdown);
+-    if (text.isEmpty) {
+-      onError?.call(const DeepSeekSpeechError(DeepSeekSpeechFailure.rejected));
+-      return;
+-    }
+-    state = ReadAloudState(id: messageId, phase: ReadAloudPhase.loading);
+-    final run = ++_run;
+-    // The chosen voice, once the settings have been read (never a guess).
+-    final settings = await ref.read(speechVoiceSettingsProvider.notifier).ready();
+-    if (run != _run || !ref.mounted) return;
+-    final speaker = ref.read(speechSpeakerProvider);
+-    if (settings.source != CompanionVoiceSource.deepseek && !await speaker.ready(settings)) {
+-      if (run != _run || !ref.mounted) return;
+-      state = const ReadAloudState();
+-      onError?.call(const ReadAloudNotSetUp());
+-      return;
+-    }
+-    if (run != _run || !ref.mounted) return;
+-    final out = speechOutFor(
+-      settings,
+-      deepseek: ref.read(deepSeekSpeechProvider),
+-      audio: ref.read(speechAudioProvider),
+-      speaker: speaker,
+-      gap: ref.read(deepSeekSpeechGapProvider),
+-    );
+-    _out = out;
+-    _sub = out.events.listen((event) {
+-      if (!identical(_out, out)) return;
+-      switch (event) {
+-        case SpeechOutStarted():
+-          state = ReadAloudState(id: messageId, phase: ReadAloudPhase.playing);
+-        case SpeechOutDone():
 -          _clear(out);
-+          _clear(out, reason: 'done');
-+        case SpeechOutStopped():
-+          diagWake('read-aloud: stopped');
-+          _clear(out, reason: 'stopped');
-         case SpeechOutFailed(:final error):
+-        case SpeechOutFailed(:final error):
 -          _clear(out);
-+          diagWake('read-aloud: failed $error');
-+          _clear(out, reason: 'failed');
-           onError?.call(error);
-         case SpeechOutLevel():
-           break;
-@@ -93,11 +121,51 @@ class ReadAloudController extends Notifier<ReadAloudState> {
-       ..finish();
+-          onError?.call(error);
+-        case SpeechOutLevel():
+-          break;
++    if (reading != messageId) await _start(messageId, markdown, onError: onError);
++  }
++
++  Future<String> _start(String id, String markdown, {void Function(Object error)? onError}) {
++    final run = _run = Completer<String>();
++    state = ReadAloudState(id: id, phase: ReadAloudPhase.loading);
++    unawaited(_load(run, id, markdown, onError));
++    return run.future;
++  }
++
++  Future<void> _load(Completer<String> run, String id, String markdown, void Function(Object)? onError) async {
++    try {
++      final text = speakable(markdown);
++      if (!RegExp(r'[\p{L}\p{N}]', unicode: true).hasMatch(text)) {
++        throw const DeepSeekSpeechError(DeepSeekSpeechFailure.rejected);
+       }
+-    });
+-    out
+-      ..add(text)
+-      ..finish();
++      final settings = await ref.read(speechVoiceSettingsProvider.notifier).ready();
++      if (!identical(_run, run)) return;
++      diagWake('read-aloud: start chars=${text.length} source=${settings.source.name}');
++      final speaker = ref.read(speechSpeakerProvider);
++      if (settings.source != CompanionVoiceSource.deepseek && !await speaker.ready(settings)) {
++        throw const ReadAloudNotSetUp();
++      }
++      if (!identical(_run, run)) return;
++      final out = _out = speechOutFor(
++        settings,
++        deepseek: ref.read(deepSeekSpeechProvider),
++        audio: ref.read(speechAudioProvider),
++        speaker: speaker,
++        gap: ref.read(deepSeekSpeechGapProvider),
++      );
++      _sub = out.events.listen((event) {
++        if (!identical(_run, run)) return;
++        switch (event) {
++          case SpeechOutStarted():
++            diagWake('read-aloud: playing');
++            state = ReadAloudState(id: id, phase: ReadAloudPhase.playing);
++          case SpeechOutDone():
++            _end(state.phase == ReadAloudPhase.playing ? 'spoken' : 'skipped');
++          case SpeechOutStopped():
++            _end('interrupted');
++          case SpeechOutFailed(:final error):
++            _end('skipped');
++            onError?.call(error);
++          case SpeechOutLevel():
++            break;
++        }
++      });
++      out
++        ..add(text)
++        ..finish();
++    } catch (error) {
++      if (!identical(_run, run)) return;
++      _end('skipped', stopAudio: true);
++      onError?.call(error);
++    }
    }
  
 -  void _clear(SpeechOut out) {
-+  /// 当前在念的那段（null = 空闲）。
-+  String? get currentId => state.id;
-+
-+  /// 等当前这一段的音频结束：念完=spoken，被打断=interrupted，失败=skipped。
-+  /// 这是跟语音通话完全一样的等待方式——绑在音频对象上，不看任何队列状态。
-+  Future<String> waitCurrent() {
+-    if (!identical(_out, out)) return;
++  void _release(String outcome, {required bool stopAudio}) {
++    final run = _run;
++    _run = null;
 +    final out = _out;
-+    if (out == null) return Future.value('spoken');
-+    final done = Completer<String>();
-+    late StreamSubscription<SpeechOutEvent> sub;
-+    sub = out.events.listen((event) {
-+      switch (event) {
-+        case SpeechOutDone():
-+          if (!done.isCompleted) done.complete('spoken');
-+        case SpeechOutStopped():
-+          if (!done.isCompleted) done.complete('interrupted');
-+        case SpeechOutFailed():
-+          if (!done.isCompleted) done.complete('skipped');
-+        case SpeechOutStarted():
-+        case SpeechOutLevel():
-+          break;
-+      }
-+      if (done.isCompleted) unawaited(sub.cancel());
-+    });
-+    return done.future;
-+  }
-+
-+  /// 直接把这一段播出去，并等它的音频结束（通话里就是这么做的）。
-+  Future<String> playAndWait(String id, String markdown) async {
-+    await toggle(id, markdown);
-+    return waitCurrent();
-+  }
-+
-+  /// 这一段是怎么结束的：done / stopped / failed。聊天页靠它区分「念完了」和「被打断」。
-+  String? _endedReason;
-+
-+  /// 上一次朗读结束的原因；没结束过是 null。
-+  String? get endedReason => _endedReason;
-+
-+  void _clear(SpeechOut out, {required String reason}) {
-     if (!identical(_out, out)) return;
      _out = null;
      unawaited(_sub?.cancel());
      _sub = null;
-+    _endedReason = reason;
-     state = const ReadAloudState();
+-    state = const ReadAloudState();
++    if (stopAudio) out?.stop();
++    run?.complete(outcome);
++  }
++
++  void _end(String outcome, {bool stopAudio = false}) {
++    _release(outcome, stopAudio: stopAudio);
++    if (state.id != null) state = const ReadAloudState();
    }
  
-@@ -117,7 +185,10 @@ class ReadAloudController extends Notifier<ReadAloudState> {
-     unawaited(_sub?.cancel());
-     _sub = null;
-     out?.stop();
+   /// Stops reading when what is being read is one [reading] owns (a page closing).
+   void stopWhere(bool Function(String id) reading) {
+-    // Called just after a page closes, by when the whole app may have gone.
+     if (!ref.mounted) return;
+     final id = state.id;
+     if (id != null && reading(id)) stop();
+   }
+ 
+-  /// Silence: nothing is read any more.
+   void stop() {
+-    _run++;
+-    final out = _out;
+-    _out = null;
+-    unawaited(_sub?.cancel());
+-    _sub = null;
+-    out?.stop();
 -    if (state.id != null) state = const ReadAloudState();
-+    if (state.id != null) {
-+      _endedReason = 'stopped';
-+      state = const ReadAloudState();
-+    }
++    _session?.interrupt();
++    _end('interrupted', stopAudio: true);
    }
  }
  
 diff --git a/app/lib/speech/speech_out.dart b/app/lib/speech/speech_out.dart
-index b8918b40e..176c9885c 100644
+index b8918b40e..a6630f90c 100644
 --- a/app/lib/speech/speech_out.dart
 +++ b/app/lib/speech/speech_out.dart
 @@ -38,11 +38,20 @@ final class SpeechOutLevel extends SpeechOutEvent {
@@ -134083,7 +134133,16 @@ index b8918b40e..176c9885c 100644
    }
  
    @override
-@@ -547,6 +597,12 @@ class SpeakerOut implements SpeechOut {
+@@ -474,7 +524,7 @@ class DeepSeekOut implements SpeechOut {
+             _played = _written;
+             _close(const SpeechOutDone());
+           case PlayPhase.stopped:
+-            _close(const SpeechOutDone());
++            _close(const SpeechOutStopped());
+           case PlayPhase.error:
+             _close(const SpeechOutFailed('playback'));
+         }
+@@ -547,13 +597,19 @@ class SpeakerOut implements SpeechOut {
      _say(_chunker.take());
    }
  
@@ -134096,7 +134155,36 @@ index b8918b40e..176c9885c 100644
    @override
    void finish() {
      if (_finished || _ended) return;
-@@ -636,7 +692,15 @@ class SpeakerOut implements SpeechOut {
+     _finished = true;
+     _say(_chunker.take(final_: true));
+     if (_open.isEmpty && _held.isEmpty) {
+-      _close(_said > 0 && _failed == _said ? const SpeechOutFailed('voice') : const SpeechOutDone());
++      _close(_failed > 0 ? const SpeechOutFailed('voice') : const SpeechOutDone());
+     }
+   }
+ 
+@@ -585,7 +641,10 @@ class SpeakerOut implements SpeechOut {
+         }
+         onPlaying?.call(true);
+         _animate(event.loudness);
+-      case CompanionVoiceEventType.done || CompanionVoiceEventType.stopped || CompanionVoiceEventType.error:
++      case CompanionVoiceEventType.stopped:
++        _open.remove(event.id);
++        stop();
++      case CompanionVoiceEventType.done || CompanionVoiceEventType.error:
+         if (event.type == CompanionVoiceEventType.error) _failed++;
+         if (event.type == CompanionVoiceEventType.done) _saidLines.add(_lineText[event.id] ?? '');
+         _open.remove(event.id);
+@@ -594,7 +653,7 @@ class SpeakerOut implements SpeechOut {
+           _levels?.cancel();
+           onPlaying?.call(false);
+           if (_finished) {
+-            _close(_failed == _said ? const SpeechOutFailed('voice') : const SpeechOutDone());
++            _close(_failed > 0 ? const SpeechOutFailed('voice') : const SpeechOutDone());
+           }
+         }
+       case CompanionVoiceEventType.range:
+@@ -636,7 +695,15 @@ class SpeakerOut implements SpeechOut {
      _open.clear();
      _held.clear();
      onPlaying?.call(false);
@@ -134278,6 +134366,75 @@ index 7dfbb157b..aa2e0c90c 100644
        }),
      );
    }
+diff --git a/app/lib/speech/text_playback_queue.dart b/app/lib/speech/text_playback_queue.dart
+new file mode 100644
+index 000000000..d0d91e241
+--- /dev/null
++++ b/app/lib/speech/text_playback_queue.dart
+@@ -0,0 +1,63 @@
++import 'dart:async';
++import 'dart:collection';
++
++/// A session owns one queue. Only its FIFO head can start audio. The receipt
++/// is installed before loading starts and retained after the text is released.
++class TextPlaybackQueue {
++  TextPlaybackQueue(this._play);
++
++  final Future<String> Function(String key, String text) _play;
++  final _pending = Queue<({String key, String text})>();
++  final _receipts = <String, Completer<String>>{};
++  Completer<String>? _active;
++
++  String? _activeKey;
++  String? get activeKey => _activeKey;
++
++  bool contains(String key) => _receipts.containsKey(key);
++
++  Future<String> waitFor(String key) => _receipts[key]?.future ?? Future.value('no_read');
++
++  Future<String> enqueue(String key, String text) {
++    final existing = _receipts[key];
++    if (existing != null) return existing.future;
++    final receipt = _receipts[key] = Completer<String>();
++    _pending.add((key: key, text: text));
++    _pump();
++    return receipt.future;
++  }
++
++  void _pump() {
++    if (_active != null || _pending.isEmpty) return;
++    final next = _pending.removeFirst();
++    _activeKey = next.key;
++    final receipt = _active = _receipts[next.key]!;
++    unawaited(_run(next.key, next.text, receipt));
++  }
++
++  Future<void> _run(String key, String text, Completer<String> receipt) async {
++    String outcome;
++    try {
++      outcome = await _play(key, text);
++    } catch (_) {
++      outcome = 'skipped';
++    }
++    if (!identical(_active, receipt)) return;
++    _active = null;
++    _activeKey = null;
++    receipt.complete(outcome);
++    _pump();
++  }
++
++  /// The player owner stops its audio at the same boundary. A delayed native
++  /// event can no longer advance this queue or settle a later segment.
++  void interrupt() {
++    _active?.complete('interrupted');
++    _active = null;
++    _activeKey = null;
++    for (final entry in _pending) {
++      _receipts[entry.key]!.complete('interrupted');
++    }
++    _pending.clear();
++  }
++}
 diff --git a/app/lib/speech/wake_reply.dart b/app/lib/speech/wake_reply.dart
 new file mode 100644
 index 000000000..4f137961a
@@ -136007,14 +136164,14 @@ index 0702d0aed..bde4c2c38 100644
    }
    return rows;
 diff --git a/app/lib/ui/chat/chat_screen.dart b/app/lib/ui/chat/chat_screen.dart
-index 46d2fd320..d5776997b 100644
+index 46d2fd320..23117ae67 100644
 --- a/app/lib/ui/chat/chat_screen.dart
 +++ b/app/lib/ui/chat/chat_screen.dart
 @@ -14,11 +14,13 @@ import 'package:flutter/services.dart';
  import 'package:flutter_riverpod/flutter_riverpod.dart';
  
  import '../../l10n/l10n.dart';
-+import '../../phone/phone_channel.dart';
++import '../../speech/text_playback_queue.dart';
  import '../../notify/chat_alerts.dart' show approvalText, questionText;
  import '../../runtime/local_footprint.dart' show RuntimeMissing;
  import '../../runtime/runtime_bridge.dart' show RuntimePhase;
@@ -136110,274 +136267,86 @@ index 46d2fd320..d5776997b 100644
        _switchDraft(next);
      });
      ref.listenManual(activeConnectionProvider.select((c) => c.value?.client), (_, _) {
-@@ -530,8 +575,266 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -530,8 +575,78 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      return size.width < WindowClass.mediumMin && size.height >= WindowClass.compactHeight;
    }
  
 +  /// 自动朗读：当前会话每出现一段就排队念，一段念完接下一段（设置里打开才生效）。
 +  ProviderSubscription<ChatState>? _autoReadSub;
-+  ProviderSubscription<ReadAloudState>? _autoReadStateSub;
-+
-+  /// 待念的段落（key + 文本），先进先出。
-+  final _autoReadPending = <({String key, String text})>[];
-+
-+  /// 已经排过队的消息，避免同一段反复念。
-+  final _autoReadSeen = <String>{};
-+
-+  /// 正在念的那一段（null = 空闲）。
-+  String? _autoReading;
-+
-+  /// 会话里机主自己发过几条：变多就说明他插话了，旧段落不再念。
-+  int _autoReadUserCount = 0;
-+
-+  /// 正在订阅自动朗读的会话；通话结束时要按它补收一次。
++  TextPlaybackQueue? _textQueue;
++  ReadAloudController? _reader;
 +  String? _autoReadSid;
-+
-+  /// 交给 [ChatSpeechGate] 的那个回调（dispose 时按它判断是不是自己设的）。
 +  SpokenWait? _spokenGate;
-+
-+  /// wait_spoken 正在等的那一段（key）；只认它念完，别被上一段放走。
-+  String? _spokenWaitKey;
-+
-+  /// 打开/切换会话那一刻，已有的最后一条消息序号。比它旧的一律不念——
-+  /// 历史分页再加载多少条都挡得住，也不会因为页面重建把旧内容念出来。
-+  int _autoReadBaselineSeq = 0;
-+
-+  /// 机主最后一条消息的序号：它之后的回复属于本轮，不算历史。
-+  int _autoReadTurnSeq = 0;
-+
-+  /// 这一轮是不是「亲眼看着跑起来的」。没有它，会话历史加载完那一刻
-+  /// 会被当成新段落念出来（基线为 0 时尤其如此）。
-+  bool _autoReadSawRunning = false;
-+
-+  /// 开关关着时，先把这一轮的段落攒起来，等整轮结束再从头念。
-+  final _autoReadDeferred = <({String key, String text})>[];
-+  bool _callWasLive = false;
-+
-+  /// wait_spoken 在文字对话里等的那个回调：这段念完才 complete。
-+  Completer<String>? _spokenWait;
++  int _baselineSeq = 0;
++  bool _haveSnapshot = false;
++  final _ignored = <String>{};
 +
 +  void _watchAutoRead(String? sid) {
 +    _autoReadSub?.close();
-+    _autoReadSub = null;
-+    _autoReadStateSub?.close();
-+    _autoReadStateSub = null;
-+    ActiveCall.instance.removeListener(_onCallStateChanged);
-+    // 换会话前先把正在等的那一段放走：旧闸门关掉没人回执，模型会干等到超时。
-+    _completeSpokenWait('interrupted');
-+    unawaited(PhoneChannel().kkGateAck());
-+    _autoReadPending.clear();
-+    // 换了会话：去重集合按会话算，别拿上一个会话的 key 挡这一个会话的段落。
-+    _autoReadSeen.clear();
-+    _autoReading = null;
++    final old = _textQueue;
++    if (old != null) _reader?.closeTextSession(old);
++    _textQueue = null;
++    _ignored.clear();
++    _baselineSeq = 0;
++    _haveSnapshot = false;
 +    _autoReadSid = sid;
-+    _autoReadSawRunning = false;
-+    _autoReadDeferred.clear();
 +    if (sid == null) return;
-+    // 打开会话时已有的内容不念：只念这之后新来的。
-+    final open = ref.read(chatProvider(sid));
-+    var baseline = 0;
-+    var lastUser = 0;
-+    for (final item in open.items) {
-+      if (item is UserChatItem) {
-+        _autoReadUserCount++;
-+        if (item.seq > lastUser) lastUser = item.seq;
-+        if (item.seq > baseline) baseline = item.seq;
-+      }
-+      if (item is AssistantChatItem) {
-+        final seq = item.seq;
-+        if (seq != null && seq > baseline) baseline = seq;
-+      }
-+    }
-+    _autoReadTurnSeq = lastUser;
-+    // 只把「机主最后一条消息之前」的回复当历史。最后一条之后的属于本轮——
-+    // 新会话回复来得快时，它们可能已经在了，不能因为先到就被标成已念。
-+    for (final item in open.items) {
-+      if (item is! AssistantChatItem) continue;
-+      final seq = item.seq;
-+      if (seq != null && seq > lastUser) continue;
-+      _autoReadSeen.add(item.key);
-+    }
-+    _autoReadBaselineSeq = baseline;
-+    // 进来时这一轮已经在跑：算「看着它跑」，之后新写出来的段落照念。
-+    _autoReadSawRunning = open.running;
-+    _autoReadSub = ref.listenManual(chatProvider(sid), (prev, next) => _collectAutoRead(next));
-+    ActiveCall.instance.addListener(_onCallStateChanged);
-+    _callWasLive = ActiveCall.instance.live;
-+    _autoReadStateSub = ref.listenManual(readAloudProvider, (prev, next) {
-+      if (prev?.id != null && next.id == null) {
-+        // 结束的必须是「我们正在等的那一段」。toggle 新段落时会先 stop 掉旧的，
-+        // 那不是新段念完——拿它去清状态、去启动下一段，会把整条队列一路顶到底，
-+        // 表现就是前面几段全没声、只剩最后两段。
-+        final finished = prev!.id;
-+        if (_autoReading != finished) return;
-+        _autoReading = null;
-+        // 真的结束了才算「念过」：wait_spoken 只能靠它放行。
-+        if (finished != null) _autoReadSeen.add(finished);
-+        // 引擎闸门：这一段结束了就放行——念完、失败、被掐断都一样，
-+        // 不然引擎会在那里干等，整轮停住。
-+        unawaited(PhoneChannel().kkGateAck());
-+        final reason = ref.read(readAloudProvider.notifier).endedReason;
-+        if (reason == 'done') {
-+          if (_spokenWaitKey == null || _spokenWaitKey == finished) {
-+            _completeSpokenWait('spoken');
-+          }
-+        } else if (_spokenWaitKey == finished) {
-+          // 等的那段被打断：如实回，别让模型以为用户听完了。
-+          _completeSpokenWait('interrupted');
-+        }
-+        _pumpAutoRead();
-+      }
-+    });
++    _reader = ref.read(readAloudProvider.notifier);
++    _textQueue = _reader!.openTextSession();
++    _collectAutoRead(ref.read(chatProvider(sid)));
++    _autoReadSub = ref.listenManual(chatProvider(sid), (_, next) => _collectAutoRead(next));
 +  }
 +
 +  void _collectAutoRead(ChatState state) {
-+    // 机主自己说话了：停下正在念的，丢掉还没念的（新回合的回复会重新排队）。
-+    final users = state.items.whereType<UserChatItem>().length;
-+    if (users > _autoReadUserCount) {
-+      _autoReadUserCount = users;
-+      _autoReadPending.clear();
-+      _autoReadDeferred.clear();
-+      _autoReading = null;
-+      _completeSpokenWait('interrupted');
-+      ref.read(readAloudProvider.notifier).stop();
-+    }
-+    if (state.running) _autoReadSawRunning = true;
-+    final items = state.items;
-+    if (!_autoReadSawRunning) {
-+      // 这一轮还没看着跑起来：只把「机主最后一条消息之前」的回复标成历史。
-+      // 之后的属于本轮，哪怕先于 running 到达，也要留着念。
-+      var lastUser = _autoReadTurnSeq;
-+      for (final item in items) {
-+        if (item is UserChatItem && item.seq > lastUser) lastUser = item.seq;
++    final queue = _textQueue;
++    if (queue == null || state.loading || state.syncing || state.streamLost) return;
++    final initial = !_haveSnapshot;
++    _haveSnapshot = true;
++    final enabled = ref.read(autoReadRepliesProvider) && !ActiveCall.hasLiveCall;
++    // Ordered durable seqs distinguish a newly appended row from older pagination.
++    // The initial snapshot is a baseline, including any live draft already on screen.
++    for (final item in state.items) {
++      if (item is UserChatItem && item.seq > _baselineSeq) {
++        if (!initial) _reader?.stop();
++        _baselineSeq = item.seq;
 +      }
-+      _autoReadTurnSeq = lastUser;
-+      for (final item in items) {
-+        if (item is! AssistantChatItem) continue;
-+        _autoReadSeen.add(item.key);
-+        final seq = item.seq;
-+        if (seq != null && seq > _autoReadBaselineSeq) _autoReadBaselineSeq = seq;
-+      }
-+      // 这一轮没看着跑起来：现在能看到的都是加载出来的历史，一条都不念。
-+      _pumpAutoRead();
-+      return;
-+    }
-+    final auto = ref.read(autoReadRepliesProvider);
-+    final inCall = ActiveCall.hasLiveCall;
-+    final lastAssistant = items.lastIndexWhere((i) => i is AssistantChatItem);
-+    for (var i = 0; i < items.length; i++) {
-+      final item = items[i];
 +      if (item is! AssistantChatItem) continue;
-+      // 比打开会话那一刻更旧的消息：历史，永远不念。
++      if (initial || !enabled) _ignored.add(item.key);
 +      final seq = item.seq;
-+      if (seq != null && seq <= _autoReadBaselineSeq) continue;
-+      // 已经在队列里、真的念过：不再念。
-+      if (_autoReadPending.any((e) => e.key == item.key)) continue;
-+      if (_autoReadSeen.contains(item.key)) continue;
-+      // 最后一段还在写：等它写稳（下一个段落出现或整轮结束）再念。
-+      final complete = i != lastAssistant || !state.running;
-+      if (!complete) continue;
-+      final text = item.text.trim();
-+      if (text.isEmpty) continue;
-+      // 只有符号（比如「…」表示不想说话）：不念。
-+      if (!RegExp(r'[\p{L}\p{N}]', unicode: true).hasMatch(text)) continue;
-+      // 静音只有两种：机主关了朗读、正在通话。被跳过的段落不标记，
-+      // 条件恢复后还会被念——「念不念」不该被一时的状态定死。
-+      if (!auto || inCall) {
-+        diagWake('auto-read: skipped (auto=$auto inCall=$inCall)');
-+        continue;
-+      }
-+      // 进队列不算念过：名字等真的念完（listener）再写。
-+      diagWake('auto-read: queue chars=${text.length}');
-+      _autoReadPending.add((key: item.key, text: text));
++      if (seq == null || seq <= _baselineSeq) continue;
++      _baselineSeq = seq;
++      if (_ignored.contains(item.key) || item.interrupted || item.text.trim().isEmpty) continue;
++      final text = maskSecrets(item.text, mark: '');
++      unawaited(queue.enqueue(item.key, text));
 +    }
-+    _pumpAutoRead();
 +  }
 +
-+  /// wait_spoken 在文字对话里的实现：把当前最后一段排到队首，等它念完。
 +  Future<String> _forceSpokenWait() async {
-+    // 这里只回答「这段念完没有」：念由自动朗读无条件负责，不靠这个工具触发。
-+    // 拒绝时把原因写清楚，别再让几种情况在日志里长得一模一样。
-+    if (!ref.read(autoReadRepliesProvider)) {
-+      diagWake('wait-spoken: no_read (auto-read off)');
-+      return 'no_read';
-+    }
-+    if (ActiveCall.hasLiveCall) {
-+      diagWake('wait-spoken: no_read (in call)');
-+      return 'no_read';
-+    }
-+    final sid = ref.read(currentSessionProvider);
-+    if (sid == null) {
-+      diagWake('wait-spoken: no_read (no session)');
-+      return 'no_read';
-+    }
++    final sid = _autoReadSid;
++    final queue = _textQueue;
++    if (sid == null || queue == null || ref.read(currentSessionProvider) != sid ||
++        !ref.read(autoReadRepliesProvider) || ActiveCall.hasLiveCall) return 'no_read';
 +    final state = ref.read(chatProvider(sid));
-+    final idx = state.items.lastIndexWhere((i) => i is AssistantChatItem);
-+    if (idx < 0) return 'spoken';
-+    final item = state.items[idx] as AssistantChatItem;
-+    final text = item.text.trim();
-+    if (text.isEmpty) return 'spoken';
-+    if (!RegExp(r'[\p{L}\p{N}]', unicode: true).hasMatch(text)) return 'spoken';
-+    final key = item.key;
-+    final read = ref.read(readAloudProvider.notifier);
-+    // 跟语音通话一模一样：直接绑当前这段的音频。正在念它就等它，
-+    // 没在念就当场播出去再等——不看队列、不看标记，只等声音结束。
-+    if (read.currentId == key) return read.waitCurrent();
-+    _autoReadSeen.remove(key);
-+    return read.playAndWait(key, maskSecrets(text, mark: ''));
-+  }
-+
-+  void _completeSpokenWait(String outcome) {
-+    final wait = _spokenWait;
-+    _spokenWait = null;
-+    _spokenWaitKey = null;
-+    if (wait != null && !wait.isCompleted) wait.complete(outcome);
-+  }
-+
-+  void _pumpAutoRead() {
-+    if (_autoReading != null) return;
-+    if (_autoReadPending.isEmpty) return;
-+    if (!ref.read(autoReadRepliesProvider) || ActiveCall.hasLiveCall) return;
-+    final next = _autoReadPending.removeAt(0);
-+    _autoReading = next.key;
-+    ref.read(readAloudProvider.notifier).toggle(next.key, maskSecrets(next.text, mark: ''));
-+  }
-+
-+  /// 通话刚挂断：消息可能正好在挂断时到达而被跳过，这里补收一次。
-+  void _onCallStateChanged() {
-+    final live = ActiveCall.instance.live;
-+    if (_callWasLive && !live) {
-+      final sid = _autoReadSid;
-+      if (sid != null && mounted) {
-+        final state = ref.read(chatProvider(sid));
-+        // 通话里每一段都是通话朗读念的。挂断时先把它们记成「已念过」，
-+        // 否则聊天页的自动朗读会立刻把刚说完的那句再念一遍
-+        // （真机 15:36：同一句 12 个字被念了两次）。
-+        for (final item in state.items) {
-+          if (item is AssistantChatItem) _autoReadSeen.add(item.key);
-+        }
-+        _collectAutoRead(state);
-+      }
++    _collectAutoRead(state);
++    for (final row in state.items.reversed) {
++      if (row is UserChatItem) break;
++      if (row is AssistantChatItem) return queue.waitFor(row.key);
 +    }
-+    _callWasLive = live;
++    return 'no_read';
 +  }
 +
    @override
    void dispose() {
-+    // 离开这个页面时，别让正在等的 wait_spoken 干耗到超时：
-+    // 叫醒它，按「被打断」回给模型（用户走开了，本来也该停下来）。
-+    _completeSpokenWait('interrupted');
-+    // 引擎闸门同理：页面没了，没人念，立刻放行，别让它挂在引擎里。
-+    unawaited(PhoneChannel().kkGateAck());
++    final queue = _textQueue;
++    if (queue != null) _reader?.closeTextSession(queue);
 +    // 只清自己设的那个：切会话时新页面可能已经先设好，别把它的闸门清掉。
 +    if (identical(ChatSpeechGate.wait, _spokenGate)) ChatSpeechGate.wait = null;
-+    ActiveCall.instance.removeListener(_onCallStateChanged);
 +    _autoReadSub?.close();
 +    _autoReadSub = null;
      _toTop?.dispose();
      _dropPreparedPhoneSkill();
      WidgetsBinding.instance.removeObserver(this);
-@@ -1072,6 +1375,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1072,6 +1187,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
          if (ownsDraft() && mounted) await _startCall(ownsDraft);
          return;
        }
@@ -136388,7 +136357,7 @@ index 46d2fd320..d5776997b 100644
        if (choice is GenerateChoice) {
          if (ownsDraft()) _enterGenerate();
          return;
-@@ -1474,33 +1781,94 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1474,33 +1593,94 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      showUsageSheet(context, sessionId: sessionId, model: model);
    }
  
@@ -136491,7 +136460,7 @@ index 46d2fd320..d5776997b 100644
      );
    }
  
-@@ -2176,6 +2544,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -2176,6 +2356,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                                        strip: false,
                                      ),
                                    ),
@@ -143365,10 +143334,10 @@ index c782196c8..0b00be164 100644
  ///
 diff --git a/app/lib/ui/shell/call_overlay_host.dart b/app/lib/ui/shell/call_overlay_host.dart
 new file mode 100644
-index 000000000..e5380f11a
+index 000000000..d3f62c196
 --- /dev/null
 +++ b/app/lib/ui/shell/call_overlay_host.dart
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,126 @@
 +import 'dart:async';
 +
 +import 'package:flutter/services.dart';
@@ -143462,14 +143431,10 @@ index 000000000..e5380f11a
 +      if (controller != null) {
 +        return <String, Object?>{'outcome': await controller.waitSpoken()};
 +      }
-+      // 没有通话：等文字对话里这一段的自动朗读念完。
-+      // 聊天页不在、或这一刻没有在念的东西：回答「这轮结束了」而不是报错，
-+      // 让模型直接往下说——报错会把它挡住，用户看到的就是「工具坏了」。
 +      final chat = ChatSpeechGate.wait;
 +      if (chat == null) {
-+        // 没有聊天页 / 这一刻没在念：本段就算读完了，模型直接往下说。
-+        diagWake('wait-spoken: no chat gate -> spoken');
-+        return <String, Object?>{'outcome': 'spoken'};
++        diagWake('wait-spoken: no chat gate -> skipped');
++        return <String, Object?>{'outcome': 'skipped'};
 +      }
 +      final outcome = await chat();
 +      diagWake('wait-spoken: outcome=$outcome');
@@ -146638,6 +146603,96 @@ index 000000000..bb2746dfd
 +    expect(callStartsHidden(fromRule: false, hiddenSetting: false), isFalse);
 +  });
 +}
+diff --git a/app/test/chat/auto_read_history_test.dart b/app/test/chat/auto_read_history_test.dart
+new file mode 100644
+index 000000000..67124ac7d
+--- /dev/null
++++ b/app/test/chat/auto_read_history_test.dart
+@@ -0,0 +1,84 @@
++import 'dart:async';
++
++import 'package:dsh_app/speech/chat_speech_gate.dart';
++import 'package:dsh_app/speech/read_aloud.dart';
++import 'package:dsh_app/speech/speech_settings.dart';
++import 'package:dsh_app/speech/text_playback_queue.dart';
++import 'package:dsh_app/state/chat_state.dart';
++import 'package:dsh_app/ui/chat/chat_screen.dart';
++import 'package:flutter/services.dart';
++import 'package:flutter_test/flutter_test.dart';
++
++import 'support/harness.dart';
++import 'support/sample_chat.dart';
++
++class _AutoReadOn extends AutoReadRepliesController {
++  @override
++  bool build() => true;
++}
++
++class _RecordingReader extends ReadAloudController {
++  final played = <String>[];
++  final completions = <String, Completer<String>>{};
++
++  @override
++  ReadAloudState build() => const ReadAloudState();
++
++  @override
++  TextPlaybackQueue openTextSession() => TextPlaybackQueue((key, text) async {
++    played.add(text);
++    return completions[key]?.future ?? Future.value('spoken');
++  });
++}
++
++void main() {
++  testWidgets('a wait on an idle transcript never reads its last reply as new', (tester) async {
++    usePhoneView(tester);
++    const phone = MethodChannel('dsh/phone');
++    final messenger = tester.binding.defaultBinaryMessenger;
++    messenger.setMockMethodCallHandler(phone, (_) async => null);
++    addTearDown(() => messenger.setMockMethodCallHandler(phone, null));
++    final reader = _RecordingReader();
++    final h = ChatHarness(session: 's1', states: {'s1': const ChatState()});
++    await tester.pumpWidget(testApp(const ChatScreen(), overrides: [
++      ...h.overrides,
++      autoReadRepliesProvider.overrideWith(_AutoReadOn.new),
++      readAloudProvider.overrideWith(() => reader),
++    ]));
++    await pumpFrames(tester);
++    final chat = h.controllers['s1']!;
++    final history = [user(1, '上次的问题'), assistant(2, '上次的回答。')];
++    chat.emit(ChatState(items: history, loading: false));
++    await pumpFrames(tester);
++    expect(await ChatSpeechGate.wait!(), 'no_read');
++    expect(reader.played, isEmpty);
++
++    final live = [...history, user(3, '这次的问题')];
++    chat.emit(ChatState(items: live, running: true, loading: false));
++    final reply = assistant(4, '这次的回答。');
++    chat.emit(ChatState(items: [...live, reply], loading: false));
++    await pumpFrames(tester);
++    expect(reader.played, [reply.text]);
++
++    final first = assistant(6, '这一段要等到真的播完。');
++    final second = assistant(7, '下一段。');
++    final firstDone = reader.completions[first.key] = Completer<String>();
++    final secondDone = reader.completions[second.key] = Completer<String>();
++    final nextTurn = [...live, reply, user(5, '继续')];
++    chat.emit(ChatState(items: [...nextTurn, first], running: true, loading: false));
++    await pumpFrames(tester);
++    chat.emit(ChatState(items: [...nextTurn, first, second], running: true, loading: false));
++    await pumpFrames(tester);
++    String? outcome;
++    final wait = ChatSpeechGate.wait!().then((v) => outcome = v);
++    expect(reader.played, [reply.text, first.text]);
++    expect(outcome, isNull);
++    firstDone.complete('spoken');
++    await pumpFrames(tester);
++    expect(reader.played, [reply.text, first.text, second.text]);
++    expect(outcome, isNull);
++    secondDone.complete('spoken');
++    await wait;
++    expect(outcome, 'spoken');
++  });
++}
 diff --git a/app/test/speech/speech_fakes.dart b/app/test/speech/speech_fakes.dart
 index 973caa653..b3162fa68 100644
 --- a/app/test/speech/speech_fakes.dart
@@ -146679,6 +146734,165 @@ index 973caa653..b3162fa68 100644
    @override
    Stream<CallReply> get replies => _replies.stream;
  
+diff --git a/app/test/speech/speech_out_test.dart b/app/test/speech/speech_out_test.dart
+index 4bb3a44bc..02ce8f4d5 100644
+--- a/app/test/speech/speech_out_test.dart
++++ b/app/test/speech/speech_out_test.dart
+@@ -188,16 +188,13 @@ print('不读');
+       final audio = FakeAudio();
+       final speech = FakeDeepSeek();
+       final out = DeepSeekOut(() async => speech, audio);
+-      final done = Completer<void>();
+-      out.events.listen((e) {
+-        if (e is SpeechOutDone) done.complete();
+-      });
++      final events = out.events.toList();
+       out.add('第一句已经够长了。');
+       await pumpEventQueue();
+       out.stop();
+       out.add('第二句很长很长很长很长很长很长很长很长很长很长很长很长很长。');
+       out.finish();
+-      await done.future;
++      expect((await events).last, isA<SpeechOutStopped>());
+       await pumpEventQueue();
+       expect(audio.calls, contains('stop'));
+       expect(speech.asked, ['第一句已经够长了。']);
+diff --git a/app/test/speech/text_playback_queue_test.dart b/app/test/speech/text_playback_queue_test.dart
+new file mode 100644
+index 000000000..0a7c355e0
+--- /dev/null
++++ b/app/test/speech/text_playback_queue_test.dart
+@@ -0,0 +1,130 @@
++import 'dart:async';
++
++import 'package:dsh_app/companion/companion_voice_source.dart';
++import 'package:dsh_app/speech/deepseek_speech.dart';
++import 'package:dsh_app/speech/read_aloud.dart';
++import 'package:dsh_app/speech/speech_audio.dart';
++import 'package:dsh_app/speech/speech_settings.dart';
++import 'package:dsh_app/speech/text_playback_queue.dart';
++import 'package:flutter_riverpod/flutter_riverpod.dart';
++import 'package:flutter_test/flutter_test.dart';
++
++import 'speech_fakes.dart';
++
++class _Voice extends SpeechVoiceSettingsController {
++  final loaded = Completer<void>();
++
++  @override
++  CompanionVoiceSettings build() => defaults;
++
++  @override
++  Future<CompanionVoiceSettings> ready() async {
++    await loaded.future;
++    return defaults;
++  }
++}
++
++void main() {
++  TestWidgetsFlutterBinding.ensureInitialized();
++  late FakeAudio audio;
++  late _Voice voice;
++  late ProviderContainer container;
++  late TextPlaybackQueue queue;
++  setUp(() {
++    audio = FakeAudio();
++    voice = _Voice();
++    container = ProviderContainer(
++      overrides: [
++        speechVoiceSettingsProvider.overrideWith(() => voice),
++        speechAudioProvider.overrideWithValue(audio),
++        deepSeekSpeechProvider.overrideWithValue(() async => FakeDeepSeek()),
++      ],
++    );
++    queue = container.read(readAloudProvider.notifier).openTextSession();
++    addTearDown(container.dispose);
++  });
++
++  for (final phase in [ReadAloudPhase.loading, ReadAloudPhase.playing]) {
++    test('a second wait during ${phase.name} stays behind the whole first paragraph', () async {
++      const long = '先读完第一段。这句话很长，需要分几次合成声音，直到最后一句也播放完毕。';
++      const short = '好。';
++      final first = queue.enqueue('first', long);
++      await pumpEventQueue();
++
++      Future<void> startFirst() async {
++        voice.loaded.complete();
++        await pumpEventQueue();
++        audio.emit(PlayEvent(audio.written.keys.single, PlayPhase.start));
++        await pumpEventQueue();
++      }
++
++      if (phase == ReadAloudPhase.playing) await startFirst();
++      expect(container.read(readAloudProvider).phaseOf('first'), phase);
++      queue.enqueue('second', short);
++      // Chat updates and duplicated tool deliveries may target the same row.
++      queue.enqueue('second', short);
++      final replies = <String>[];
++      final second = queue.waitFor('second').then(replies.add);
++      final duplicate = queue.waitFor('second').then(replies.add);
++      await pumpEventQueue();
++      expect(container.read(readAloudProvider).phaseOf('first'), phase);
++      expect(replies, isEmpty);
++      if (phase == ReadAloudPhase.loading) await startFirst();
++
++      final firstId = audio.written.keys.single;
++      final pcm = audio.written[firstId]!;
++      expect(String.fromCharCodes([for (var i = 0; i < pcm.length; i += 2) pcm[i] | pcm[i + 1] << 8]), long);
++      expect(audio.calls, isNot(contains('stop')));
++      audio.emit(PlayEvent(firstId, PlayPhase.done));
++      expect(await first, 'spoken');
++      await pumpEventQueue();
++      expect(audio.written, hasLength(2));
++      audio.emit(PlayEvent(audio.written.keys.last, PlayPhase.start));
++      await pumpEventQueue();
++      expect(container.read(readAloudProvider).phaseOf('second'), ReadAloudPhase.playing);
++      expect(replies, isEmpty);
++      audio.emit(PlayEvent(audio.written.keys.last, PlayPhase.done));
++      await Future.wait([second, duplicate]);
++      expect(replies, ['spoken', 'spoken']);
++      expect(await queue.waitFor('second'), 'spoken');
++      expect(audio.written, hasLength(2));
++    });
++  }
++
++  for (final (phase, outcome) in [(PlayPhase.stopped, 'interrupted'), (PlayPhase.error, 'skipped')]) {
++    test('${phase.name} wakes this waiter with $outcome and the next paragraph can play', () async {
++      voice.loaded.complete();
++      final first = queue.enqueue('first', '第一段。');
++      final second = queue.enqueue('second', '下一段。');
++      await pumpEventQueue();
++      audio.emit(PlayEvent(audio.written.keys.single, PlayPhase.start));
++      audio.emit(PlayEvent(audio.written.keys.single, phase));
++      expect(await first, outcome);
++      expect(await queue.waitFor('first'), outcome);
++      await pumpEventQueue();
++      expect(audio.written, hasLength(2));
++      audio.emit(PlayEvent(audio.written.keys.last, PlayPhase.start));
++      audio.emit(PlayEvent(audio.written.keys.last, PlayPhase.done));
++      expect(await second, 'spoken');
++    });
++  }
++
++  test('interrupt during loading releases active and queued waits without replay', () async {
++    final first = queue.enqueue('first', '第一段。');
++    final second = queue.enqueue('second', '第二段。');
++    await pumpEventQueue();
++    container.read(readAloudProvider.notifier).stop();
++    expect(await Future.wait([first, second]), ['interrupted', 'interrupted']);
++    voice.loaded.complete();
++    await pumpEventQueue();
++    expect(audio.written, isEmpty);
++    expect(await queue.waitFor('first'), 'interrupted');
++  });
++
++  test('waiting on a history key that was never queued produces no audio', () async {
++    voice.loaded.complete();
++    expect(await queue.waitFor('old-reply'), 'no_read');
++    await pumpEventQueue();
++    expect(audio.written, isEmpty);
++  });
++}
 diff --git a/app/test/speech/voice_call_test.dart b/app/test/speech/voice_call_test.dart
 index b56e125db..71c13c85e 100644
 --- a/app/test/speech/voice_call_test.dart
