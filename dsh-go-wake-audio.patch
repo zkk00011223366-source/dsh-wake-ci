@@ -1,8 +1,7 @@
-From e2b3da8632d29f2750efd2b05dd9d522e2ab26ef Mon Sep 17 00:00:00 2001
+From 078217a3d88f76594f3c41334471af07f94149da Mon Sep 17 00:00:00 2001
 From: dsh <dsh@local>
-Date: Sat, 5 Dec 2026 23:22:24 +0800
-Subject: [PATCH] Kongkong private build with in-call farewell and settings
- search fixes
+Date: Sat, 5 Dec 2026 23:42:22 +0800
+Subject: [PATCH] Kongkong merged private build
 
 ---
  .gitattributes                                |    3 +
@@ -136,7 +135,7 @@ Subject: [PATCH] Kongkong private build with in-call farewell and settings
  .../ccch1mneyyy/dsh_app/speech/CallCapture.kt |    6 +-
  .../ccch1mneyyy/dsh_app/speech/PcmStream.kt   |    6 +-
  .../dsh_app/speech/SpeechPlugin.kt            |   43 +-
- .../dsh_app/speech/SpeechReceiptStore.kt      |   94 +
+ .../dsh_app/speech/SpeechReceiptStore.kt      |  102 +
  .../ccch1mneyyy/dsh_app/ui/HiddenBarColors.kt |   67 +
  .../privileged/SelfUpdateInstallerService.kt  |    2 +-
  .../update/privileged/SelfUpdatePolicy.kt     |    2 +-
@@ -479,7 +478,7 @@ Subject: [PATCH] Kongkong private build with in-call farewell and settings
  app/lib/state/virtual_screen_state.dart       |  463 +++
  app/lib/state/wallpaper_state.dart            |    9 +-
  app/lib/ui/chat/chat_rows.dart                |    5 +
- app/lib/ui/chat/chat_screen.dart              |  752 +++-
+ app/lib/ui/chat/chat_screen.dart              |  789 +++-
  app/lib/ui/chat/media/media_format.dart       |   16 +-
  .../ui/chat/widgets/assistant_message.dart    |   15 +-
  app/lib/ui/chat/widgets/plus_panel.dart       |    6 +
@@ -552,7 +551,7 @@ Subject: [PATCH] Kongkong private build with in-call farewell and settings
  app/pubspec.lock                              |   58 +-
  app/pubspec.yaml                              |   23 +-
  app/test/call_start_policy_test.dart          |   14 +
- app/test/chat/auto_read_history_test.dart     |  317 ++
+ app/test/chat/auto_read_history_test.dart     |  390 ++
  .../chat/session_creation_scope_test.dart     |  222 +-
  app/test/settings/index/index_sync_test.dart  |   16 +-
  .../settings/index/spot_highlight_test.dart   |    6 +-
@@ -582,13 +581,13 @@ Subject: [PATCH] Kongkong private build with in-call farewell and settings
  packages/dsh_client/lib/src/word_codec.dart   |   47 +
  packages/dsh_client/test/word_codec_test.dart |   15 +
  runtime/bridge/dsh-go-bridge/lib/index.js     |    3 +
- .../bridge/dsh-go-bridge/lib/speech-gate.js   |  324 ++
+ .../bridge/dsh-go-bridge/lib/speech-gate.js   |  413 +++
  runtime/bridge/dsh-go-bridge/package.json     |    1 +
  runtime/patches/pins.json                     |  184 +-
- runtime/tests/bridge-speech-gate.test.mjs     |  625 ++++
+ runtime/tests/bridge-speech-gate.test.mjs     |  738 ++++
  .../tests/ohos/speech-channel-pcm.test.mjs    |   17 +
  tooling/build-wake-apk.sh                     |   68 +
- 583 files changed, 50066 insertions(+), 3227 deletions(-)
+ 583 files changed, 50386 insertions(+), 3227 deletions(-)
  create mode 100644 .github/workflows/wake-apk.yml
  create mode 100644 app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/KKBoot.kt
  create mode 100644 app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/KKPrefs.kt
@@ -25174,10 +25173,10 @@ index f5a0b8ad0..fdc04c2d0 100644
          val request = focus ?: return
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/speech/SpeechReceiptStore.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/speech/SpeechReceiptStore.kt
 new file mode 100644
-index 000000000..57c1e14c9
+index 000000000..c8b0dd991
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/speech/SpeechReceiptStore.kt
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,102 @@
 +package io.github.ccch1mneyyy.dsh_app.speech
 +
 +import android.content.Context
@@ -25193,7 +25192,10 @@ index 000000000..57c1e14c9
 +                             val origin: RuntimeController.PhoneSkillOrigin, val dir: File, val request: String?, var turn: Int?)
 +    // Flutter engine instances share one private guest directory. A detached
 +    // predecessor must not overwrite the successor's file, even for a release.
-+    private companion object { var currentId: String? = null }
++    private companion object {
++        var currentId: String? = null
++        val transientChatIdle = setOf("focus-idle", "route-idle", "link-idle", "sync-idle")
++    }
 +    private var owner: Owner? = null
 +    private val ids = Regex("[A-Za-z0-9_-]{1,128}")
 +
@@ -25214,7 +25216,8 @@ index 000000000..57c1e14c9
 +            Owner(session, id, mode, System.currentTimeMillis(), origin, dir, request, turn)
 +        } else owner?.takeIf { currentId == id && it.id == id && it.session == session } ?: return false
 +        if (op == "release") {
-+            release(if (call.argument<String>("released") == "disabled") "disabled" else "interrupted")
++            release(if (call.argument<String>("released") == "disabled") "disabled" else "interrupted",
++                    call.argument<String>("reason"))
 +            return true
 +        }
 +        if (!runtime.phoneSkillOriginCurrent(o.origin) || o.dir.canonicalFile != o.dir) return false
@@ -25248,18 +25251,22 @@ index 000000000..57c1e14c9
 +        return true
 +    }
 +
-+    fun release(reason: String = "interrupted") {
++    fun release(reason: String = "interrupted", cause: String? = null) {
 +        val o = owner ?: return
 +        owner = null
 +        if (currentId != o.id) return
 +        currentId = null
 +        runCatching {
 +            if (o.dir.canonicalFile == o.dir && o.origin.runtime.phoneSkillOriginCurrent(o.origin)) {
-+                val fields = mapOf("v" to 1, "sessionId" to o.session, "ownerId" to o.id, "mode" to o.mode,
++                // Only a known temporary chat release may establish a pacing handover.
++                // Never persist arbitrary cause text, or classify a real stop/switch as transient.
++                val idle = cause?.takeIf { o.mode == "chat" && reason == "interrupted" && it in transientChatIdle }
++                val fields = mutableMapOf<String, Any?>("v" to 1, "sessionId" to o.session, "ownerId" to o.id, "mode" to o.mode,
 +                    "startedAt" to o.since, "updatedAt" to System.currentTimeMillis(), "released" to reason,
 +                    "turn" to o.turn, "requestId" to o.request)
++                if (idle != null) fields["reason"] = idle
 +                val json = SafeMode.json(fields)
-+                if (reason == "disabled") {
++                if (reason == "disabled" || idle != null) {
 +                    val releases = File(o.dir, "releases")
 +                    if (releases.canonicalFile == releases && (releases.isDirectory || releases.mkdirs())) {
 +                        SafeMode.writeAtomic(File(releases, "${o.id}.json"), json)
@@ -139248,7 +139255,7 @@ index 0702d0aed..bde4c2c38 100644
    }
    return rows;
 diff --git a/app/lib/ui/chat/chat_screen.dart b/app/lib/ui/chat/chat_screen.dart
-index 46d2fd320..c83076039 100644
+index 46d2fd320..89179047d 100644
 --- a/app/lib/ui/chat/chat_screen.dart
 +++ b/app/lib/ui/chat/chat_screen.dart
 @@ -14,11 +14,14 @@ import 'package:flutter/services.dart';
@@ -139290,7 +139297,7 @@ index 46d2fd320..c83076039 100644
  
  /// 聊天页:玻璃顶栏 + 消息列表 + 玻璃输入条。
  ///
-@@ -135,6 +143,215 @@ class ChatScreen extends ConsumerStatefulWidget {
+@@ -135,6 +143,251 @@ class ChatScreen extends ConsumerStatefulWidget {
    ConsumerState<ChatScreen> createState() => _ChatScreenState();
  }
  
@@ -139437,6 +139444,21 @@ index 46d2fd320..c83076039 100644
 +    }
 +  }
 +  String? _idleReason;
++  // Retention only: an existing foreground reader can find a turn started by
++  // another surface. This must never authorize a background enqueue or send.
++  (int, int)? _foregroundTurn;
++
++  static (int, int)? _turnKey(ChatState state) {
++    final turn = state.runningTurn;
++    return turn == null ? null : (turn.turn, turn.startSeq);
++  }
++
++  void forgetForegroundTurn() {
++    if (_foregroundTurn == null) return;
++    _foregroundTurn = null;
++    timer?.cancel(); // Re-enter idle with its ordinary six-second deadline.
++    timer = null;
++  }
 +
 +  void release(String reason, {bool disabled = false}) {
 +    for (final t in _turns) { t.orphan?.cancel(); }
@@ -139444,6 +139466,7 @@ index 46d2fd320..c83076039 100644
 +    timer?.cancel();
 +    timer = null;
 +    _idleReason = null;
++    _foregroundTurn = null;
 +    lease?.close(disabled: disabled, reason: reason);
 +    lease = null;
 +  }
@@ -139464,17 +139487,37 @@ index 46d2fd320..c83076039 100644
 +    ignored.clear();
 +  }
 +
-+  void steady() {
++  void steady(ChatState state) {
++    final turn = _turnKey(state);
++    if (lease == null || lease!.closed || turn == null) {
++      _foregroundTurn = null;
++    } else if (_foregroundTurn != turn) {
++      // A bare turn/start, optimistic input or rejected RPC is not live work
++      // observed by this reader. Durable rows are in sequence order.
++      final latest = state.items.reversed.map((row) => switch (row) {
++        UserChatItem(:final seq) => seq,
++        AssistantChatItem(:final seq) => seq,
++        ToolChatItem(:final seq) => seq,
++        _ => null,
++      }).whereType<int>().firstOrNull;
++      _foregroundTurn = latest != null && latest > turn.$2 ? turn : null;
++    }
 +    _idleReason = null;
 +    timer?.cancel();
 +    timer = null;
 +  }
 +
-+  void idle(String reason) {
++  void idle(String reason, {ChatState? state}) {
++    if (state != null && state.controlReady && !state.loading && _turnKey(state) != _foregroundTurn) {
++      forgetForegroundTurn(); // A newer turn cannot inherit its predecessor's grace.
++    }
 +    _idleReason = reason;
 +    final owner = lease;
 +    if (owner == null || owner.closed || holds(owner)) return;
-+    timer ??= Timer(const Duration(seconds: 6), () {
++    // Bound a silent/stale foreground projection even if no end ever arrives.
++    // Real send/receipt holds above still follow their own completion fences.
++    final grace = _foregroundTurn != null ? const Duration(minutes: 4) : const Duration(seconds: 6);
++    timer ??= Timer(grace, () {
 +      timer = null;
 +      if (identical(lease, owner) && _idleReason != null && !holds(owner)) {
 +        if (view == null) {
@@ -139506,7 +139549,7 @@ index 46d2fd320..c83076039 100644
  class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObserver {
    final _toTop = defaultTargetPlatform == TargetPlatform.iOS ? StatusBarTop() : null;
  
-@@ -148,8 +365,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -148,8 +401,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      _keyboardInset ??= View.of(context).viewInsets.bottom;
      _interactionRoute = ModalRoute.of<Object?>(context);
      final current = ModalRoute.isCurrentOf(context) ?? true;
@@ -139518,7 +139561,7 @@ index 46d2fd320..c83076039 100644
      if (current) {
        _scheduleInteraction();
      } else {
-@@ -178,6 +397,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -178,6 +433,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
  
    @override
    void didChangeAppLifecycleState(AppLifecycleState state) {
@@ -139534,7 +139577,7 @@ index 46d2fd320..c83076039 100644
      if (state == AppLifecycleState.resumed) _scheduleInteraction();
    }
  
-@@ -306,12 +534,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -306,12 +570,14 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
        return;
      }
      setState(() => _sendingPhoneSkill = prepared);
@@ -139551,7 +139594,7 @@ index 46d2fd320..c83076039 100644
      } finally {
        if (!ok) unawaited(prepared.discard());
        if (mounted) {
-@@ -366,6 +596,32 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -366,6 +632,32 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      WidgetsBinding.instance.addObserver(this);
      _scheduleInteraction();
      ref.listenManual(currentSessionProvider, (_, _) => _scheduleInteraction());
@@ -139584,7 +139627,7 @@ index 46d2fd320..c83076039 100644
      _voice = VoiceInputController(
        input: _input,
        bridge: ref.read(voiceBridgeProvider),
-@@ -418,12 +674,23 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -418,12 +710,23 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      _showDraft(ref.read(draftStoreProvider).drafts[_draftKey]);
      _input.addListener(_resetSlashDismissal);
      _input.addListener(_saveDraft);
@@ -139609,7 +139652,7 @@ index 46d2fd320..c83076039 100644
        _dropPreparedPhoneSkill();
        _draftScope = Object();
        if (_creating != null || _syncWait != null) {
-@@ -530,8 +797,331 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -530,8 +833,332 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      return size.width < WindowClass.mediumMin && size.height >= WindowClass.compactHeight;
    }
  
@@ -139663,11 +139706,11 @@ index 46d2fd320..c83076039 100644
 +        link != null && state.controlReady && !state.loading && _haveSnapshot;
 +    if (!steady) {
 +      _audio.idle(!_routeKnown || !_routeCurrent ? 'route-idle' : lifecycle != null && lifecycle != AppLifecycleState.resumed
-+          ? 'focus-idle' : link == null ? 'link-idle' : 'sync-idle');
++          ? 'focus-idle' : link == null ? 'link-idle' : 'sync-idle', state: state);
 +      return;
 +    }
-+    _audio.steady();
 +    if (_lease == null || (retry && _lease!.closed)) _audio.lease = SpeechLease(sid, 'chat');
++    _audio.steady(state);
 +  }
 +
 +  /// ChatController checks this beside client.prompt, after any attachment
@@ -139928,6 +139971,7 @@ index 46d2fd320..c83076039 100644
 +    ActiveCall.instance.removeListener(_onCallOwnership);
 +    if (identical(_audio.view, this)) {
 +      _audio.view = null;
++      _audio.forgetForegroundTurn(); // A disposed pane is no longer observing this turn.
 +      if (_lease == null || _lease!.closed) {
 +        _audio.reset('view-idle');
 +      } else {
@@ -139941,7 +139985,7 @@ index 46d2fd320..c83076039 100644
      _toTop?.dispose();
      _dropPreparedPhoneSkill();
      WidgetsBinding.instance.removeObserver(this);
-@@ -690,7 +1280,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -690,7 +1317,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
    Future<void> _send({SendMode mode = SendMode.now}) async {
      // The `@` picker is open on a typed name: sending picks its marked row.
      if (_mentions.pickHighlighted()) return;
@@ -139951,7 +139995,7 @@ index 46d2fd320..c83076039 100644
      final drafts = _drafts;
      if ((typed.isEmpty && drafts.isEmpty) || _creating != null || _syncWait != null) return;
      // Generation mode: an ordinary message whose first line is the
-@@ -758,24 +1349,56 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -758,24 +1386,56 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
          if (mounted && identical(_syncWait, wait)) setState(() => _syncWait = null);
        }
      }
@@ -140012,7 +140056,7 @@ index 46d2fd320..c83076039 100644
      final bool ok;
      if (current.singleQuestion case final request?
          when drafts.isEmpty &&
-@@ -783,9 +1406,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -783,9 +1443,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
              generate == null &&
              mode == SendMode.now &&
              current.openApproval == null) {
@@ -140024,7 +140068,7 @@ index 46d2fd320..c83076039 100644
        // A generation request, counted on top of its turn.
        if (ok && generate != null && mounted) ref.read(usageStatsProvider.notifier).count(UsageCount.gen);
      }
-@@ -832,7 +1455,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -832,7 +1492,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
    Future<void> _resend(String sessionId, String text, List<DraftAttachment> images) async {
      final client = ref.read(activeConnectionProvider).value?.client;
      if (client == null) return;
@@ -140034,7 +140078,7 @@ index 46d2fd320..c83076039 100644
      if (ok || !_sameHost(client)) return;
      final (:quote, :body) = splitQuote(text);
      _giveBack(sessionId, quote == null ? text : body, images, quote: quote);
-@@ -928,6 +1552,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -928,6 +1589,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      final text = _input.text;
      final drafts = _drafts;
      final quote = ref.read(composerQuoteProvider)[sessionId];
@@ -140042,7 +140086,7 @@ index 46d2fd320..c83076039 100644
      final mode = await showAppSheet<SendMode>(
        context,
        builder: (sheet) => SafeArea(
-@@ -951,7 +1576,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -951,7 +1613,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                      icon: icon,
                      title: title,
                      subtitle: subtitle,
@@ -140054,7 +140098,7 @@ index 46d2fd320..c83076039 100644
                    ),
                ],
              ),
-@@ -960,6 +1588,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -960,6 +1625,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
          ),
        ),
      );
@@ -140067,7 +140111,7 @@ index 46d2fd320..c83076039 100644
      if (mode == null ||
          !mounted ||
          !identical(_draftScope, scope) ||
-@@ -1072,6 +1706,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1072,6 +1743,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
          if (ownsDraft() && mounted) await _startCall(ownsDraft);
          return;
        }
@@ -140078,7 +140122,7 @@ index 46d2fd320..c83076039 100644
        if (choice is GenerateChoice) {
          if (ownsDraft()) _enterGenerate();
          return;
-@@ -1309,7 +1947,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1309,7 +1984,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
        final text = catalog.resolve(params.model, params.kind) == null ? null : params.tryMessage(prompt).text;
        if (text != null) {
          HapticFeedback.selectionClick();
@@ -140089,7 +140133,7 @@ index 46d2fd320..c83076039 100644
          return;
        }
      }
-@@ -1474,33 +2114,94 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1474,33 +2151,94 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      showUsageSheet(context, sessionId: sessionId, model: model);
    }
  
@@ -140192,7 +140236,7 @@ index 46d2fd320..c83076039 100644
      );
    }
  
-@@ -1509,6 +2210,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1509,6 +2247,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
    Future<void> _stop() async {
      final sessionId = ref.read(currentSessionProvider);
      if (sessionId == null) return;
@@ -140204,7 +140248,7 @@ index 46d2fd320..c83076039 100644
      final client = ref.read(activeConnectionProvider).value?.client;
      if (client == null) return;
      final generation = client.mux.generation;
-@@ -2176,6 +2882,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -2176,6 +2919,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                                        strip: false,
                                      ),
                                    ),
@@ -150809,13 +150853,14 @@ index 000000000..bb2746dfd
 +}
 diff --git a/app/test/chat/auto_read_history_test.dart b/app/test/chat/auto_read_history_test.dart
 new file mode 100644
-index 000000000..73c04f9ed
+index 000000000..571f83378
 --- /dev/null
 +++ b/app/test/chat/auto_read_history_test.dart
-@@ -0,0 +1,317 @@
+@@ -0,0 +1,390 @@
 +import 'dart:async';
 +
 +import 'package:dsh_app/speech/chat_speech_gate.dart';
++import 'package:dsh_client/dsh_client.dart' show TurnTrace;
 +import 'package:shared_preferences/shared_preferences.dart';
 +import 'package:dsh_app/speech/read_aloud.dart';
 +import 'package:dsh_app/speech/speech_settings.dart';
@@ -151033,6 +151078,78 @@ index 000000000..73c04f9ed
 +    expect(reader.played, isNot(contains('while away')));
 +    await tester.pumpWidget(const SizedBox.shrink());
 +  });
++
++  for (final exit in ['resume', 'next-turn', 'end', 'user-prompt', 'deadline']) {
++    testWidgets('foreground open turn keeps its owner during a tool wait: $exit', (tester) async {
++      usePhoneView(tester);
++      mockClipboard(tester);
++      final toggle = _StreamingSwitch(), reader = _RecordingReader();
++      final history = [user(230, 'earlier prompt'), assistant(232, 'already read')];
++      TurnTrace trace(int seq) => TurnTrace(turn: seq, startSeq: seq, start: DateTime(2026), spans: const []);
++      final turn = trace(229);
++      // A turn admitted elsewhere, already in progress when this screen opens:
++      // no foreground send, RPC echo or in-flight paragraph to hold the lease.
++      final live = ChatState(items: history, loading: false, running: true, turns: [turn]);
++      final h = ChatHarness(session: 's1', states: {'s1': live});
++      const channel = MethodChannel('dsh/speech');
++      final messenger = tester.binding.defaultBinaryMessenger;
++      final writes = <Map<dynamic, dynamic>>[];
++      messenger.setMockMethodCallHandler(channel, (call) async {
++        if (call.method == 'speechGate') writes.add(call.arguments as Map);
++        return true;
++      });
++      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
++      await tester.pumpWidget(testApp(const ChatScreen(), overrides: [...h.overrides,
++        operatingSystemProvider.overrideWithValue('android'),
++        autoReadRepliesProvider.overrideWith(_AutoReadOn.new),
++        streamingRepliesProvider.overrideWith(() => toggle),
++        readAloudProvider.overrideWith(() => reader),
++      ]));
++      await pumpFrames(tester);
++      await toggle.set(true);
++      await pumpFrames(tester);
++      final chat = h.controllers['s1']!;
++      final owner = writes.singleWhere((w) => w['op'] == 'claim')['ownerId'];
++      final releases = writes.where((w) => w['op'] == 'release');
++      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
++      await tester.pump(const Duration(seconds: 30));
++      expect(releases, isEmpty, reason: 'no new turn, segment or hard stop during tool wait');
++      final first = assistant(238, 'first'), second = assistant(244, 'second');
++      final firstDone = reader.completions[first.key] = Completer<String>();
++      chat.emit(ChatState(items: [...history, first], loading: false, running: true, turns: [turn]));
++      await tester.pump();
++      expect(reader.played, isEmpty, reason: 'keeping an owner alone does not admit background speech');
++      if (exit == 'resume') {
++        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
++        await pumpFrames(tester);
++        chat.emit(ChatState(items: [...history, first, second], loading: false, running: true, turns: [turn]));
++        await pumpFrames(tester);
++        expect(reader.played, ['first']);
++        expect(writes.where((w) => w['op'] == 'receipt'), isEmpty);
++        firstDone.complete('spoken');
++        await pumpFrames(tester);
++        expect(reader.played, ['first', 'second']);
++        expect(writes.where((w) => w['op'] == 'receipt').map((w) => [w['ownerId'], w['seq'], w['outcome']]),
++            [[owner, 238, 'done'], [owner, 244, 'done']]);
++        expect(releases, isEmpty);
++      } else {
++        if (exit == 'next-turn') {
++          chat.emit(ChatState(items: [...history, first, second], loading: false, running: true, turns: [trace(243)]));
++        } else if (exit == 'end') {
++          chat.emit(ChatState(items: [...history, first], loading: false));
++        } else if (exit == 'user-prompt') {
++          chat.emit(ChatState(items: [...history, first, user(239, 'interrupt')], loading: false, running: true, turns: [turn]));
++          expect(releases.single['reason'], 'user-prompt');
++        }
++        await tester.pump(exit == 'deadline' ? const Duration(minutes: 5) : const Duration(seconds: 8));
++        expect(releases.single['ownerId'], owner);
++        expect(reader.played, isEmpty);
++      }
++      expect(writes.where((w) => w['op'] == 'claim'), hasLength(1));
++      await tester.pumpWidget(const SizedBox.shrink());
++      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
++    });
++  }
 +
 +  testWidgets('only newly committed rows of this chat acknowledge the active lease', (tester) async {
 +    usePhoneView(tester);
@@ -156300,10 +156417,10 @@ index a14d55e0d..4e01a573f 100644
    ctx.effect(() => () => native.dispose(), "dsh-go-bridge: native core");
 diff --git a/runtime/bridge/dsh-go-bridge/lib/speech-gate.js b/runtime/bridge/dsh-go-bridge/lib/speech-gate.js
 new file mode 100644
-index 000000000..4d41c8783
+index 000000000..442a26241
 --- /dev/null
 +++ b/runtime/bridge/dsh-go-bridge/lib/speech-gate.js
-@@ -0,0 +1,324 @@
+@@ -0,0 +1,413 @@
 +// The Android reader owns these files. There is no global enable flag, network
 +// route, or dependence on a particular tool batch/parallel executor.
 +import { constants } from 'node:fs';
@@ -156430,6 +156547,77 @@ index 000000000..4d41c8783
 +
 +  const owns = (o, state) => matchesScope(o, state) && o.released === undefined;
 +
++  // Idle is not a user interrupt. It revokes tool authority permanently, but
++  // the *same* displayed row may later drain on a foreground chat reader.
++  const idleReasons = new Set(['focus-idle', 'route-idle', 'link-idle', 'sync-idle']);
++  function idleMarker(r, id, generation) {
++    return generation?.mode === 'chat' && r?.v === 1 && r.mode === 'chat' && r.sessionId === id &&
++      r.ownerId === generation.ownerId && r.startedAt === generation.startedAt &&
++      stamp(r.updatedAt) && r.updatedAt >= r.startedAt && r.updatedAt <= Date.now() + 1000 &&
++      r.released === 'interrupted' && idleReasons.has(r.reason);
++  }
++  function paceAfterIdle(seg, release) {
++    seg.resume ??= { previous: release.ownerId, releasedAt: release.updatedAt,
++      deadline: performance.now() + maxWaitMs };
++  }
++
++  // This is a POST barrier only. It never writes seg.result or toolHold, and
++  // thus cannot convert a denied tool, explicit wait, or retry into success.
++  async function resumePost(event, state, seg) {
++    const { session } = event.agent, id = session.id, r = seg.resume;
++    if (r.settled) return r.settled;
++    const signal = AbortSignal.any([event.signal, lifetime.signal]);
++    const live = () => !signal.aborted && turns.get(session) === state && state.segment === seg;
++    const settle = value => {
++      r.settled ??= value;
++      ctx.logger?.info?.(`[speech-gate] turnTrace=${state.trace} seq=${seg.seq} phase=resume-step result=${r.settled}`);
++      return r.settled;
++    };
++    for (;;) {
++      if (!live()) return 'blocked';
++      const left = r.deadline - performance.now();
++      if (left <= 0) return settle('blocked');
++      const { data: o, other } = await owner(id);
++      if (!live()) return 'blocked';
++      if (other || (o && o.mode !== 'chat')) return settle('blocked');
++      if (r.reader && o && (o.ownerId !== r.reader.ownerId || o.startedAt !== r.reader.startedAt)) {
++        const { data: prior } = await readSpeechRecord(join(root, 'releases', `${r.reader.ownerId}.json`));
++        if (!live()) return 'blocked';
++        if (prior?.v === 1 && prior.mode === 'chat' && prior.sessionId === id && prior.ownerId === r.reader.ownerId &&
++            prior.startedAt === r.reader.startedAt && prior.released === 'disabled' && stamp(prior.updatedAt) &&
++            prior.updatedAt >= prior.startedAt && prior.updatedAt <= Date.now() + 1000) return settle('disabled');
++        if (!idleMarker(prior, id, r.reader)) return settle('blocked');
++        r.previous = prior.ownerId; r.releasedAt = prior.updatedAt; delete r.reader;
++      }
++      if (o && o.updatedAt >= r.releasedAt && o.released === 'disabled' &&
++          (o.ownerId === r.previous || o.startedAt >= r.releasedAt)) return settle('disabled');
++      if (o && o.ownerId !== r.previous && o.startedAt >= r.releasedAt) {
++        if (o.released) {
++          if (!idleMarker(o, id, o)) return settle('blocked');
++          r.previous = o.ownerId; r.releasedAt = o.updatedAt; delete r.reader;
++        } else {
++          r.reader = o;
++          const { data: receipt } = await readSpeechRecord(join(root, 'receipts', id, `${seg.seq}.json`));
++          if (!live()) return 'blocked';
++          if (receipt?.v === 1 && receipt.sessionId === id && receipt.seq === seg.seq && receipt.ownerId === o.ownerId &&
++              stamp(receipt.updatedAt) && receipt.updatedAt >= Math.max(seg.time, o.startedAt) && receipt.updatedAt <= Date.now() + 1000) {
++            // Revalidate the generation after the two independent file reads.
++            const { data: current } = await owner(id);
++            if (!live()) return 'blocked';
++            if (current?.mode === 'chat' && !current.released && current.ownerId === o.ownerId && current.startedAt === o.startedAt) {
++              if (receipt.outcome === 'done') {
++                state.hint = current; // the following row belongs to this generation
++                return settle('done');
++              }
++              if (receipt.outcome === 'interrupted' || receipt.outcome === 'skipped') return settle('blocked');
++            }
++          }
++        }
++      }
++      try { await sleep(Math.min(pollMs, left), undefined, { signal }); } catch { /* recheck live */ }
++    }
++  }
++
 +  async function wait({ agent, turn, step, signal }, phase) {
 +    const explicit = phase === 'explicit';
 +    const session = agent?.session, id = session?.id;
@@ -156482,6 +156670,7 @@ index 000000000..4d41c8783
 +    };
 +    const bind = o => {
 +      seg.ownerId = o.ownerId;
++      seg.ownerMode = o.mode;
 +      seg.startedAt = o.startedAt;
 +      seg.since = performance.now();
 +      seg.deadline = seg.since + maxWaitMs;
@@ -156505,7 +156694,10 @@ index 000000000..4d41c8783
 +        const recover = owns(hint, seg) && seg.time >= hint.startedAt && !stillCurrent &&
 +          (o || other || seg.time <= hint.updatedAt + 15_000);
 +        if (!recover && matchesScope(o, seg) && seg.time >= o.startedAt && seg.time <= o.updatedAt) {
-+          if (o.released === 'interrupted') return finish('interrupted', 'released-before-gate');
++          if (o.released === 'interrupted') {
++            if (idleMarker(o, id, o)) paceAfterIdle(seg, o);
++            return finish('interrupted', 'released-before-gate');
++          }
 +          if (o.released === 'disabled') return finish('disabled', 'disabled-before-gate');
 +        }
 +        const candidate = recover ? hint : o;
@@ -156531,6 +156723,9 @@ index 000000000..4d41c8783
 +        const disabled = r?.v === 1 && r.sessionId === id && r.ownerId === seg.ownerId && r.startedAt === seg.startedAt &&
 +          stamp(r.updatedAt) && r.updatedAt >= seg.startedAt && r.updatedAt <= Date.now() + 1000 && r.released === 'disabled';
 +        if (disabled) return finish('disabled', 'toggle-off-tombstone');
++        const generation = { ownerId: seg.ownerId, startedAt: seg.startedAt, mode: seg.ownerMode };
++        const idle = idleMarker(o, id, generation) ? o : idleMarker(r, id, generation) ? r : null;
++        if (idle) { paceAfterIdle(seg, idle); return finish('interrupted', 'chat-idle'); }
 +        // A confirmed switch or release is terminal. A single missing,
 +        // malformed or stale observation is not: wait boundedly for exactly
 +        // the pinned owner; do NOT consult receipts while it is unverified.
@@ -156585,6 +156780,17 @@ index 000000000..4d41c8783
 +    if (state?.toolHold && state.turn === event.turn && decision.kind === 'enter') {
 +      const claimed = new Set(event.messages.filter(ownerInput).map(m => m.id));
 +      state.supersededBy = new Set(decision.messages.filter(m => ownerInput(m) && claimed.has(m.id)).map(m => m.id));
++      const seg = state.segment;
++      if (seg?.resume && !state.supersededBy.size) {
++        const outcome = await resumePost(event, state, seg);
++        event.signal.throwIfAborted();
++        if (outcome === 'blocked') {
++          // Reject with no claimed input. A preparation failure, not a
++          // speech-imposed rejection, lets the engine recover real claims.
++          if (event.messages.length) throw new Error('Speech paused before model request; input not admitted.');
++          return { kind: 'reject' };
++        }
++      }
 +    }
 +    return decision;
 +  }, { prepend: true });
@@ -156954,10 +157160,10 @@ index 3a769505e..d88562b34 100644
  }
 diff --git a/runtime/tests/bridge-speech-gate.test.mjs b/runtime/tests/bridge-speech-gate.test.mjs
 new file mode 100644
-index 000000000..f66acb291
+index 000000000..897a545e8
 --- /dev/null
 +++ b/runtime/tests/bridge-speech-gate.test.mjs
-@@ -0,0 +1,625 @@
+@@ -0,0 +1,738 @@
 +import assert from 'node:assert/strict';
 +import { mkdtemp, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 +import { tmpdir } from 'node:os';
@@ -157582,6 +157788,119 @@ index 000000000..f66acb291
 +  else assert.match(decision.reason, /interrupted.*not dispatched/);
 +  f.emit('turn/end', { turn: 1, reason: { kind: 'completed' } }); f.start(2); await f.step({ step: 1 });
 +  assert.equal(await f.tool('bash', {}, () => ask), ask);
++});
++
++for (const timing of ['before-commit', 'after-commit']) test(`focus-idle ${timing}: replacement receipt paces POST, never old command`,
++  { skip: !process.env.DSH_PREFIX, timeout: 10000 }, async t => {
++    const posted = Promise.withResolvers(), answer = Promise.withResolvers(), pre2 = Promise.withResolvers(), allow = Promise.withResolvers();
++    const f = await createFixture({ withRecall: false, transport: async (_req, n) => {
++      if (n === 1) { posted.resolve(); await answer.promise; return modelToolReply(['old_tool']); }
++      return n === 2 ? modelToolReply(['old_tool']) : textResponse('Final.');
++    } });
++    t.after(() => f.dispose());
++    const { agent } = await f.createAgent('focus-session', { preset: 'ordinary' });
++    const root = join(f.home, 'dsh-app', 'speech-gate', 'v1'), io = await protocol(root, agent.id);
++    const rows = [], results = []; let bodies = 0;
++    installSpeechGate(f.ctx, { root, pollMs: 4, maxWaitMs: 3000 });
++    f.ctx.on('agent/pre-step', async (e, next) => {
++      if (e.agent === agent && e.step === 2) { pre2.resolve(); await allow.promise; }
++      return next();
++    }, { prepend: true });
++    f.ctx.on('session/event', (s, e) => { if (s !== agent.session) return;
++      if (e.type === 'assistant/message') rows.push(e.seq);
++      if (e.type === 'tool/result') results.push(e.data.message);
++    });
++    f.ctx.tools.register({ name: 'old_tool', description: 'Probe', parameters: { type: 'object', properties: {} },
++      output: { schema: { type: 'object' }, render: (_a, v) => v.content }, execute: () => { bodies++; return { content: [text('unexpected')] }; } });
++    const A = { startedAt: Date.now() - 150 }, B = { ownerId: 'resumed', startedAt: 0 };
++    async function release() {
++      const marker = { v: 1, mode: 'chat', sessionId: agent.id, ownerId: 'active-reader', ...A, updatedAt: Date.now(), released: 'interrupted', reason: 'focus-idle' };
++      await mkdir(join(root, 'releases'), { recursive: true });
++      await writeFile(join(root, 'releases/active-reader.json'), JSON.stringify(marker));
++      await io.owner(marker);
++    }
++    const until = async p => { const end = performance.now() + 3000; while (!p()) { assert(performance.now() < end); await delay(4); } };
++    await io.owner(A); const run = f.send(agent, 'fixture'); await posted.promise;
++    if (timing === 'before-commit') await release(); answer.resolve(); await until(() => rows.length === 1);
++    if (timing === 'after-commit') await release();
++    await pre2.promise; B.startedAt = Date.now(); await io.owner(B); allow.resolve();
++    const first = rows[0];
++    await io.receipt(first, 'done'); await delay(35); // A's late done cannot certify B's audio
++    await io.receipt(first + 1, 'done', B); await delay(35);
++    const early = f.requests.length;
++    await io.receipt(first, 'done', B); await until(() => rows.length >= 2);
++    await delay(35); assert.equal(f.requests.length, 2, 'row 2 must wait on its new owner, too');
++    await io.receipt(rows[1], 'done', B); await until(() => rows.length >= 3);
++    await io.receipt(rows[2], 'done', B); await run;
++    assert.equal(early, 1, 'POST 2 occurred before replacement exact done');
++    assert.equal(bodies, 0); assert.equal(results.length, 2);
++    assert(results.every(m => m.isError && /not dispatched/i.test(m.content[0].text)));
++  });
++
++for (const mode of ['unread', 'disabled', 'human', 'interrupt', 'unrelated-generation', 'aborted']) {
++  test(`chat idle model barrier: ${mode}`, async t => {
++    const f = await setup(t, { maxWaitMs: mode === 'unread' ? 100 : 1200 });
++    const A = { startedAt: Date.now() - 150 }; await f.owner(A);
++    f.start(); await f.step({ step: 1 }); const seq = f.msg(text('First'));
++    await f.owner({ ...A, released: 'interrupted', reason: 'focus-idle' });
++    assert.equal((await f.tool()).kind, 'deny');
++    const human = { id: 'human', role: 'user', source: { kind: 'user', rpcId: 'steer' } };
++    const messages = mode === 'human' ? [human] : [], signal = new AbortController();
++    const step = f.hooks.get('agent/pre-step')({ agent: f.agent, turn: 1, step: 2, messages, signal: signal.signal },
++      () => ({ kind: 'enter', messages }));
++    if (mode === 'aborted') { signal.abort(new Error('Stopped')); await assert.rejects(step, /Stopped/); return; }
++    if (mode !== 'unread' && mode !== 'human') {
++      const B = { ownerId: 'new-reader', startedAt: Date.now() }; await f.owner(B);
++      if (mode === 'unrelated-generation') {
++        await delay(50); const C = { ownerId: 'third-reader', startedAt: Date.now() };
++        await f.owner(C); await f.receipt(seq, 'done', C);
++      } else if (mode === 'interrupt') await f.receipt(seq, 'interrupted', B);
++      else await f.owner({ ...B, released: 'disabled' });
++    }
++    const result = await step;
++    assert.equal(result.kind, mode === 'human' || mode === 'disabled' ? 'enter' : 'reject');
++    assert.equal((await f.tool()).kind, 'deny', 'neither disabled nor proposed steer re-authorizes a denied tool');
++    if (mode === 'human') { assert.deepEqual(result.messages, [human]); f.emit('user/message', human); }
++  });
++}
++
++for (const mode of ['unread', 'disabled', 'cancel']) test(`real model POST boundary without successor done: ${mode}`,
++  { skip: !process.env.DSH_PREFIX, timeout: 10000 }, async t => {
++    const f = await createFixture({ withRecall: false, transport: (_req, n) => n === 1 ? modelToolReply(['probe']) : textResponse('Final.') });
++    t.after(() => f.dispose());
++    const { agent } = await f.createAgent('resume-exit', { preset: 'ordinary' });
++    const root = join(f.home, 'dsh-app', 'speech-gate', 'v1'), io = await protocol(root, agent.id);
++    const bound = Promise.withResolvers(), pre2 = Promise.withResolvers();
++    installSpeechGate({ on: (...args) => f.ctx.on(...args), effect: (...args) => f.ctx.effect(...args),
++      logger: { info: l => { if (l.includes('phase=tool result=admitted')) bound.resolve(); } },
++    }, { root, pollMs: 4, maxWaitMs: 400 });
++    f.ctx.on('agent/pre-step', (e, next) => { if (e.agent === agent && e.step === 2) pre2.resolve(); return next(); }, { prepend: true });
++    let bodies = 0; const results = [], ends = [], ended = Promise.withResolvers();
++    f.ctx.tools.register({ name: 'probe', description: 'Probe', parameters: { type: 'object', properties: {} },
++      output: { schema: { type: 'object' }, render: (_a, v) => v.content }, execute: () => { bodies++; return { content: [text('unexpected')] }; } });
++    f.ctx.on('session/event', (s, e) => { if (s !== agent.session) return;
++      if (e.type === 'tool/result') results.push(e.data.message);
++      if (e.type === 'turn/end') { ends.push(e.data.reason.kind); ended.resolve(); }
++    });
++    await io.owner(); const run = f.send(agent, 'fixture'); await bound.promise;
++    await io.owner({ released: 'interrupted', reason: 'focus-idle' }); await pre2.promise;
++    const B = { ownerId: 'foreground-reader', startedAt: Date.now() }; await io.owner(B);
++    await delay(35); assert.equal(f.requests.length, 1);
++    if (mode === 'cancel') agent.cancel({ kind: 'user' }, { keepInbox: true });
++    if (mode === 'disabled') await io.owner({ ...B, released: 'disabled' });
++    await Promise.all([run, ended.promise]); // Observe durable turn/end, not just driver idleness.
++    assert.equal(f.requests.length, mode === 'disabled' ? 2 : 1);
++    assert.deepEqual(ends, [mode === 'disabled' ? 'completed' : mode === 'cancel' ? 'aborted' : 'blocked']);
++    assert.equal(bodies, 0); assert.equal(results.length, 1); assert.equal(results[0].isError, true);
++  });
++
++test('no admitted owner in a new turn: prior idle release cannot block later text', async t => {
++  const f = await setup(t, { maxWaitMs: 50 });
++  const now = Date.now();
++  await f.owner({ startedAt: now - 60, updatedAt: now - 20, released: 'interrupted', reason: 'focus-idle' });
++  f.start(2); await f.step({ step: 1, turn: 2 });
++  f.msg(text('Later turn, no reader')); assert.equal((await f.tool()).kind, 'allow');
++  assert.equal((await f.step({ turn: 2 })).kind, 'enter');
 +});
 diff --git a/runtime/tests/ohos/speech-channel-pcm.test.mjs b/runtime/tests/ohos/speech-channel-pcm.test.mjs
 index 44234e5f5..b6cdb2f5b 100644
