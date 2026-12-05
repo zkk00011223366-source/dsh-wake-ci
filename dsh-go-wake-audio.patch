@@ -1,10 +1,10 @@
 From: dsh <dsh@local>
-Date: Sat, 05 Dec 2026 12:46:36 +0800
+Date: Sat, 05 Dec 2026 12:50:13 +0800
 Subject: [PATCH] kongkong private build
 
  ...zzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-speech-gate.diff |   52 +
  tooling/build-wake-apk.sh                          |   68 +
- 557 files changed, 45448 insertions(+), 2946 deletions(-)
+ 557 files changed, 45466 insertions(+), 2946 deletions(-)
 
 diff --git a/.gitattributes b/.gitattributes
 index 52e3e08a0..3e877c7ee 100644
@@ -135974,7 +135974,7 @@ index 0702d0aed..bde4c2c38 100644
    }
    return rows;
 diff --git a/app/lib/ui/chat/chat_screen.dart b/app/lib/ui/chat/chat_screen.dart
-index 46d2fd320..4afca0e3a 100644
+index 46d2fd320..5372230a4 100644
 --- a/app/lib/ui/chat/chat_screen.dart
 +++ b/app/lib/ui/chat/chat_screen.dart
 @@ -14,11 +14,13 @@ import 'package:flutter/services.dart';
@@ -136077,7 +136077,7 @@ index 46d2fd320..4afca0e3a 100644
        _switchDraft(next);
      });
      ref.listenManual(activeConnectionProvider.select((c) => c.value?.client), (_, _) {
-@@ -530,8 +575,256 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -530,8 +575,274 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      return size.width < WindowClass.mediumMin && size.height >= WindowClass.compactHeight;
    }
  
@@ -136110,6 +136110,9 @@ index 46d2fd320..4afca0e3a 100644
 +  /// 历史分页再加载多少条都挡得住，也不会因为页面重建把旧内容念出来。
 +  int _autoReadBaselineSeq = 0;
 +
++  /// 机主最后一条消息的序号：它之后的回复属于本轮，不算历史。
++  int _autoReadTurnSeq = 0;
++
 +  /// 这一轮是不是「亲眼看着跑起来的」。没有它，会话历史加载完那一刻
 +  /// 会被当成新段落念出来（基线为 0 时尤其如此）。
 +  bool _autoReadSawRunning = false;
@@ -136141,16 +136144,26 @@ index 46d2fd320..4afca0e3a 100644
 +    // 打开会话时已有的内容不念：只念这之后新来的。
 +    final open = ref.read(chatProvider(sid));
 +    var baseline = 0;
++    var lastUser = 0;
 +    for (final item in open.items) {
++      if (item is UserChatItem) {
++        _autoReadUserCount++;
++        if (item.seq > lastUser) lastUser = item.seq;
++        if (item.seq > baseline) baseline = item.seq;
++      }
 +      if (item is AssistantChatItem) {
-+        _autoReadSeen.add(item.key);
 +        final seq = item.seq;
 +        if (seq != null && seq > baseline) baseline = seq;
 +      }
-+      if (item is UserChatItem) {
-+        _autoReadUserCount++;
-+        if (item.seq > baseline) baseline = item.seq;
-+      }
++    }
++    _autoReadTurnSeq = lastUser;
++    // 只把「机主最后一条消息之前」的回复当历史。最后一条之后的属于本轮——
++    // 新会话回复来得快时，它们可能已经在了，不能因为先到就被标成已念。
++    for (final item in open.items) {
++      if (item is! AssistantChatItem) continue;
++      final seq = item.seq;
++      if (seq != null && seq > lastUser) continue;
++      _autoReadSeen.add(item.key);
 +    }
 +    _autoReadBaselineSeq = baseline;
 +    // 进来时这一轮已经在跑：算「看着它跑」，之后新写出来的段落照念。
@@ -136197,16 +136210,21 @@ index 46d2fd320..4afca0e3a 100644
 +    if (state.running) _autoReadSawRunning = true;
 +    final items = state.items;
 +    if (!_autoReadSawRunning) {
-+      // 这一轮还没看着跑起来：现在能看到的都是加载出来的历史。
-+      // 把基线推到最新、全部标记，然后什么都不念。
++      // 这一轮还没看着跑起来：只把「机主最后一条消息之前」的回复标成历史。
++      // 之后的属于本轮，哪怕先于 running 到达，也要留着念。
++      var lastUser = _autoReadTurnSeq;
++      for (final item in items) {
++        if (item is UserChatItem && item.seq > lastUser) lastUser = item.seq;
++      }
++      _autoReadTurnSeq = lastUser;
 +      for (final item in items) {
 +        if (item is! AssistantChatItem) continue;
-+        _autoReadSeen.add(item.key);
 +        final seq = item.seq;
++        if (seq != null && seq > lastUser) continue;
++        _autoReadSeen.add(item.key);
 +        if (seq != null && seq > _autoReadBaselineSeq) _autoReadBaselineSeq = seq;
 +      }
 +      _pumpAutoRead();
-+      return;
 +    }
 +    final auto = ref.read(autoReadRepliesProvider);
 +    final inCall = ActiveCall.hasLiveCall;
@@ -136334,7 +136352,7 @@ index 46d2fd320..4afca0e3a 100644
      _toTop?.dispose();
      _dropPreparedPhoneSkill();
      WidgetsBinding.instance.removeObserver(this);
-@@ -1072,6 +1365,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1072,6 +1383,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
          if (ownsDraft() && mounted) await _startCall(ownsDraft);
          return;
        }
@@ -136345,7 +136363,7 @@ index 46d2fd320..4afca0e3a 100644
        if (choice is GenerateChoice) {
          if (ownsDraft()) _enterGenerate();
          return;
-@@ -1474,33 +1771,94 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -1474,33 +1789,94 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
      showUsageSheet(context, sessionId: sessionId, model: model);
    }
  
@@ -136448,7 +136466,7 @@ index 46d2fd320..4afca0e3a 100644
      );
    }
  
-@@ -2176,6 +2534,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
+@@ -2176,6 +2552,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                                        strip: false,
                                      ),
                                    ),
