@@ -1,6 +1,6 @@
-From db0280cab67b5321650bbd2c13373b449d5544a4 Mon Sep 17 00:00:00 2001
+From 3d60bede7fb2a6d7b8ae8728a8a781e108ff4165 Mon Sep 17 00:00:00 2001
 From: dsh <dsh@local>
-Date: Sun, 6 Dec 2026 10:44:14 +0800
+Date: Sun, 6 Dec 2026 10:59:59 +0800
 Subject: [PATCH] Kongkong merged private build
 
 ---
@@ -16,7 +16,7 @@ Subject: [PATCH] Kongkong merged private build
  .../dsh_app/call/CallOverlayPlugin.kt         |   95 +
  .../dsh_app/call/VoiceCallEntryActivity.kt    |   59 +
  .../dsh_app/camera/CameraAskActivity.kt       |   71 +
- .../ccch1mneyyy/dsh_app/camera/CameraSelf.kt  |  760 ++++
+ .../ccch1mneyyy/dsh_app/camera/CameraSelf.kt  |  773 ++++
  .../dsh_app/companion/ProactiveAlarm.kt       |  334 ++
  .../dsh_app/companion/ProactiveCare.kt        |  459 +++
  .../dsh_app/companion/ProactiveKeepAlive.kt   |   94 +
@@ -43,8 +43,8 @@ Subject: [PATCH] Kongkong merged private build
  .../dsh_app/phone/PhoneAndroidShell.kt        |   32 +-
  .../dsh_app/phone/PhoneBackGuard.kt           |  146 +
  .../dsh_app/phone/PhoneContracts.kt           |  376 +-
- .../ccch1mneyyy/dsh_app/phone/PhoneControl.kt |  959 ++++-
- .../ccch1mneyyy/dsh_app/phone/PhoneCore.kt    | 1693 ++++++++-
+ .../ccch1mneyyy/dsh_app/phone/PhoneControl.kt |  955 ++++-
+ .../ccch1mneyyy/dsh_app/phone/PhoneCore.kt    | 1703 ++++++++-
  .../ccch1mneyyy/dsh_app/phone/PhonePlugin.kt  | 1237 ++++++-
  .../dsh_app/phone/PhonePromptUi.kt            |    2 +-
  .../ccch1mneyyy/dsh_app/phone/PhonePrompts.kt |   11 +-
@@ -602,7 +602,7 @@ Subject: [PATCH] Kongkong merged private build
  runtime/tests/bridge-speech-gate.test.mjs     |  771 ++++
  .../tests/ohos/speech-channel-pcm.test.mjs    |   17 +
  tooling/build-wake-apk.sh                     |   68 +
- 598 files changed, 52492 insertions(+), 3288 deletions(-)
+ 598 files changed, 52511 insertions(+), 3288 deletions(-)
  create mode 100644 .github/workflows/wake-apk.yml
  create mode 100644 app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/KKBoot.kt
  create mode 100644 app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/KKPrefs.kt
@@ -2669,10 +2669,10 @@ index 000000000..8cd274ec4
 +}
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/camera/CameraSelf.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/camera/CameraSelf.kt
 new file mode 100644
-index 000000000..646c1dc6e
+index 000000000..a5b798179
 --- /dev/null
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/camera/CameraSelf.kt
-@@ -0,0 +1,760 @@
+@@ -0,0 +1,773 @@
 +package io.github.ccch1mneyyy.dsh_app.camera
 +
 +import io.github.ccch1mneyyy.dsh_app.ui.HiddenBarColors
@@ -2731,11 +2731,13 @@ index 000000000..646c1dc6e
 +    var manualSink: ((Map<String, Any?>) -> Unit)? = null
 +    @Volatile var manualOwner: String? = null
 +    private var actionSeq = 0L
-+    private data class Notice(val id: Long, val owner: String, val kind: String, val lens: String)
++    private data class Notice(val id: Long, val owner: String, val kind: String, val lens: String,
++        val toolResult: ((ByteArray?) -> Unit)? = null)
 +    @Volatile private var pending: Notice? = null
 +    private fun finish(n: Notice, jpeg: ByteArray?) {
 +        if (pending !== n) return
 +        pending = null
++        n.toolResult?.let { it(jpeg); return }
 +        if (manualOwner == n.owner) manualSink?.invoke(mapOf("owner" to n.owner, "seq" to n.id,
 +            "action" to n.kind, "lens" to n.lens, "image" to jpeg))
 +    }
@@ -2837,6 +2839,16 @@ index 000000000..646c1dc6e
 +        lastFlipAt = android.os.SystemClock.elapsedRealtime()
 +        if (manual) notice("flip")
 +        return true
++    }
++
++    /** Main thread. One physical flip; the preview callback validates the new
++     * camera session before returning an image to this tool, not to manualSink. */
++    fun flipForTool(done: (String?, ByteArray?) -> Unit) {
++        if (!flip()) { done(null, null); return }
++        val lens = facingName()
++        val n = Notice(++actionSeq, "", "flip", lens) { jpeg -> done(lens, jpeg) }
++        pending = n
++        Handler(Looper.getMainLooper()).postDelayed({ finish(n, null) }, 1250)
 +    }
 +
 +    // A generation is never reused, including close→open of the same lens.
@@ -3024,12 +3036,13 @@ index 000000000..646c1dc6e
 +                    }
 +                    override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
 +                        val n = pending ?: return
-+                        if (window !== this@Window || manualOwner != n.owner || facingName() != n.lens) return
++                        if (window !== this@Window || (n.toolResult == null && manualOwner != n.owner) || facingName() != n.lens) return
 +                        // TextureView can still show the previous lens after flip. Only a
 +                        // timestamp produced by this capture session may certify its JPEG.
-+                        if (!synchronized(frameTimes) { st.timestamp > 0L && frameTimes.contains(st.timestamp) }) return
++                        val stamp = st.timestamp
++                        if (!synchronized(frameTimes) { stamp > 0L && frameTimes.contains(stamp) }) return
 +                        val jpeg = snapshotOnMain() ?: return // blank frame, wait for an actual update
-+                        finish(n, jpeg)
++                        if (st.timestamp == stamp) finish(n, jpeg)
 +                    }
 +                }
 +                if (tv.isAvailable && session == null) {
@@ -5614,7 +5627,7 @@ index 612f94d15..34f0079cc 100644
  }
  
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
-index 2fc7cd59a..b5befa492 100644
+index 2fc7cd59a..977277764 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneControl.kt
 @@ -52,6 +52,8 @@ import java.util.concurrent.TimeUnit
@@ -5843,7 +5856,7 @@ index 2fc7cd59a..b5befa492 100644
              "a11yKeeper" to keeperStatus(),
              "task" to tasks.snapshot().toMap(),
              "taskInterruption" to taskJournal.status(),
-@@ -943,16 +1017,754 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -943,16 +1017,750 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
      override fun shownControls(): TaskControls? =
          displaySelection.controls { task, owner, reason -> stopOwner(task, owner, reason) }
  
@@ -6257,16 +6270,12 @@ index 2fc7cd59a..b5befa492 100644
 +        return true
 +    }
 +
-+    override fun cameraFlip(): Boolean {
-+        // 视图操作要在主线程；工具跑在后台线程。
-+        var ok = false
-+        val done = java.util.concurrent.CountDownLatch(1)
++    override fun cameraFlip(done: (String?, ByteArray?) -> Unit) {
++        val deadline = android.os.SystemClock.elapsedRealtime() + 1500L
 +        android.os.Handler(android.os.Looper.getMainLooper()).post {
-+            ok = io.github.ccch1mneyyy.dsh_app.camera.CameraSelf.flip()
-+            done.countDown()
++            if (android.os.SystemClock.elapsedRealtime() >= deadline) done(null, null)
++            else io.github.ccch1mneyyy.dsh_app.camera.CameraSelf.flipForTool(done)
 +        }
-+        runCatching { done.await(2, java.util.concurrent.TimeUnit.SECONDS) }
-+        return ok
 +    }
 +
 +    override fun captureCamera(lens: String, done: (ByteArray?) -> Unit) {
@@ -6600,7 +6609,7 @@ index 2fc7cd59a..b5befa492 100644
      override fun isLocked(): Boolean {
          val km = app.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
          val power = app.getSystemService(Context.POWER_SERVICE) as PowerManager
-@@ -990,7 +1802,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -990,7 +1798,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
          if (screen != PhoneScreen.BACKGROUND) return null
          background.endTask(owner.taskId)
          // l10n:keep agent stop reason
@@ -6609,7 +6618,7 @@ index 2fc7cd59a..b5befa492 100644
      }
  
      override fun a11yState(): A11yState = when {
-@@ -999,18 +1811,125 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
+@@ -999,18 +1807,125 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
          else -> A11yState.DISABLED
      }
  
@@ -6737,7 +6746,7 @@ index 2fc7cd59a..b5befa492 100644
  
      override fun notifyFix(kind: String) = notifyFixFor(tasks, kind)
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt
-index 6c701851c..f2e8305eb 100644
+index 6c701851c..019621c75 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneCore.kt
 @@ -1,10 +1,14 @@
@@ -6787,7 +6796,7 @@ index 6c701851c..f2e8305eb 100644
 +    fun setToolDesc(name: String, text: String?): Boolean = false
 +    fun proactiveAlarms(done: (List<Map<String, Any?>>) -> Unit) {}
 +    /** 视频通话里切换前后摄像头；没有画面时返回 false。 */
-+    fun cameraFlip(): Boolean = false
++    fun cameraFlip(done: (String?, ByteArray?) -> Unit) { done(null, null) }
 +    /** 打开视频画面（摄像头小窗）；没权限或被占用返回 false。 */
 +    fun cameraOn(): Boolean = false
 +    /** 设置里的「默认操作屏」原值：main / virtual / background / auto。 */
@@ -7016,7 +7025,7 @@ index 6c701851c..f2e8305eb 100644
              val call = if (prepared != null && !refreshMain) prepared else when (
                  val result = prepare(name, a, owner, prepared?.requestedApp)
              ) {
-@@ -383,6 +522,40 @@ class PhoneCore(
+@@ -383,6 +522,37 @@ class PhoneCore(
                  PhoneToolCatalog.TAP, PhoneToolCatalog.TYPE, PhoneToolCatalog.SCROLL, PhoneToolCatalog.TAP_XY -> act(name, a, scope, owner)
                  PhoneToolCatalog.KEY -> key(a, owner)
                  PhoneToolCatalog.HANDOFF -> handoff(a, scope, owner)
@@ -7046,10 +7055,7 @@ index 6c701851c..f2e8305eb 100644
 +                PhoneToolCatalog.CAMERA_OFF -> Out(
 +                    if (env.cameraOff()) "视频画面已关掉。" else "现在没有开着的视频画面。",
 +                )
-+                PhoneToolCatalog.CAMERA_FLIP -> Out(
-+                    if (env.cameraFlip()) "已切换摄像头，下一个画面用另一颗镜头。"
-+                    else "现在没有开着的视频画面，切不了摄像头。"
-+                )
++                PhoneToolCatalog.CAMERA_FLIP -> cameraFlipCall()
 +                PhoneToolCatalog.NOTIFICATIONS_READ -> notificationsReadCall(a, owner)
 +                PhoneToolCatalog.SCHEDULE_ACTION -> scheduleActionCall(a, owner)
 +                PhoneToolCatalog.PROACTIVE_RULES -> proactiveRulesCall(a, owner)
@@ -7057,7 +7063,7 @@ index 6c701851c..f2e8305eb 100644
                  // l10n:keep agent tool result
                  else -> Out("没有这个手机工具：$name", error = true)
              }
-@@ -391,6 +564,783 @@ class PhoneCore(
+@@ -391,6 +561,796 @@ class PhoneCore(
          }
      }
  
@@ -7489,6 +7495,19 @@ index 6c701851c..f2e8305eb 100644
 +        return if (value != null) Out(value) else Out("定位不到（可能没授权），如实告诉机主。", error = true)
 +    }
 +
++    private fun cameraFlipCall(): Out {
++        val gate = java.util.concurrent.CountDownLatch(1)
++        val result = AtomicReference<Pair<String?, ByteArray?>?>()
++        env.cameraFlip { lens, jpeg -> result.set(lens to jpeg); gate.countDown() }
++        if (!gate.await(6, java.util.concurrent.TimeUnit.SECONDS)) return Out("未收到切换确认，不要自动重试。", error = true)
++        val (lens, jpeg) = checkNotNull(result.get())
++        val where = when (lens) { "front" -> "前置"; "back" -> "后置"; else -> return Out("没有可切换的摄像头。", error = true) }
++        if (jpeg == null || jpeg.isEmpty()) return Out("已切换到${where}摄像头。此次未取得该镜头的有效画面。")
++        return Out("已切换到${where}摄像头，这是切换后的画面。", screen = ScreenSnapshot(
++            id = "camera-flip", text = "${where}摄像头画面", appLabel = null, packageName = null,
++            image = jpeg, imageMime = "image/jpeg"))
++    }
++
 +    /** 通话中打开视频画面，并顺手看一眼。 */
 +    private fun cameraOnCall(a: Args): Out {
 +        if (!a.onlyKeys()) return Out("参数不对：camera_on 不用参数。", error = true)
@@ -7841,7 +7860,7 @@ index 6c701851c..f2e8305eb 100644
      private fun current(owner: PhoneTasks.Owner): Boolean =
          tasks.isCurrent(owner) && !Thread.currentThread().isInterrupted
  
-@@ -400,7 +1350,13 @@ class PhoneCore(
+@@ -400,7 +1360,13 @@ class PhoneCore(
          // Arbitrary system effects cannot become an implicitly verified UI replay route.
          skillTrace.markIncomplete(owner, PhoneTaskTrace.Gap.UNCERTAIN_RESULT)
          val result = PhoneAndroidShell.run(request, owner, tasks, scope, env.androidShell(),
@@ -7856,7 +7875,7 @@ index 6c701851c..f2e8305eb 100644
          val successfulExit = when (val code = result["exitCode"]) {
              is Int -> code == 0
              is Long -> code == 0L
-@@ -457,18 +1413,15 @@ class PhoneCore(
+@@ -457,18 +1423,15 @@ class PhoneCore(
              PhoneToolCatalog.ANDROID_SHELL -> {
                  if (PhoneAndroidShell.parse(a) == null) return Either.Left(Out(
                      Json.write(PhoneAndroidShell.failure("invalidArguments")), error = true))
@@ -7876,7 +7895,7 @@ index 6c701851c..f2e8305eb 100644
                      UrlPolicy.check(url)?.let {
                          return Either.Left(Out(it, error = true, summary = ui.get("phone_log_open_url", "打开链接"), decision = "refused:url")) // l10n:keep test default
                      }
-@@ -482,6 +1435,16 @@ class PhoneCore(
+@@ -482,6 +1445,16 @@ class PhoneCore(
                          is Either.Right -> result.value
                      }
                      requestedApp = selected
@@ -7893,7 +7912,7 @@ index 6c701851c..f2e8305eb 100644
                      launch = when (val result = env.system().prepareLaunch(selected)) {
                          is Either.Left -> return Either.Left(Out(result.value, error = true))
                          is Either.Right -> result.value
-@@ -496,7 +1459,6 @@ class PhoneCore(
+@@ -496,7 +1469,6 @@ class PhoneCore(
                      is Either.Right -> parsed.value
                  }
                  val kind = a.str("kind") ?: ""
@@ -7901,7 +7920,7 @@ index 6c701851c..f2e8305eb 100644
                  val appQuery = when (spec) {
                      is IntentSpec.Share -> spec.app
                      is IntentSpec.Settings -> spec.app
-@@ -516,15 +1478,23 @@ class PhoneCore(
+@@ -516,15 +1488,23 @@ class PhoneCore(
              }
          }
          if (!current(owner)) return Either.Left(stoppedOut(name))
@@ -7928,7 +7947,7 @@ index 6c701851c..f2e8305eb 100644
          val plan = checkNotNull(call.launch)
          if (url != null) {
              val summary = ui.get("phone_log_open_url_scheme", "打开链接 %1\$s:", url.substringBefore(':')) // l10n:keep test default
-@@ -543,63 +1513,342 @@ class PhoneCore(
+@@ -543,63 +1523,342 @@ class PhoneCore(
          // An explicit package is still subject to app rules even when its handler UID is unknown.
          val app = (plan.target as? SystemTarget.Known)?.app
              ?: checkNotNull(call.requestedApp)
@@ -8284,7 +8303,7 @@ index 6c701851c..f2e8305eb 100644
      }
  
      /** The handler is a dispatch fact. Only the following read describes the actual foreground UI. */
-@@ -690,7 +1939,6 @@ class PhoneCore(
+@@ -690,7 +1949,6 @@ class PhoneCore(
      private fun intent(call: PreparedCall, scope: SerialWorker.Scope, owner: PhoneTasks.Owner): Out {
          if (!current(owner)) return stoppedOut("intent")
          val kind = call.args.str("kind") ?: ""
@@ -8292,7 +8311,7 @@ index 6c701851c..f2e8305eb 100644
          val subject = call.requestedApp.takeIf { kind == "share" }
          subject?.let { subject ->
              safety.checkOpen(subject.packageName, subject.label)?.let {
-@@ -728,7 +1976,7 @@ class PhoneCore(
+@@ -728,7 +1986,7 @@ class PhoneCore(
              is SafetyGate.Result.Go -> Unit
          }
          if (!current(owner)) return stoppedOut(summary)
@@ -8301,7 +8320,7 @@ index 6c701851c..f2e8305eb 100644
      }
  
      /** Consent may wait; recheck the fixed request's app rules at start admission. */
-@@ -803,6 +2051,23 @@ class PhoneCore(
+@@ -803,6 +2061,23 @@ class PhoneCore(
  
      /** The driver for [screen], or the sentence explaining why there is none. */
      private fun driverFor(screen: PhoneScreen, owner: PhoneTasks.Owner): Either<String, PhoneDriver> {
@@ -8325,7 +8344,7 @@ index 6c701851c..f2e8305eb 100644
          val d = env.driver(screen, owner) ?: return Either.Left(unavailable(screen))
          val av = try {
              d.availability()
-@@ -816,8 +2081,210 @@ class PhoneCore(
+@@ -816,8 +2091,210 @@ class PhoneCore(
          return Either.Right(d)
      }
  
@@ -8536,7 +8555,7 @@ index 6c701851c..f2e8305eb 100644
      /** Admission uses the same argument coercion and routing as the actual tool body. */
      fun requiredScreens(name: String, args: Map<String, Any?>): Either<String, List<PhoneScreen>> {
          return requiredScreens(name, Args(args))
-@@ -825,10 +2292,11 @@ class PhoneCore(
+@@ -825,10 +2302,11 @@ class PhoneCore(
  
      private fun requiredScreens(name: String, a: Args): Either<String, List<PhoneScreen>> {
          return when (name) {
@@ -8551,7 +8570,7 @@ index 6c701851c..f2e8305eb 100644
              // Arbitrary system commands take the main/global unknown-app lease, without reading a screen.
              PhoneToolCatalog.INTENT, PhoneToolCatalog.ANDROID_SHELL -> Either.Right(listOf(PhoneScreen.MAIN))
              PhoneToolCatalog.HANDOFF -> Either.Right(if (lastScreen == PhoneScreen.BACKGROUND)
-@@ -852,13 +2320,9 @@ class PhoneCore(
+@@ -852,13 +2330,9 @@ class PhoneCore(
          if (id == null) return Either.Left("缺少 $parameterName（屏幕号，如 s7）。先调用 screen 拿到屏幕号。")
          return PhoneScreen.ofScreenId(id)?.let { Either.Right(it) }
              // l10n:keep agent tool result
@@ -8566,7 +8585,7 @@ index 6c701851c..f2e8305eb 100644
      /** Every returned observation passes the final read policy before a driver candidate is
       * committed. This also covers post-action and stale-refresh frames, not just screen(). */
      private fun returnedScreen(driver: PhoneDriver, snapshot: ScreenSnapshot, owner: PhoneTasks.Owner,
-@@ -871,21 +2335,60 @@ class PhoneCore(
+@@ -871,21 +2345,60 @@ class PhoneCore(
  
      private fun screen(a: Args, owner: PhoneTasks.Owner): Out {
          if (!current(owner)) return stoppedOut("screen")
@@ -8636,7 +8655,7 @@ index 6c701851c..f2e8305eb 100644
          return Out(
              // l10n:keep agent tool result
              if (refused) "没有读取这个屏幕的内容。" else "",
-@@ -897,6 +2400,40 @@ class PhoneCore(
+@@ -897,6 +2410,40 @@ class PhoneCore(
          )
      }
  
@@ -8677,7 +8696,7 @@ index 6c701851c..f2e8305eb 100644
      private fun collect(a: Args, owner: PhoneTasks.Owner): Out {
          if (!current(owner)) return stoppedOut("collect")
          val sid = a.str("screen")
-@@ -912,7 +2449,6 @@ class PhoneCore(
+@@ -912,7 +2459,6 @@ class PhoneCore(
              is Either.Left -> return Out(d.value, error = true, summary = summary, decision = "unavailable")
              is Either.Right -> d.value
          }
@@ -8685,7 +8704,7 @@ index 6c701851c..f2e8305eb 100644
          lastScreen = which
          val pkg = driver.foregroundPackage()
          safety.checkRead(pkg, null)?.let { return Out(it.message, error = true, app = pkg, summary = summary, decision = "refused:${it.rule}") }
-@@ -993,7 +2529,6 @@ class PhoneCore(
+@@ -993,7 +2539,6 @@ class PhoneCore(
              is Either.Right -> route.value
          }
          if (!current(owner)) return stoppedOut(summary)
@@ -8693,7 +8712,7 @@ index 6c701851c..f2e8305eb 100644
          val driver = when (val d = driverFor(which, owner)) {
              is Either.Left -> return Out(d.value, error = true, summary = summary, decision = "unavailable")
              is Either.Right -> d.value
-@@ -1027,7 +2562,7 @@ class PhoneCore(
+@@ -1027,7 +2572,7 @@ class PhoneCore(
              }
              val failure = AtomicReference<SafetyGate.Verdict.Refuse?>(null)
              fun allowed(): Boolean {
@@ -8702,7 +8721,7 @@ index 6c701851c..f2e8305eb 100644
                  if (failure.get() != null) return false
                  (verdict() as? SafetyGate.Verdict.Refuse)?.let { failure.compareAndSet(null, it) }
                  return failure.get() == null
-@@ -1129,7 +2664,6 @@ class PhoneCore(
+@@ -1129,7 +2674,6 @@ class PhoneCore(
              is Either.Left -> return Out(d.value, error = true, summary = summary, decision = "unavailable")
              is Either.Right -> d.value
          }
@@ -8710,7 +8729,7 @@ index 6c701851c..f2e8305eb 100644
          lastScreen = which
          val visual = (action as? PhoneAction.TapXY)?.let { driver.coordinateTarget(it) }
          val target: TargetInfo? = if (id != null && kind != WriteKind.TAP_XY) {
-@@ -1235,14 +2769,14 @@ class PhoneCore(
+@@ -1235,14 +2779,14 @@ class PhoneCore(
      /** The element no longer matches its snapshot: refuse and show the screen as it is now. */
      private fun stale(driver: PhoneDriver, sid: String, summary: String, owner: PhoneTasks.Owner, refusal: String? = null): Out {
          val now = try {
@@ -8728,7 +8747,7 @@ index 6c701851c..f2e8305eb 100644
                      else returnedScreen(driver, observed, owner)
                  }
              }
-@@ -1270,8 +2804,13 @@ class PhoneCore(
+@@ -1270,8 +2814,13 @@ class PhoneCore(
              "home" -> PhoneAction.GlobalKey.HOME
              "recents" -> PhoneAction.GlobalKey.RECENTS
              "notifications" -> PhoneAction.GlobalKey.NOTIFICATIONS
@@ -8743,7 +8762,7 @@ index 6c701851c..f2e8305eb 100644
          }
          val sid = a.str("screen")
          val which = if (sid == null) {
-@@ -1287,13 +2826,22 @@ class PhoneCore(
+@@ -1287,13 +2836,22 @@ class PhoneCore(
              is Either.Left -> return Out(d.value, error = true, summary = summary, decision = "unavailable")
              is Either.Right -> d.value
          }
@@ -8767,7 +8786,7 @@ index 6c701851c..f2e8305eb 100644
          }))
          if (!current(owner)) return stoppedOut(summary)
          val action = PhoneAction.Key(sid ?: "${which.prefix}0", key)
-@@ -1314,6 +2862,22 @@ class PhoneCore(
+@@ -1314,6 +2872,22 @@ class PhoneCore(
          } catch (e: Throwable) { skillTrace.fail(ticket); throw e }
      }
  
@@ -8790,7 +8809,7 @@ index 6c701851c..f2e8305eb 100644
      private fun handoff(a: Args, scope: SerialWorker.Scope, owner: PhoneTasks.Owner): Out {
          if (!current(owner)) return stoppedOut("handoff")
          // l10n:keep agent tool result
-@@ -1362,6 +2926,7 @@ class PhoneCore(
+@@ -1362,6 +2936,7 @@ class PhoneCore(
          summary = summary, decision = "stopped")
  
      companion object {
@@ -8798,7 +8817,7 @@ index 6c701851c..f2e8305eb 100644
          internal const val REPLAY = "replay"
          internal const val FOCUS_TEXT = "focus_text"
  
-@@ -1370,6 +2935,9 @@ class PhoneCore(
+@@ -1370,6 +2945,9 @@ class PhoneCore(
          const val PAUSE_WAIT_MS = 600_000L
          const val HANDOFF_MS = 600_000L
  
@@ -8808,7 +8827,7 @@ index 6c701851c..f2e8305eb 100644
          /** Tools whose success means the agent got past whatever refused it before. */
          private val WRITES = setOf(FOCUS_TEXT, PhoneToolCatalog.TAP, PhoneToolCatalog.TYPE, PhoneToolCatalog.TAP_XY, PhoneToolCatalog.OPEN)
          /** An uncertain effect call tightens draft eligibility; it does not prove input was dispatched. */
-@@ -1389,6 +2957,7 @@ class PhoneCore(
+@@ -1389,6 +2967,7 @@ class PhoneCore(
              PhoneToolCatalog.SCREEN -> 12_000L
              PhoneToolCatalog.COLLECT -> 120_000L
              PhoneToolCatalog.HANDOFF -> 30_000L
@@ -10620,7 +10639,7 @@ index a09015e7d..f099f843c 100644
          /** No confirmation surface is reachable, so this one action did not run. */
          // l10n:keep agent no-gate protocol
 diff --git a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
-index cbfb0de38..bf3a68616 100644
+index cbfb0de38..ccbca48ce 100644
 --- a/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
 +++ b/app/android/app/src/main/kotlin/io/github/ccch1mneyyy/dsh_app/phone/PhoneToolCatalog.kt
 @@ -22,8 +22,33 @@ object PhoneToolCatalog {
@@ -10924,7 +10943,7 @@ index cbfb0de38..bf3a68616 100644
 +        Tool(
 +            CAMERA_FLIP,
 +            // l10n:keep agent tool catalog
-+            "切换视频通话的摄像头（前置 ↔ 后置）。视频通话里想换个角度看时用；没开着视频画面时会告诉你切不了。",
++            "切换视频通话的摄像头（前置 ↔ 后置）。切换成功后在本次结果中提供新镜头的有效画面。结果只有文字时表示没有取得新画面，不要当作已经看见；没开着视频时不能切换。",
 +            emptyMap(),
 +            emptyList(),
 +        ),
